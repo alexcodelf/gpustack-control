@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpustackctl"
+version = "0.1.0"
+description = "Agent-friendly control CLI for GPUStack"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+  "httpx>=0.28.1,<0.29",
+  "jsonschema>=4.23,<5",
+  "truststore>=0.10.4,<1",
+]
+
+[project.urls]
+Repository = "https://github.com/alexcodelf/gpustack-control"
+Issues = "https://github.com/alexcodelf/gpustack-control/issues"
+
+[project.scripts]
+gpustackctl = "gpustack_ctl.__main__:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[dependency-groups]
+dev = [
+  "ruff>=0.15",
+  "pre-commit>=4",
+  "pytest>=8",
+]
+upstream = [
+  "gpustack==2.3.1 ; python_version < '3.13'",
+]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["E402", "SIM117"]
+
+[tool.pytest.ini_options]
+# Subprocess- and HTTP-heavy suites take most of the wall clock. They still run
+# in CI and before a commit; a local change uses the default filter instead.
+markers = [
+  "slow: spawns CLI subprocesses or drives a local HTTP service (deselected by default)",
+]
+addopts = "-m 'not slow'"

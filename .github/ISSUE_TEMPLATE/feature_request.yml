@@ -1,0 +1,45 @@
+name: Feature request
+description: Suggest an improvement to gpustackctl or the gpustack-model-ops Skill
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository maintains the `gpustackctl` CLI and `gpustack-model-ops` Skill. Requests that require GPUStack Server, Worker, or engine changes belong in `gpustack/gpustack`.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI command or output
+        - Agent Skill (gpustack-model-ops)
+        - GPUStack v2.3+ API compatibility
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What operator or agent task are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI flags, JSON fields, or Skill guidance you would like to see.
+    validations:
+      required: false
+
+  - type: input
+    id: server_version
+    attributes:
+      label: Target GPUStack Server version
+      description: Required Server version or endpoint, if any.
+      placeholder: "v2.3.1"
+    validations:
+      required: false

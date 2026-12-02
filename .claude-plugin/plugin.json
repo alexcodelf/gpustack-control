@@ -1,0 +1,8 @@
+{
+  "name": "gpustack-model-ops",
+  "version": "0.1.0",
+  "description": "Deploy, inspect, troubleshoot, and tune GPUStack models via gpustackctl.",
+  "license": "MIT",
+  "repository": "https://github.com/alexcodelf/gpustack-control",
+  "skills": "./skills/"
+}

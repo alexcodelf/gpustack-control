@@ -1,0 +1,21 @@
+{
+  "name": "gpustack-control",
+  "owner": {
+    "name": "alexcodelf",
+    "email": "85595852+alexcodelf@users.noreply.github.com"
+  },
+  "metadata": {
+    "description": "GPUStack CLI and gpustack-model-ops Agent Skill",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "gpustack-model-ops",
+      "description": "Deploy, inspect, troubleshoot, and tune GPUStack models via gpustackctl.",
+      "version": "0.1.0",
+      "source": "./",
+      "license": "MIT",
+      "repository": "https://github.com/alexcodelf/gpustack-control"
+    }
+  ]
+}

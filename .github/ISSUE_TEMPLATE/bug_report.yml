@@ -1,0 +1,83 @@
+name: Bug report
+description: Report a bug in gpustackctl or the gpustack-model-ops Skill
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This tracker covers `gpustackctl` and `gpustack-model-ops`. For GPUStack Server, Worker, or backend bugs, report them in `gpustack/gpustack`.
+
+        **Redact all secrets before submitting:** remove `GPUSTACK_API_KEY`, bearer tokens, private IP addresses (`10.*`, `172.16-31.*`, `192.168.*`), and internal hostnames. Use placeholders such as `https://gpustack.example.com` or `http://192.0.2.10:8080`.
+
+  - type: input
+    id: command
+    attributes:
+      label: Command or Skill workflow
+      description: Which gpustackctl command or Skill task failed?
+      placeholder: "gpustackctl deploy plan --source huggingface --model Qwen/Qwen3-8B --cluster-id 1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Redacted command output or logs
+      description: Paste redacted `--output json` output, stderr, or error codes (`errors[0].code`).
+      render: text
+    validations:
+      required: false
+
+  - type: input
+    id: cli_version
+    attributes:
+      label: gpustackctl version
+      description: Output of `gpustackctl --version`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: python_version
+    attributes:
+      label: Python version
+      description: Output of `python3 --version`.
+      placeholder: "3.12.12"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Container / CI
+    validations:
+      required: true
+
+  - type: input
+    id: server_version
+    attributes:
+      label: GPUStack Server version
+      description: Target GPUStack Server version, if known.
+      placeholder: "v2.3.1"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Privacy check
+      options:
+        - label: I redacted API keys, tokens, private IPs, and internal cluster logs from this report.
+          required: true

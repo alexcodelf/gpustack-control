@@ -1,0 +1,176 @@
+{
+  "x-fixture-source": {
+    "package": "gpustack",
+    "version": "2.3.0",
+    "path": "gpustack/schemas/models.py",
+    "url": "https://github.com/gpustack/gpustack/blob/v2.3.0/gpustack/schemas/models.py",
+    "sha256": "8c32efc934ade12c404c1ab74aaac2603410526b7698c5edc342b6028b9ee258",
+    "installed_source_matches_tag": true,
+    "kind": "sdk-model-json-schema-projection",
+    "live_capture": false,
+    "full_server_openapi": false,
+    "schema_method": "model_json_schema(ref_template='#/components/schemas/{model}')",
+    "projection": "All three SDK model property sets are retained. Only reviewed property shapes are retained, without titles. Other property schemas and nested definitions are omitted. The OpenAPI envelope and allOf factoring are synthetic.",
+    "model_sample": "Synthetic local-path model with explicit empty env and backend_parameters; no live model data."
+  },
+  "openapi": "3.1.0",
+  "components": {
+    "schemas": {
+      "ModelBaseProjection": {
+        "type": "object",
+        "properties": {
+          "access_policy": {},
+          "backend": {},
+          "backend_parameters": {},
+          "backend_version": {},
+          "categories": {},
+          "cluster_id": {},
+          "cpu_offloading": {},
+          "description": {},
+          "distributable": {},
+          "distributed_inference_across_workers": {},
+          "env": {},
+          "extended_kv_cache": {},
+          "generic_proxy": {},
+          "gpu_selector": {},
+          "gpu_type_selector": {},
+          "huggingface_filename": {},
+          "huggingface_repo_id": {},
+          "image_name": {},
+          "local_path": {},
+          "lora_list": {},
+          "meta": {},
+          "model_scope_file_path": {},
+          "model_scope_model_id": {},
+          "name": {},
+          "owner_principal_id": {},
+          "placement_strategy": {},
+          "ready_replicas": {},
+          "replicas": {},
+          "restart_on_error": {},
+          "revision_history_limit": {},
+          "run_command": {},
+          "scaling_schedule": {},
+          "source": {},
+          "speculative_config": {},
+          "worker_selector": {}
+        }
+      },
+      "ModelCreate": {
+        "allOf": [{"$ref": "#/components/schemas/ModelBaseProjection"}],
+        "properties": {
+          "enable_model_route": {},
+          "native_anthropic_api": {"type": "boolean", "default": false},
+          "roles": {
+            "anyOf": [
+              {"type": "array", "items": {"$ref": "#/components/schemas/RoleSpec"}},
+              {"type": "null"}
+            ],
+            "default": null
+          },
+          "disaggregation": {
+            "anyOf": [{"$ref": "#/components/schemas/DisaggregationSpec"}, {"type": "null"}],
+            "default": null
+          },
+          "gather": {
+            "anyOf": [{"$ref": "#/components/schemas/GatherSpec"}, {"type": "null"}],
+            "default": null
+          }
+        }
+      },
+      "ModelUpdate": {
+        "allOf": [{"$ref": "#/components/schemas/ModelBaseProjection"}],
+        "properties": {
+          "native_anthropic_api": {"type": "boolean", "default": false},
+          "roles": {
+            "anyOf": [
+              {"type": "array", "items": {"$ref": "#/components/schemas/RoleSpec"}},
+              {"type": "null"}
+            ],
+            "default": null
+          },
+          "disaggregation": {
+            "anyOf": [{"$ref": "#/components/schemas/DisaggregationSpec"}, {"type": "null"}],
+            "default": null
+          },
+          "gather": {
+            "anyOf": [{"$ref": "#/components/schemas/GatherSpec"}, {"type": "null"}],
+            "default": null
+          }
+        }
+      },
+      "ModelPublic": {
+        "allOf": [{"$ref": "#/components/schemas/ModelBaseProjection"}],
+        "properties": {
+          "created_at": {},
+          "degradations": {},
+          "has_stale_lora_instances": {},
+          "id": {},
+          "restarting_since": {},
+          "role_status": {},
+          "stale": {},
+          "state": {},
+          "state_message": {},
+          "updated_at": {},
+          "native_anthropic_api": {"type": "boolean", "default": false},
+          "roles": {
+            "anyOf": [
+              {"type": "array", "items": {"$ref": "#/components/schemas/RoleSpec"}},
+              {"type": "null"}
+            ],
+            "default": null
+          },
+          "disaggregation": {
+            "anyOf": [{"$ref": "#/components/schemas/DisaggregationSpec"}, {"type": "null"}],
+            "default": null
+          },
+          "gather": {
+            "anyOf": [{"$ref": "#/components/schemas/GatherSpec"}, {"type": "null"}],
+            "default": null
+          }
+        }
+      }
+    }
+  },
+  "x-model-sample": {
+    "access_policy": "authed",
+    "backend": "vllm",
+    "backend_parameters": [],
+    "backend_version": null,
+    "categories": [],
+    "cluster_id": 1,
+    "cpu_offloading": null,
+    "description": null,
+    "disaggregation": null,
+    "distributable": false,
+    "distributed_inference_across_workers": false,
+    "env": {},
+    "extended_kv_cache": null,
+    "gather": null,
+    "generic_proxy": false,
+    "gpu_selector": null,
+    "gpu_type_selector": null,
+    "huggingface_filename": null,
+    "huggingface_repo_id": null,
+    "image_name": null,
+    "local_path": "/models/contract-sample",
+    "lora_list": null,
+    "meta": {},
+    "model_scope_file_path": null,
+    "model_scope_model_id": null,
+    "name": "contract-sample",
+    "native_anthropic_api": false,
+    "owner_principal_id": 1,
+    "placement_strategy": "spread",
+    "ready_replicas": 0,
+    "replicas": 1,
+    "restart_on_error": true,
+    "revision_history_limit": 10,
+    "roles": null,
+    "run_command": null,
+    "scaling_schedule": null,
+    "source": "local_path",
+    "speculative_config": null,
+    "worker_selector": {}
+  }
+}

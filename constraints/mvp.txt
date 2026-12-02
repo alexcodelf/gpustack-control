@@ -1,0 +1,5 @@
+# Reproduce the reviewed runtime dependency combination, not a lock of all dependencies.
+# Record the complete resolver output and platform with each candidate install.
+httpx==0.28.1
+jsonschema==4.26.0
+truststore==0.10.4
