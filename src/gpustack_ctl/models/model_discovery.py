@@ -2,582 +2,237 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any
-
-from ..clients.gpustack_adapter import adapt_client
-from ..clients.pagination import CollectionPages
+from ..clients.gpustack_adapter import CollectionPages, adapt_client
+from ..clients.watch_stream import watch_collection
 from ..core.control_input import validate_sort_by
 from ..core.errors import APIError, ArgumentError, ValidationError
-from ..core.redaction import (
-    redact_sensitive_fields,
-    redact_url_credentials,
-    scrub_inline_secrets,
-)
-from ..core.value_utils import (
-    jsonable,
-    string_or_none,
-)
-from ..resources.backends import display_backend_name
-from ..resources.route_identity import validate_categories_filter
+from ..core.value_utils import jsonable
+from ..core.value_utils import string_or_none as _sn
+from ..resources.inventory import display_backend_name
+from ..resources.route_management import validate_categories_filter
+from .configuration_identity import _t, _z, scrub_public
 
-# Exact sortable fields from gpustack==2.3.1 ModelFileListParams.sortable_fields.
-MODEL_FILE_SORTABLE_FIELDS: tuple[str, ...] = (
-    "source",
-    "worker_id",
-    "state",
-    "resolved_paths",
-    "created_at",
-    "updated_at",
-)
-
-# Exact sortable fields from gpustack==2.3.1 MyModelListParams.sortable_fields.
-MY_MODELS_SORTABLE_FIELDS: tuple[str, ...] = (
-    "id",
-    "created_at",
-    "updated_at",
-    "name",
-    "targets",
-    "ready_targets",
-)
-
-ALLOWED_MY_MODEL_STATES: tuple[str, ...] = ("ready", "not_ready", "stopped")
+# Exact sortable fields from gpustack==2.3.1 ModelFileListParams & MyModelListParams.
+_MFS = "source worker_id state resolved_paths created_at updated_at"
+MODEL_FILE_SORTABLE_FIELDS = _t(_MFS)
+MY_MODELS_SORTABLE_FIELDS = _t("id created_at updated_at name targets ready_targets")
+ALLOWED_MY_MODEL_STATES = ("ready", "not_ready", "stopped")
+_MM_LB = "accessible model routes"
+_PO_S = "name eligible recommended ineligible_reason ineligible_code ineligible_params"
+_PR_S = "mode vendor unresolved_reason unresolved_code unresolved_params candidate_vendors cluster_vendors options fallback"
+_PD_OPT_K, _PD_RES_K = _t(_PO_S), _t(_PR_S)
+_E_S = "cat_cfl=--id cannot be combined with --search or --categories.;;cat_cid=--cluster-id requires --id.;;pd_req=--cluster-id, --backend, and --vendor require --resolve.;;pd_cfl=--resolve cannot be combined with --search.;;mm_cfl=--id cannot be combined with --state, --search, --categories, --sort-by, or --watch.;;ep_404=Server does not expose /v2/pd-modes/resolve or /v2/pd-modes (HTTP 404).;;no_pref=Multiple catalog recipes match without a single preferred mode.;;pd_unk=Server does not expose /v2/pd-modes/resolve; inspect catalog options."
+_E = dict(p.split("=", 1) for p in _E_S.split(";;"))
 
 
-def _redact_value(value: Any) -> Any:
-    """Apply sensitive-field, inline-secret, and URL-credential redaction while keeping plain URLs."""
-
-    return scrub_inline_secrets(
-        redact_url_credentials(
-            redact_sensitive_fields(jsonable(value)),
-            preserve_locations=True,
-        )
-    )
+def _rv(v):
+    return scrub_public(jsonable(v), preserve_locations=True)
 
 
-def _require_positive_int(value: Any, *, option: str, label: str) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValidationError(
-            f"{label} must be a positive integer.",
-            details={"option": option, "value": value},
-        )
-    return value
+_redact_value = _rv
 
 
-def _collect_paginated_get(
-    adapter: Any,
-    path: str,
-    *,
-    resource_name: str,
-    params: dict[str, Any] | None = None,
-    per_page: int = 200,
-) -> list[dict[str, Any]]:
-    """Paginate one GET collection endpoint through ``CollectionPages``."""
+def _pos(v, opt, lbl):
+    if type(v) is not int or v <= 0:
+        d = {"option": opt, "value": v}
+        raise ValidationError(f"{lbl} must be a positive integer.", details=d)
+    return v
 
-    base_params = dict(params or {})
-    pages = CollectionPages(resource_name)
-    merged: list[dict[str, Any]] = []
-    page = 1
+
+def _areq(cond, k, rsn):
+    if not cond:
+        raise ArgumentError(_E.get(k, k), details={"reason": rsn})
+
+
+def _items(ad, pl, rname):
+    items = ad.extract_items(pl, rname)
+    if not all(isinstance(x, dict) for x in items):
+        d = {"resource": rname}
+        raise APIError(f"GPUStack returned an unexpected {rname} payload.", details=d)
+    return items
+
+
+def _cget(ad, path, rname, params=None):
+    base, pages, merged, pg = dict(params or {}), CollectionPages(rname), [], 1
     while True:
-        page_params = {
-            **base_params,
-            "page": page,
-            "perPage": per_page,
-        }
         try:
-            payload = adapter.get_json(path, params=page_params)
-            page_items = adapter.extract_items(payload, resource_name)
-            if not all(isinstance(item, dict) for item in page_items):
-                raise APIError(
-                    f"GPUStack returned an unexpected {resource_name} payload.",
-                    details={"resource": resource_name},
-                )
+            pl = ad.get_json(path, params={**base, "page": pg, "perPage": 200})
+            items = _items(ad, pl, rname)
         except APIError as exc:
-            exc.details["page"] = page
+            exc.details["page"] = pg
             raise
-        more = pages.more(payload, page_items, page)
-        merged.extend(page_items)
-        if not more:
+        merged.extend(items)
+        if not pages.more(pl, items, pg):
             return merged
-        page += 1
+        pg += 1
 
 
-def validate_catalog_options(
-    *,
-    model_set_id: int | None = None,
-    cluster_id: int | None = None,
-    search: str | None = None,
-    categories: Sequence[str] | None = None,
-) -> tuple[int | None, int | None, str | None, list[str] | None]:
-    """Validate ``models catalog`` arguments before issuing requests."""
-
-    if cluster_id is not None:
-        _require_positive_int(cluster_id, option="--cluster-id", label="Cluster ID")
-        if model_set_id is None:
-            raise ArgumentError(
-                "--cluster-id requires --id.",
-                details={"reason": "cluster_id_requires_model_set_id"},
-            )
-    if model_set_id is not None:
-        _require_positive_int(model_set_id, option="--id", label="Model set ID")
-        if search is not None or categories is not None:
-            raise ArgumentError(
-                "--id cannot be combined with --search or --categories.",
-                details={"reason": "catalog_selector_conflict"},
-            )
-        return model_set_id, cluster_id, None, None
-    normalized_categories = validate_categories_filter(categories, label="Model set")
-    normalized_search = string_or_none(search)
-    return None, None, normalized_search, normalized_categories
+def _rget(ad, path, rname, params=None):
+    red = [_rv(x) for x in _cget(ad, path, rname, params)]
+    return {"items": red, "count": len(red)}
 
 
-def discover_catalog(
-    client: Any,
-    *,
-    model_set_id: int | None = None,
-    cluster_id: int | None = None,
-    search: str | None = None,
-    categories: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """List catalog model sets or read specs for one model set."""
+def validate_catalog_options(**kw):
+    """Validate models catalog arguments before issuing requests."""
+    ms_id, cid = kw.get("model_set_id"), kw.get("cluster_id")
+    search, cats = kw.get("search"), kw.get("categories")
+    if ms_id is not None:
+        _pos(ms_id, "--id", "Model set ID")
+        if cid is not None:
+            _pos(cid, "--cluster-id", "Cluster ID")
+        _areq(search is None and cats is None, "cat_cfl", "catalog_selector_conflict")
+        return ms_id, cid, None, None
+    _areq(cid is None, "cat_cid", "catalog_cluster_id_requires_id")
+    cats_v = validate_categories_filter(cats, label="Catalog")
+    return None, None, _sn(search), cats_v
 
-    valid_id, valid_cluster_id, normalized_search, normalized_categories = (
-        validate_catalog_options(
-            model_set_id=model_set_id,
-            cluster_id=cluster_id,
-            search=search,
-            categories=categories,
-        )
-    )
-    adapter = adapt_client(client)
-    if valid_id is not None:
-        # Upstream v2.3.1 returns all matching specs un-sliced on page 1 while
-        # setting totalPage from count/perPage, so fetch a single page without
-        # CollectionPages.
-        params = (
-            {"cluster_id": valid_cluster_id} if valid_cluster_id is not None else None
-        )
-        payload = adapter.get_json(f"/v2/model-sets/{valid_id}/specs", params=params)
-        items = adapter.extract_items(payload, "model set specs")
-        if not all(isinstance(item, dict) for item in items):
-            raise APIError(
-                "GPUStack returned an unexpected model set specs payload.",
-                details={"resource": "model set specs"},
-            )
-        redacted = [_redact_value(item) for item in items]
+
+def discover_catalog(client, **kw):
+    """List model sets in the catalog or inspect specs for one model set."""
+    vid, vcid, q, cats = validate_catalog_options(**kw)
+    ad = adapt_client(client)
+    if vid is not None:
+        # v2.3.1 returns all matching specs on page 1; fetch without CollectionPages.
+        ps = {"cluster_id": vcid} if vcid is not None else None
+        pl = ad.get_json(f"/v2/model-sets/{vid}/specs", params=ps)
+        red = [_rv(x) for x in _items(ad, pl, "model set specs")]
         return {
-            "model_set_id": valid_id,
-            "cluster_id": valid_cluster_id,
-            "items": redacted,
-            "count": len(redacted),
+            "model_set_id": vid,
+            "cluster_id": vcid,
+            "items": red,
+            "count": len(red),
         }
-
-    list_params: dict[str, Any] = {}
-    if normalized_search is not None:
-        list_params["search"] = normalized_search
-    if normalized_categories:
-        list_params["categories"] = normalized_categories
-    items = adapter.list_items_json(
-        "model_sets",
-        resource_name="model sets",
-        params=list_params or None,
-        paginate=True,
-    )
-    redacted = [_redact_value(item) for item in items]
-    return {"items": redacted, "count": len(redacted)}
+    lp = {k: v for k, v in (("search", q), ("categories", cats)) if v}
+    lkw = {"resource_name": "model sets", "params": lp or None, "paginate": True}
+    red = [_rv(x) for x in ad.list_items_json("model_sets", **lkw)]
+    return {"items": red, "count": len(red)}
 
 
-def validate_pd_modes_options(
-    *,
-    resolve: bool = False,
-    search: str | None = None,
-    cluster_id: int | None = None,
-    backend: str | None = None,
-    vendor: str | None = None,
-) -> dict[str, Any]:
-    """Validate ``models pd-modes`` arguments before issuing requests."""
-
-    if not resolve:
-        if cluster_id is not None or backend is not None or vendor is not None:
-            raise ArgumentError(
-                "--cluster-id, --backend, and --vendor require --resolve.",
-                details={"reason": "pd_modes_resolve_required"},
-            )
-        return {
-            "resolve": False,
-            "search": string_or_none(search),
-        }
-    if search is not None:
-        raise ArgumentError(
-            "--resolve cannot be combined with --search.",
-            details={"reason": "pd_modes_resolve_conflict"},
-        )
-    if cluster_id is not None:
-        _require_positive_int(cluster_id, option="--cluster-id", label="Cluster ID")
-    stripped_backend = string_or_none(backend)
-    normalized_backend = (
-        display_backend_name(stripped_backend) if stripped_backend is not None else None
-    )
-    normalized_vendor = string_or_none(vendor)
-    return {
-        "resolve": True,
-        "cluster_id": cluster_id,
-        "backend": normalized_backend,
-        "vendor": normalized_vendor,
-    }
+def validate_pd_modes_options(**kw):
+    """Validate models pd-modes arguments before issuing requests."""
+    g = kw.get
+    cid, be, vn, search = g("cluster_id"), g("backend"), g("vendor"), g("search")
+    if not g("resolve", False):
+        no_o = all(x is None for x in (cid, be, vn))
+        _areq(no_o, "pd_req", "pd_modes_resolve_required")
+        return {"resolve": False, "search": _sn(search)}
+    _areq(search is None, "pd_cfl", "pd_modes_resolve_conflict")
+    if cid is not None:
+        _pos(cid, "--cluster-id", "Cluster ID")
+    sb = _sn(be)
+    bd = display_backend_name(sb) if sb is not None else None
+    return {"resolve": True, "cluster_id": cid, "backend": bd, "vendor": _sn(vn)}
 
 
-def _resolve_pd_modes_from_catalog(
-    adapter: Any,
-    *,
-    backend: str | None,
-    vendor: str | None,
-) -> dict[str, Any]:
-    """Fall back to /v2/pd-modes or an empty catalog summary when /resolve returns 404."""
+def discover_pd_modes(client, **kw):
+    """List built-in PD recipes or resolve an eligible PD recipe."""
+    opts, ad = validate_pd_modes_options(**kw), adapt_client(client)
+    if not opts["resolve"]:
+        q = {"search": opts["search"]} if opts["search"] else None
+        return _rget(ad, "/v2/pd-modes", "pd modes", q)
+    ks = ("cluster_id", "backend", "vendor")
+    p = {k: opts[k] for k in ks if opts.get(k) not in (None, "")}
     try:
-        items = _collect_paginated_get(
-            adapter,
-            "/v2/pd-modes",
-            resource_name="pd modes",
-        )
+        return {
+            "resolution": _rv(ad.get_json("/v2/pd-modes/resolve", params=p or None))
+        }
+    except APIError as exc:
+        if (exc.details or {}).get("status_code") != 404:
+            raise
+    be, vn = opts["backend"], opts["vendor"]
+    try:
+        items = _cget(ad, "/v2/pd-modes", "pd modes")
     except APIError as exc:
         if (exc.details or {}).get("status_code") != 404:
             raise
         items = []
-
-    redacted_items = [_redact_value(item) for item in items]
-    backend_lower = backend.lower() if backend else None
-    vendor_lower = vendor.lower() if vendor else None
-
-    options: list[dict[str, Any]] = []
-    eligible_built_in: list[dict[str, Any]] = []
-    candidate_vendors_set: set[str] = set()
-
-    for item in redacted_items:
-        name = item.get("name")
-        if not isinstance(name, str) or not name:
+    red = [_rv(x) for x in items]
+    bl, vl = be.lower() if be else None, vn.lower() if vn else None
+    opts_l, elig, vset = [], [], set()
+    for it in red:
+        if not isinstance(nm := it.get("name"), str) or not nm:
             continue
-        item_backends = [
-            str(b).lower() for b in (item.get("backends") or []) if isinstance(b, str)
-        ]
-        gpu_filters = item.get("gpu_filters")
-        item_vendors = [
-            str(v).lower()
-            for v in (
-                gpu_filters.get("vendor", []) if isinstance(gpu_filters, dict) else []
-            )
-            if isinstance(v, str)
-        ]
-        backend_ok = (
-            backend_lower is None or not item_backends or backend_lower in item_backends
+        ibs = [str(b).lower() for b in it.get("backends") or [] if isinstance(b, str)]
+        gf = it.get("gpu_filters")
+        gf_v = gf.get("vendor", []) if isinstance(gf, dict) else []
+        ivs = [str(v).lower() for v in gf_v if isinstance(v, str)]
+        bok, vok = (
+            bl is None or not ibs or bl in ibs,
+            vl is None or not ivs or vl in ivs,
         )
-        vendor_ok = (
-            vendor_lower is None or not item_vendors or vendor_lower in item_vendors
-        )
-        eligible = backend_ok and vendor_ok
-        ineligible_reason = None
-        ineligible_code = None
-        if not backend_ok:
-            ineligible_code = "backend_mismatch"
-            ineligible_reason = f"Recipe does not target backend {backend}."
-        elif not vendor_ok:
-            ineligible_code = "vendor_mismatch"
-            ineligible_reason = f"Recipe does not target vendor {vendor}."
-        if eligible and name != "custom":
-            eligible_built_in.append(item)
-            candidate_vendors_set.update(item_vendors)
-        options.append(
-            {
-                "name": name,
-                "eligible": eligible,
-                "recommended": False,
-                "ineligible_reason": ineligible_reason,
-                "ineligible_code": ineligible_code,
-                "ineligible_params": None,
-            }
-        )
-
-    resolved_mode: str | None = None
-    resolved_vendor: str | None = vendor_lower
-    unresolved_code: str | None = None
-    unresolved_reason: str | None = None
-    candidate_vendors = sorted(candidate_vendors_set)
-
-    if not redacted_items:
-        unresolved_code = "endpoint_unavailable"
-        unresolved_reason = (
-            "Server does not expose /v2/pd-modes/resolve or /v2/pd-modes (HTTP 404)."
-        )
-    elif vendor_lower and len(candidate_vendors) == 1:
-        preferred = [m for m in eligible_built_in if m.get("preferred") is True]
-        picked = (
-            preferred[0]
-            if len(preferred) == 1
-            else (eligible_built_in[0] if len(eligible_built_in) == 1 else None)
-        )
-        if picked is not None:
-            resolved_mode = picked["name"]
-            for opt in options:
-                if opt["name"] == resolved_mode:
-                    opt["recommended"] = True
+        cd = rsn = None
+        if not bok:
+            cd, rsn = "backend_mismatch", f"Recipe does not target backend {be}."
+        elif not vok:
+            cd, rsn = "vendor_mismatch", f"Recipe does not target vendor {vn}."
+        elif nm != "custom":
+            elig.append(it)
+            vset.update(ivs)
+        opts_l.append(_z(_PD_OPT_K, nm, bok and vok, False, rsn, cd, None))
+    cv, rmode, uc, ur = sorted(vset), None, None, None
+    if not red:
+        uc, ur = "endpoint_unavailable", _E["ep_404"]
+    elif vl and len(cv) == 1:
+        pref = [m for m in elig if m.get("preferred") is True]
+        pick = pref[0] if len(pref) == 1 else (elig[0] if len(elig) == 1 else None)
+        if pick is not None:
+            rmode = pick["name"]
+            next(o for o in opts_l if o["name"] == rmode)["recommended"] = True
         else:
-            unresolved_code = "no_preferred_recipe"
-            unresolved_reason = (
-                "Multiple catalog recipes match without a single preferred mode."
-            )
+            uc, ur = "no_preferred_recipe", _E["no_pref"]
     else:
-        unresolved_code = (
-            "multiple_vendors" if len(candidate_vendors) > 1 else "vendors_unknown"
-        )
-        unresolved_reason = (
-            "Server does not expose /v2/pd-modes/resolve; inspect catalog options."
-        )
-
-    return {
-        "resolution": {
-            "mode": resolved_mode,
-            "vendor": resolved_vendor,
-            "unresolved_reason": unresolved_reason,
-            "unresolved_code": unresolved_code,
-            "unresolved_params": None,
-            "candidate_vendors": candidate_vendors,
-            "cluster_vendors": [],
-            "options": options,
-            "fallback": True,
-        },
-        "items": redacted_items,
-        "count": len(redacted_items),
-        "fallback": True,
-    }
+        uc, ur = "multiple_vendors" if len(cv) > 1 else "vendors_unknown", _E["pd_unk"]
+    res = _z(_PD_RES_K, rmode, vl, ur, uc, None, cv, [], opts_l, True)
+    return {"resolution": res, "items": red, "count": len(red), "fallback": True}
 
 
-def discover_pd_modes(
-    client: Any,
-    *,
-    resolve: bool = False,
-    search: str | None = None,
-    cluster_id: int | None = None,
-    backend: str | None = None,
-    vendor: str | None = None,
-) -> dict[str, Any]:
-    """List built-in PD recipes or resolve an eligible PD recipe."""
-
-    options = validate_pd_modes_options(
-        resolve=resolve,
-        search=search,
-        cluster_id=cluster_id,
-        backend=backend,
-        vendor=vendor,
-    )
-    adapter = adapt_client(client)
-    if options["resolve"]:
-        params: dict[str, Any] = {}
-        if options["cluster_id"] is not None:
-            params["cluster_id"] = options["cluster_id"]
-        if options["backend"]:
-            params["backend"] = options["backend"]
-        if options["vendor"]:
-            params["vendor"] = options["vendor"]
-        try:
-            payload = adapter.get_json("/v2/pd-modes/resolve", params=params or None)
-        except APIError as exc:
-            if (exc.details or {}).get("status_code") != 404:
-                raise
-            return _resolve_pd_modes_from_catalog(
-                adapter,
-                backend=options["backend"],
-                vendor=options["vendor"],
-            )
-        return {"resolution": _redact_value(payload)}
-
-    list_params: dict[str, Any] = {}
-    if options["search"]:
-        list_params["search"] = options["search"]
-    items = _collect_paginated_get(
-        adapter,
-        "/v2/pd-modes",
-        resource_name="pd modes",
-        params=list_params or None,
-    )
-    redacted = [_redact_value(item) for item in items]
-    return {"items": redacted, "count": len(redacted)}
-
-
-def validate_draft_models_options(
-    *,
-    search: str | None = None,
-    algorithm: str | None = None,
-) -> tuple[str | None, str | None]:
-    """Normalize ``models draft-models`` filter options."""
-
-    return string_or_none(search), string_or_none(algorithm)
-
-
-def discover_draft_models(
-    client: Any,
-    *,
-    search: str | None = None,
-    algorithm: str | None = None,
-) -> dict[str, Any]:
+def discover_draft_models(client, *, search=None, algorithm=None):
     """List catalog draft models for speculative decoding."""
-
-    normalized_search, normalized_algorithm = validate_draft_models_options(
-        search=search,
-        algorithm=algorithm,
-    )
-    params: dict[str, Any] = {}
-    if normalized_search is not None:
-        params["search"] = normalized_search
-    if normalized_algorithm is not None:
-        params["algorithm"] = normalized_algorithm
-    adapter = adapt_client(client)
-    items = _collect_paginated_get(
-        adapter,
-        "/v2/draft-models",
-        resource_name="draft models",
-        params=params or None,
-    )
-    redacted = [_redact_value(item) for item in items]
-    return {"items": redacted, "count": len(redacted)}
+    q, alg = _sn(search), _sn(algorithm)
+    p = {k: v for k, v in (("search", q), ("algorithm", alg)) if v is not None}
+    return _rget(adapt_client(client), "/v2/draft-models", "draft models", p or None)
 
 
-def validate_my_models_options(
-    *,
-    route_id: int | None = None,
-    state: str | None = None,
-    search: str | None = None,
-    categories: Sequence[str] | None = None,
-    sort_by: str | None = None,
-    watch: bool = False,
-) -> tuple[int | None, str | None, str | None, list[str] | None]:
-    """Validate ``models my-models`` arguments before issuing requests."""
-
-    if route_id is not None:
-        _require_positive_int(route_id, option="--id", label="Route ID")
-        if (
-            state is not None
-            or search is not None
-            or categories is not None
-            or sort_by is not None
-            or watch
-        ):
-            raise ArgumentError(
-                "--id cannot be combined with --state, --search, --categories, --sort-by, or --watch.",
-                details={"reason": "my_models_selector_conflict"},
-            )
-        return route_id, None, None, None
+def validate_my_models_options(**kw):
+    """Validate models my-models arguments before issuing requests."""
+    g = kw.get
+    rid, state, search, cats = g("route_id"), g("state"), g("search"), g("categories")
+    sort_by, watch = g("sort_by"), g("watch", False)
+    if rid is not None:
+        _pos(rid, "--id", "Route ID")
+        cfl = not watch and all(x is None for x in (state, search, cats, sort_by))
+        _areq(cfl, "mm_cfl", "my_models_selector_conflict")
+        return rid, None, None, None
     if state is not None and state not in ALLOWED_MY_MODEL_STATES:
-        raise ValidationError(
-            "Invalid state filter.",
-            details={
-                "state": state,
-                "allowed_states": list(ALLOWED_MY_MODEL_STATES),
-            },
-        )
-    normalized_categories = validate_categories_filter(categories, label="Route")
-    normalized_search = string_or_none(search)
-    validate_sort_by(
-        sort_by,
-        allowed_fields=MY_MODELS_SORTABLE_FIELDS,
-        resource_label="accessible model routes",
-    )
-    return None, state, normalized_search, normalized_categories
+        det = {"state": state, "allowed_states": list(ALLOWED_MY_MODEL_STATES)}
+        raise ValidationError("Invalid state filter.", details=det)
+    vcats = validate_categories_filter(cats, label="Route")
+    skw = {"allowed_fields": MY_MODELS_SORTABLE_FIELDS, "resource_label": _MM_LB}
+    validate_sort_by(sort_by, **skw)
+    return None, state, _sn(search), vcats
 
 
-def discover_my_models(
-    client: Any,
-    *,
-    route_id: int | None = None,
-    state: str | None = None,
-    search: str | None = None,
-    categories: Sequence[str] | None = None,
-    sort_by: str | None = None,
-) -> dict[str, Any]:
+def _mm_query(kw, watch=False):
+    vid, st, q, cats = validate_my_models_options(**(kw | {"watch": watch}))
+    skw = {"allowed_fields": MY_MODELS_SORTABLE_FIELDS, "resource_label": _MM_LB}
+    ns = validate_sort_by(kw.get("sort_by"), **skw)
+    p = {"state": st, "search": q, "sort_by": ns, "categories": cats}
+    return vid, {k: v for k, v in p.items() if v}
+
+
+def discover_my_models(client, **kw):
     """List accessible model routes or read one accessible route by ID."""
-
-    valid_id, valid_state, normalized_search, normalized_categories = (
-        validate_my_models_options(
-            route_id=route_id,
-            state=state,
-            search=search,
-            categories=categories,
-            sort_by=sort_by,
-        )
-    )
-    normalized_sort_by = validate_sort_by(
-        sort_by,
-        allowed_fields=MY_MODELS_SORTABLE_FIELDS,
-        resource_label="accessible model routes",
-    )
-    adapter = adapt_client(client)
-    if valid_id is not None:
-        payload = adapter.get_json(f"/v2/my-models/{valid_id}")
-        return {"resource": _redact_value(payload)}
-
-    params: dict[str, Any] = {}
-    if valid_state is not None:
-        params["state"] = valid_state
-    if normalized_search is not None:
-        params["search"] = normalized_search
-    if normalized_categories:
-        params["categories"] = normalized_categories
-    if normalized_sort_by is not None:
-        params["sort_by"] = normalized_sort_by
-    items = _collect_paginated_get(
-        adapter,
-        "/v2/my-models",
-        resource_name="my models",
-        params=params or None,
-    )
-    redacted = [_redact_value(item) for item in items]
-    return {"items": redacted, "count": len(redacted)}
+    vid, params = _mm_query(kw)
+    ad = adapt_client(client)
+    if vid is not None:
+        return {"resource": _rv(ad.get_json(f"/v2/my-models/{vid}"))}
+    return _rget(ad, "/v2/my-models", "my models", params or None)
 
 
-def watch_my_models(
-    client: Any,
-    *,
-    events: Any,
-    state: str | None = None,
-    search: str | None = None,
-    categories: Sequence[str] | None = None,
-    sort_by: str | None = None,
-    watch_timeout: float = 60.0,
-    max_events: int | None = None,
-) -> dict[str, Any]:
+def watch_my_models(client, *, events, watch_timeout=60.0, max_events=None, **kw):
     """Stream watch events for accessible model routes."""
-    from ..clients.watch_stream import watch_collection
-
-    _, valid_state, normalized_search, normalized_categories = (
-        validate_my_models_options(
-            state=state,
-            search=search,
-            categories=categories,
-            sort_by=sort_by,
-            watch=True,
-        )
-    )
-    normalized_sort_by = validate_sort_by(
-        sort_by,
-        allowed_fields=MY_MODELS_SORTABLE_FIELDS,
-        resource_label="accessible model routes",
-    )
-    params: dict[str, Any] = {}
-    if valid_state is not None:
-        params["state"] = valid_state
-    if normalized_search is not None:
-        params["search"] = normalized_search
-    if normalized_categories:
-        params["categories"] = normalized_categories
-    if normalized_sort_by is not None:
-        params["sort_by"] = normalized_sort_by
-    return watch_collection(
-        client,
-        "/v2/my-models",
-        params=params or None,
-        resource_name="accessible model route",
-        scrub_item=_redact_value,
-        scrub_changed=_redact_value,
-        watch_timeout=watch_timeout,
-        max_events=max_events,
-        events=events,
-    )
+    _, p = _mm_query(kw, True)
+    wkw = {"events": events, "params": p or None, "scrub_item": _rv}
+    wkw |= {"scrub_changed": _rv, "watch_timeout": watch_timeout}
+    wkw |= {"max_events": max_events, "resource_name": "accessible model route"}
+    return watch_collection(client, "/v2/my-models", **wkw)

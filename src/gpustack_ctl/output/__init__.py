@@ -1,7 +1,5 @@
 """Public output API for JSON envelopes and pretty CLI rendering."""
 
-from __future__ import annotations
-
 from .envelope import (
     attach_follow_up,
     emit,

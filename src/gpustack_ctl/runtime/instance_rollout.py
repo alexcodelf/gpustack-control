@@ -1,9 +1,4 @@
-"""Reviewed replacement of a fixed instance set, with write-ahead recovery.
-
-Only DELETE of a reviewed old instance is permitted. This module never changes a
-model, scales replicas, creates keys, or retries an uncertain mutation. A resumed
-intent observes the same old id; it cannot turn a replacement into a new target.
-"""
+"""Plan/receipt correlation, bounded rollout execution, and runtime verification."""
 
 from __future__ import annotations
 
@@ -14,778 +9,451 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..clients.gpustack_adapter import adapt_client
-from ..core.errors import CLIError, UserActionRequiredError, ValidationError
-from ..core.read_deadline import (
-    ReadDeadlineExpired,
-    bounded_read,
-    validate_read_deadline_runtime,
-)
-from ..deploy.change_effects import assess_change_effect
-from ..deploy.change_plan import validate_change_plan
-from ..deploy.deployment_identity import (
-    identity_mismatches,
-)
+from ..core import errors as _er
+from ..core import read_deadline as _rd
+from ..core.read_deadline import bounded_read
+from ..deploy import deployment_change as _dc
+from ..deploy import deployment_identity as _di
+from ..inference.inference_execution import err_req_info
 from ..inference.inference_smoke import run_inference_smoke
-from ..models.configuration_identity import compare_configuration_revisions
-from ..models.configuration_snapshot import load_snapshot
-from ..resources.backends import runtime_verification_scope
+from ..models import configuration_identity as _ci
+from ..models import configuration_snapshot as _cs
 from ..resources.write_workflow import write_outcome
-from .rollout_store import create_rollout_record, locked_rollout, observation_only
-from .runtime_configuration import (
-    instance_generation,
-    runtime_binding,
-    runtime_support,
-    unverified_runtime_fields,
-)
-from .runtime_observation import (
-    healthy_instances,
-    list_route_targets,
-    observe_current_runtime,
-    observe_target,
-    read_runtime_evidence,
-    runtime_budget,
-)
+from . import operation_records as _or
+from . import runtime_evidence as _re
+
+D, M = dict[str, Any], Mapping[str, Any]
+healthy_instances, list_route_targets = _re.healthy_instances, _re.list_route_targets
+observe_current_runtime = _re.observe_current_runtime
+observe_target = _re.observe_target
+read_runtime_evidence, runtime_budget = _re.read_runtime_evidence, _re.runtime_budget
+_S_RP = "running error failed starting unreachable"
+_S_OB = "pending scheduled initializing downloading analyzing"
+_REP_STATES = frozenset(_S_RP.split())
+_OBS_STATES = _REP_STATES | frozenset(_S_OB.split())
+_INSP_K = ("id", "worker_id", "state", "restart_count")
+_REP0 = dict(remote_write=False, inference_requests=0, remote_consumption_unknown=False)
+_RB0 = dict(_REP0, operation_phase="planning", journal_created=False)
+_REP0 |= dict(operation_phase="observation", runtime_verification="not_run")
+_REP0 |= dict(journal_persistence="confirmed")
+_RC0 = {"status": "unknown", "reason": "runtime_verification_required"}
+_SP0 = {"strategy": "serial", "max_unavailable": 1, "downtime_possible": True}
+_OBS_K = ("id", "worker_id")
+_M_BLK = "Instance rollout cannot establish the required evidence; no additional deletion was sent."
+_M_TTL = "Rollout requires finite positive total/preflight timeouts (<=3600s) and interval (<=60s)."
+_M_DEL_UNK = "Resume the same rollout file to observe; the intent will not be resent."
+_M_NEXT = "Inspect this same rollout and its persistence status; do not retry uncertain deletions using a new plan."
+_M_REV = "Review the fixed old instance ids and affected routes, then run models rollout apply --confirm."
+
+
+def _map(v):
+    return isinstance(v, Mapping)
 
 
 def _blocked(reason: str, **details: Any) -> None:
-    raise UserActionRequiredError(
-        "Instance rollout cannot establish the required evidence; no additional deletion was sent.",
-        details={"reason": reason, **details},
-    )
+    raise _er.UserActionRequiredError(_M_BLK, details={"reason": reason, **details})
 
 
 def _observe_bounded(seconds: float, operation: Callable[[], Any]) -> Any:
     try:
         return bounded_read(seconds, operation)
-    except ReadDeadlineExpired:
+    except _rd.ReadDeadlineExpired:
         _blocked("rollout_observation_timeout", status="unknown")
 
 
-def correlate_receipt(
-    client: Any, plan: Mapping[str, Any], receipt: Mapping[str, Any]
-) -> dict[str, Any]:
-    adapter = adapt_client(client)
-    connection = adapter.connection_identity()
-    checked = validate_change_plan(
-        plan,
-        expected_url=connection["server_url"],
-        expected_organization_id=connection.get("requested_organization_id"),
-        allow_expired=True,
-    )
-    if (
-        not isinstance(receipt, Mapping)
-        or receipt.get("request_outcome") != "succeeded"
-    ):
+def correlate_receipt(client: Any, plan: M, receipt: M) -> D:
+    """Verify plan, apply receipt, server identity, and post-write configuration match."""
+    conn = adapt_client(client).connection_identity()
+    kw = {"expected_url": conn["server_url"], "allow_expired": True}
+    kw["expected_organization_id"] = conn.get("requested_organization_id")
+    ch = _dc.validate_change_plan(plan, **kw)
+    if not _map(receipt) or receipt.get("request_outcome") != "succeeded":
         _blocked("rollout_apply_receipt_required")
-    if any(receipt.get(field) != checked[field] for field in ("plan_id", "plan_hash")):
+    ident, rid = ch["target_identity"], receipt.get("identity")
+    if any(receipt.get(f) != ch[f] for f in ("plan_id", "plan_hash")):
         _blocked("rollout_receipt_mismatch")
-    identity = checked["target_identity"]
-    if not isinstance(receipt.get("identity"), Mapping) or identity_mismatches(
-        identity, receipt["identity"]
-    ):
+    if not _map(rid) or _di.identity_mismatches(ident, rid):
         _blocked("rollout_receipt_identity_mismatch")
-    if connection["server_url"] != identity.get("server_url"):
+    if conn["server_url"] != ident.get("server_url"):
         _blocked("rollout_server_mismatch")
-    expected = checked.get("configuration_after_revision")
-    verification = receipt.get("verification", {})
-    comparison = (
-        compare_configuration_revisions(
-            expected,
-            verification.get("configuration_revision"),
-            allow_runtime_meta_sync=True,
-        )
-        if isinstance(expected, Mapping) and isinstance(verification, Mapping)
-        else {"status": "unknown", "fields": ["configuration_revision"]}
-    )
-    if (
-        not isinstance(expected, Mapping)
-        or expected.get("configuration") != checked.get("configuration_after")
-        or not isinstance(verification, Mapping)
-        or verification.get("configuration") not in {"matched", "unchanged"}
-        or comparison["status"] != "matched"
-    ):
-        _blocked(
-            "rollout_configuration_evidence_incomplete",
-            configuration_status=(
-                verification.get("configuration")
-                if isinstance(verification, Mapping)
-                else None
-            ),
-            revision_comparison_status=comparison["status"],
-            mismatched_fields=list(comparison.get("fields") or []),
-        )
-    if receipt.get("phase") != (
-        "no_changes" if checked["status"] == "no_changes" else "written"
-    ):
+    exp, ver = ch.get("configuration_after_revision"), receipt.get("verification", {})
+    comp = {"status": "unknown", "fields": ["configuration_revision"]}
+    if _map(exp) and _map(ver):
+        kw_r, vr = {"allow_runtime_meta_sync": True}, ver.get("configuration_revision")
+        comp = _ci.compare_configuration_revisions(exp, vr, **kw_r)
+    vc = ver.get("configuration") if _map(ver) else None
+    bad_v = not _map(exp) or exp.get("configuration") != ch.get("configuration_after")
+    if bad_v or vc not in {"matched", "unchanged"} or comp["status"] != "matched":
+        ec = {"configuration_status": vc, "revision_comparison_status": comp["status"]}
+        ec["mismatched_fields"] = list(comp.get("fields") or [])
+        _blocked("rollout_configuration_evidence_incomplete", **ec)
+    exp_ph = "no_changes" if ch["status"] == "no_changes" else "written"
+    if receipt.get("phase") != exp_ph:
         _blocked("rollout_receipt_phase_mismatch")
-    return checked
+    return ch
 
 
-def _recovery_provenance(
-    plan: Mapping[str, Any], snapshot_path: str | None
-) -> dict[str, str]:
-    """Recovery is a reviewed baseline restore, not a force flag on any plan."""
+def _recovery_provenance(plan, snapshot_path):
     if plan.get("plan_kind") != "restore" or not snapshot_path:
         _blocked("recovery_snapshot_required")
-    snapshot = load_snapshot(snapshot_path)
-    if (
-        snapshot.get("restoration_complete") is not True
-        or snapshot["snapshot_id"] != plan.get("source_snapshot_id")
-        or snapshot["configuration"] != plan["configuration_after"]
-        or identity_mismatches(snapshot["identity"], plan["target_identity"])
-        or compare_configuration_revisions(
-            snapshot.get("configuration_revision"), plan["configuration_after_revision"]
-        )["status"]
-        != "matched"
-    ):
+    snap = _cs.load_snapshot(snapshot_path)
+    cr, ar = snap.get("configuration_revision"), plan["configuration_after_revision"]
+    rev_c = _ci.compare_configuration_revisions(cr, ar)
+    sid, ca = plan.get("source_snapshot_id"), plan["configuration_after"]
+    bad = snap.get("restoration_complete") is not True or snap["snapshot_id"] != sid
+    bad = bad or snap["configuration"] != ca or rev_c["status"] != "matched"
+    if bad or _di.identity_mismatches(snap["identity"], plan["target_identity"]):
         _blocked("recovery_snapshot_mismatch")
-    return {
-        "snapshot_id": snapshot["snapshot_id"],
-        "snapshot_hash": snapshot["snapshot_hash"],
-    }
+    return {"snapshot_id": snap["snapshot_id"], "snapshot_hash": snap["snapshot_hash"]}
 
 
-def _replacement_health(
-    instances: list[dict[str, Any]],
-    replicas: int,
-    pending_old_ids: set[int],
-    purpose: str,
-) -> bool:
-    """Recovery tolerates failed old instances, never a failed new replacement."""
+def _replacement_health(instances, replicas, pending_old_ids, purpose):
     if purpose == "update":
         return healthy_instances(instances, replicas)
-    allowed = {"running", "error", "failed", "starting", "unreachable"}
-    return len(instances) == replicas and all(
-        i.get("state") in allowed
-        if i.get("id") in pending_old_ids
-        else i.get("state") == "running"
-        for i in instances
-    )
+    for i in instances:
+        allow = _REP_STATES if i.get("id") in pending_old_ids else {"running"}
+        if i.get("state") not in allow:
+            return False
+    return len(instances) == replicas
 
 
-def prepare_rollout(
-    client: Any,
-    *,
-    plan: Mapping[str, Any],
-    applied_result: Mapping[str, Any],
-    path: str,
-    ttl_seconds: int = 1800,
-    purpose: str = "update",
-    snapshot_path: str | None = None,
-) -> dict[str, Any]:
-    validate_read_deadline_runtime()
-    if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 3600:
-        raise ValidationError("Rollout TTL must be between 1 and 3600 seconds.")
-    if purpose not in {"update", "recovery"} or (
-        purpose == "update" and snapshot_path is not None
-    ):
-        raise ValidationError("Use a baseline snapshot only with --purpose recovery.")
-    checked = correlate_receipt(client, plan, applied_result)
-    recovery = (
-        _recovery_provenance(checked, snapshot_path) if purpose == "recovery" else None
+def _rec_blocked_data(spec, mid, insts, rep, exc):
+    obs = []
+    for i in insts:
+        row = {k: v if type(v := i.get(k)) is int else None for k in _OBS_K}
+        s = i.get("state")
+        obs.append(row | {"state": s if s in _OBS_STATES else "unknown"})
+    rsn = exc.details.get("reason", exc.code)
+    rb = {"status": "blocked", "reason": rsn, "source": "current_model_instances"}
+    rb |= {"observed_at": datetime.now(UTC).isoformat(), "observed_instances": obs}
+    rb["expected_replicas"] = rep if type(rep) is int else None
+    rb["after_observation"] = "operator_decision_required"
+    w_cmd = f"gpustackctl models wait --id {mid} --wait-timeout 30 --wait-interval 2"
+    cmds = (
+        f"gpustackctl models status --id {mid}",
+        w_cmd,
+        f"gpustackctl models logs --id {mid} --tail 50",
     )
+    cfg = {"status": "matched", "revision": spec["configuration_revision"]}
+    out = dict(_RB0, identity=spec["identity"], configuration=cfg, recovery=rb)
+    d0 = {"kind": "observe", "requires_confirmation": False}
+    return out | {"next_actions": [d0 | {"command": c} for c in cmds]}
+
+
+def prepare_rollout(client: Any, **o) -> D:
+    """Create a locked write-ahead journal covering the fixed set of old instances."""
+    plan, applied_result, path = o["plan"], o["applied_result"], o["path"]
+    ttl, purpose = o.get("ttl_seconds", 1800), o.get("purpose", "update")
+    snapshot_path = o.get("snapshot_path")
+    _rd.validate_read_deadline_runtime()
+    if type(ttl) is not int or not 1 <= ttl <= 3600:
+        raise _er.ValidationError("Rollout TTL must be between 1 and 3600 seconds.")
+    bad_snap = purpose == "update" and snapshot_path is not None
+    if purpose not in {"update", "recovery"} or bad_snap:
+        m_s = "Use a baseline snapshot only with --purpose recovery."
+        raise _er.ValidationError(m_s)
+    ch = correlate_receipt(client, plan, applied_result)
     adapter = adapt_client(client)
-    spec = {
-        "identity": checked["target_identity"],
-        "configuration_revision": checked["configuration_after_revision"],
-        "source_plan_id": checked["plan_id"],
-        "source_plan_hash": checked["plan_hash"],
-        "changed_fields": sorted(checked["changes"]),
-        "purpose": purpose,
-        "recovery": recovery,
-    }
+    spec: D = {"identity": ch["target_identity"], "source_plan_id": ch["plan_id"]}
+    cf = sorted(ch["changes"])
+    spec |= {"source_plan_hash": ch["plan_hash"], "changed_fields": cf}
+    spec["configuration_revision"] = ch["configuration_after_revision"]
+    is_rec = purpose == "recovery"
+    rec_p = _recovery_provenance(ch, snapshot_path) if is_rec else None
+    spec |= {"purpose": purpose, "recovery": rec_p}
 
-    def observe():
-        model, instances = observe_target(adapter, spec, rollout=True)
-        return model, instances, list_route_targets(adapter, model["id"])
+    def _read():
+        m, ins = observe_target(adapter, spec, rollout=True)
+        return m, ins, list_route_targets(adapter, m["id"])
 
-    model, instances, targets = _observe_bounded(10.0, observe)
-    replicas = model.get("replicas")
+    model, insts, tgts = _observe_bounded(10.0, _read)
+    rep = model.get("replicas")
     try:
-        if model.get("roles"):
-            _blocked(
-                "rollout_group_models_unsupported"
-                if purpose == "update"
-                else "recovery_group_models_unsupported"
-            )
-        if (
-            type(replicas) is not int
-            or not 1 <= replicas <= 32
-            or not _replacement_health(
-                instances, replicas, {i.get("id") for i in instances}, purpose
-            )
-        ):
-            _blocked(
-                "rollout_requires_healthy_fixed_replica_set"
-                if purpose == "update"
-                else "recovery_requires_fixed_replica_set"
-            )
-        if any(
-            (i.get("distributed_servers") or {}).get("subordinate_workers")
-            for i in instances
-        ):
+        if bool(model.get("roles")):
+            gm = "recovery" if is_rec else "rollout"
+            _blocked(f"{gm}_group_models_unsupported")
+        ids = {i.get("id") for i in insts}
+        rep_ok = type(rep) is int and 1 <= rep <= 32
+        if not rep_ok or not _replacement_health(insts, rep, ids, purpose):
+            pfx = "recovery_requires" if is_rec else "rollout_requires_healthy"
+            _blocked(f"{pfx}_fixed_replica_set")
+        subs = [i.get("distributed_servers") or {} for i in insts]
+        if any(s.get("subordinate_workers") for s in subs):
             _blocked("distributed_runtime_verification_unsupported")
-        generations = sorted(
-            [instance_generation(i) for i in instances], key=lambda i: i["id"]
-        )
-    except CLIError as exc:
+        gens = _re.sorted_generations(insts)
+    except _er.CLIError as exc:
         if purpose == "recovery":
-            exc.data = {
-                "operation_phase": "planning",
-                "identity": spec["identity"],
-                "configuration": {
-                    "status": "matched",
-                    "revision": spec["configuration_revision"],
-                },
-                "remote_write": False,
-                "inference_requests": 0,
-                "remote_consumption_unknown": False,
-                "journal_created": False,
-                "recovery": {
-                    "status": "blocked",
-                    "reason": exc.details.get("reason", exc.code),
-                    "source": "current_model_instances",
-                    "observed_at": datetime.now(UTC).isoformat(),
-                    "expected_replicas": replicas if type(replicas) is int else None,
-                    "observed_instances": [
-                        {
-                            "id": i.get("id") if type(i.get("id")) is int else None,
-                            "worker_id": i.get("worker_id")
-                            if type(i.get("worker_id")) is int
-                            else None,
-                            "state": i.get("state")
-                            if i.get("state")
-                            in (
-                                "running",
-                                "error",
-                                "failed",
-                                "starting",
-                                "unreachable",
-                                "pending",
-                                "scheduled",
-                                "initializing",
-                                "downloading",
-                                "analyzing",
-                            )
-                            else "unknown",
-                        }
-                        for i in instances
-                    ],
-                    "after_observation": "operator_decision_required",
-                },
-                "next_actions": [
-                    {
-                        "kind": "observe",
-                        "command": command,
-                        "requires_confirmation": False,
-                    }
-                    for command in (
-                        f"gpustackctl models status --id {model['id']}",
-                        f"gpustackctl models wait --id {model['id']} --wait-timeout 30 --wait-interval 2",
-                        f"gpustackctl models logs --id {model['id']} --tail 50",
-                    )
-                ],
-            }
+            exc.data = _rec_blocked_data(spec, model["id"], insts, rep, exc)
         raise
     now = datetime.now(UTC)
-    spec.update(
-        replicas=replicas,
-        old_instances=generations,
-        affected_targets=targets,
-        strategy="serial",
-        max_unavailable=1,
-        downtime_possible=True,
-        downtime_ack_required=replicas == 1 or purpose == "recovery",
-        created_at=now.isoformat(),
-        expires_at=(now + timedelta(seconds=ttl_seconds)).isoformat(),
-    )
-    record = create_rollout_record(path, spec)
-    return {
-        "rollout": record,
-        "rollout_file": path,
-        "remote_write": False,
-        "next_action": "Review the fixed old instance ids and affected routes, then run models rollout apply --confirm.",
-    }
+    exp_at = (now + timedelta(seconds=ttl)).isoformat()
+    downtime = rep == 1 or purpose == "recovery"
+    spec |= dict(_SP0, replicas=rep, old_instances=gens, affected_targets=tgts)
+    spec |= {"downtime_ack_required": downtime, "created_at": now.isoformat()}
+    spec["expires_at"] = exp_at
+    res = {"rollout": _or.create_rollout_record(path, spec), "rollout_file": path}
+    return res | {"remote_write": False, "next_action": _M_REV}
 
 
-def _read_with_budget(
-    adapter: Any,
-    spec: dict[str, Any],
-    deadline: float,
-    *,
-    retry_callback: Callable[[str], None] | None = None,
-):
-    """Retry transient reads within the original budget; never retry a mutation.
-
-    A ten-second observation ceiling is not the rollout's total deadline. Each
-    retry repeats the whole identity/configuration observation, so stale or
-    partially collected facts cannot authorize the next deletion.
-    """
+def _read_with_budget(adapter, spec, deadline, *, retry_callback=None):
+    """Retry transient reads within the rollout budget without repeating mutations."""
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if (rem := deadline - time.monotonic()) <= 0:
             _blocked("rollout_wait_timeout")
         try:
+            rd_to = min(10.0, rem)
             return bounded_read(
-                min(10.0, remaining),
-                lambda: observe_target(adapter, spec, rollout=True),
+                rd_to, lambda: observe_target(adapter, spec, rollout=True)
             )
-        except ReadDeadlineExpired:
+        except _rd.ReadDeadlineExpired:
             reason = "observation_read_timeout"
-        except CLIError as exc:
+        except _er.CLIError as exc:
             if exc.code != "remote_unavailable":
                 raise
             reason = "observation_temporarily_unavailable"
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if (rem := deadline - time.monotonic()) <= 0:
             _blocked("rollout_wait_timeout")
         if retry_callback:
             retry_callback(reason)
-        time.sleep(min(1.0, remaining))
+        time.sleep(min(1.0, rem))
 
 
-def execute_rollout(
-    client: Any,
-    *,
-    path: str,
-    confirmed: bool,
-    allow_downtime: bool,
-    inference_api_key: str = "",
-    require_observation_only: bool = False,
-    timeout_seconds: float = 600.0,
-    interval_seconds: float = 2.0,
-    smoke_timeout_seconds: float = 30.0,
-    progress_callback: Callable[[dict[str, Any]], None] | None = None,
-) -> dict[str, Any]:
+def execute_rollout(client, **o):
+    """Execute or resume serial replacement of a fixed old-instance set."""
+    path, confirmed, allow_downtime = o["path"], o["confirmed"], o["allow_downtime"]
+    inf_key = o.get("inference_api_key", "")
+    obs_only = o.get("require_observation_only", False)
+    ts, iv = o.get("timeout_seconds", 600.0), o.get("interval_seconds", 2.0)
+    st_s, pcb = o.get("smoke_timeout_seconds", 30.0), o.get("progress_callback")
     if not confirmed:
         _blocked("rollout_confirmation_required")
-    if (
-        not math.isfinite(timeout_seconds)
-        or not 0 < timeout_seconds <= 3600
-        or not math.isfinite(interval_seconds)
-        or not 0 < interval_seconds <= 60
-        or not math.isfinite(smoke_timeout_seconds)
-        or not 0 < smoke_timeout_seconds <= 3600
-    ):
-        raise ValidationError(
-            "Rollout requires finite positive total/preflight timeouts (<=3600s) and interval (<=60s)."
-        )
-    validate_read_deadline_runtime()
-    adapter = adapt_client(client)
-    deadline = time.monotonic() + timeout_seconds
-    with locked_rollout(path) as store:
-        record, spec = store.record, store.record["spec"]
-        purpose = spec.get(
-            "purpose", "update"
-        )  # v1 always retains normal-update semantics.
-        no_pending_writes = observation_only(record)
-        report = {
-            "rollout": record,
-            "rollout_file": path,
-            "identity": spec["identity"],
-            "operation_phase": "observation",
-            "remote_write": False,
-            "inference_requests": 0,
-            "remote_consumption_unknown": False,
-            "deletion_attempts": [],
-            "journal_persistence": "confirmed",
-            "inference_preflight": "not_required_for_recovery"
-            if purpose == "recovery"
-            else "not_repeated"
-            if no_pending_writes
-            else "not_attempted",
-            "runtime_configuration": {
-                "status": "unknown",
-                "reason": "runtime_verification_required",
-            },
-        }
-        if require_observation_only and not no_pending_writes:
+    lims = ((ts, 3600), (iv, 60), (st_s, 3600))
+    if any(not math.isfinite(v) or not 0 < v <= hi for v, hi in lims):
+        raise _er.ValidationError(_M_TTL)
+    _rd.validate_read_deadline_runtime()
+    adapter, dl = adapt_client(client), time.monotonic() + ts
+    with _or.locked_rollout(path) as store:
+        rec, sp = store.record, store.record["spec"]
+        purpose, no_pend = sp.get("purpose", "update"), _or.observation_only(rec)
+        pf_u = "not_repeated" if no_pend else "not_attempted"
+        pf = "not_required_for_recovery" if purpose == "recovery" else pf_u
+        rep: D = dict(_REP0, rollout=rec, rollout_file=path, identity=sp["identity"])
+        rep |= {"deletion_attempts": [], "inference_preflight": pf}
+        rep["runtime_configuration"] = dict(_RC0)
+        if obs_only and not no_pend:
             _blocked("rollout_observation_only_has_pending_writes")
-        if purpose == "update" and not no_pending_writes:
-            adapter.validate_restricted_inference_key(inference_api_key)
+        if (sp["replicas"] == 1 or purpose == "recovery") and not allow_downtime:
+            aff = [t["route_id"] for t in sp["affected_targets"]]
+            _blocked("rollout_downtime_ack_required", affected_routes=aff)
+        if purpose == "update" and not no_pend:
+            adapter.validate_restricted_inference_key(inf_key)
 
-        def observation_retry(reason: str) -> None:
-            if progress_callback:
-                progress_callback(
-                    {
-                        "phase": "observing",
-                        "observation_stale": True,
-                        "reason": reason,
-                        "message": "State read failed; retrying observation within the remaining budget.",
-                        "elapsed_seconds": timeout_seconds
-                        - max(0, deadline - time.monotonic()),
-                        "identity": spec["identity"],
-                    }
-                )
+        def _prog(ph, **kw):
+            if pcb:
+                el = ts - max(0, dl - time.monotonic())
+                pd = {"phase": ph, "elapsed_seconds": el, "identity": sp["identity"]}
+                pcb(pd | kw)
 
-        if (spec["replicas"] == 1 or purpose == "recovery") and not allow_downtime:
-            _blocked(
-                "rollout_downtime_ack_required",
-                affected_routes=[t["route_id"] for t in spec["affected_targets"]],
-            )
-        try:
-            _, instances = _read_with_budget(
-                adapter, spec, deadline, retry_callback=observation_retry
-            )
-            if record["phase"] == "complete":
-                _require_completed_generations(record, instances)
-                report["operation_phase"] = "completed"
-                return report
-            credential_verified = purpose == "recovery"
-            old_ids = {i["id"] for i in spec["old_instances"]}
-            for old in spec["old_instances"]:
-                key = str(old["id"])
-                if record["deletions"][key] == "gone":
-                    continue
-                if record["deletions"][key] == "rejected":
-                    _blocked(
-                        "rollout_deletion_rejected_replan_required",
-                        instance_id=old["id"],
-                    )
-                if record["deletions"][key] == "pending":
-                    if datetime.fromisoformat(spec["expires_at"]) <= datetime.now(UTC):
-                        _blocked("rollout_plan_expired")
-                    if not credential_verified:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            _blocked("rollout_wait_timeout")
-                        report["operation_phase"] = "inference_preflight"
-                        report["inference_preflight_limits"] = {
-                            "timeout_seconds": min(smoke_timeout_seconds, remaining),
-                            "max_tokens": 256,
-                        }
-                        smoke, _ = run_inference_smoke(
-                            client,
-                            management_base_url=spec["identity"]["server_url"],
-                            route_name=spec["identity"].get("effective_name")
-                            or spec["identity"]["route_name"],
-                            expected_route_id=spec["identity"]["route_id"],
-                            api_key=inference_api_key,
-                            timeout_seconds=min(smoke_timeout_seconds, remaining),
-                            max_tokens=256,
-                        )
-                        report.update(
-                            smoke=smoke,
-                            inference_requests=smoke["request_count"],
-                            remote_consumption_unknown=smoke[
-                                "remote_consumption_unknown"
-                            ],
-                            inference_preflight="verified",
-                        )
-                        credential_verified = True
-                    report["operation_phase"] = "instance_preflight"
-                    _, instances = _read_with_budget(
-                        adapter, spec, deadline, retry_callback=observation_retry
-                    )
-                    current = {i["id"]: i for i in instances}
-                    expected = {
-                        i["id"]: i
-                        for i in spec["old_instances"]
-                        if record["deletions"][str(i["id"])] == "pending"
-                    }
-                    expected.update({i["id"]: i for i in record["replacements"]})
-                    if (
-                        not _replacement_health(
-                            instances,
-                            spec["replicas"],
-                            {
-                                i["id"]
-                                for i in spec["old_instances"]
-                                if record["deletions"][str(i["id"])] == "pending"
-                            },
-                            purpose,
-                        )
-                        or set(current) != set(expected)
-                        or any(
-                            instance_generation(current[i]) != expected[i]
-                            for i in expected
-                        )
-                    ):
-                        _blocked("rollout_instance_drift")
-                    report["operation_phase"] = "write_intent"
-                    record["phase"] = "running"
-                    record["deletions"][key] = "intent"
-                    store.save()  # Durable before submission, including crashes after send.
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        # Nothing was sent; keep the journal retryable.
-                        record["deletions"][key] = "pending"
-                        store.save()
-                        _blocked("rollout_wait_timeout")
-                    try:
-                        report["operation_phase"] = "deletion"
-                        report["remote_write"] = True
-                        attempt = {
-                            "instance_id": old["id"],
-                            "request_outcome": "unknown",
-                        }
-                        report["deletion_attempts"].append(attempt)
-                        adapter.delete_runtime_instance_once(
-                            old["id"], timeout_seconds=min(10.0, remaining)
-                        )
-                    except (Exception, KeyboardInterrupt) as exc:
-                        outcome = write_outcome(exc)
-                        if outcome == "not_sent":
-                            attempt["request_outcome"] = "not_sent"
-                            report["remote_write"] = any(
-                                item["request_outcome"] != "not_sent"
-                                for item in report["deletion_attempts"]
-                            )
-                            record["deletions"][key] = "pending"
-                            if not isinstance(exc, CLIError):
-                                store.save()
-                            raise
-                        if outcome == "failed":
-                            attempt["request_outcome"] = "failed"
-                            record["deletions"][key] = "rejected"
-                            raise
-                        _blocked(
-                            "rollout_delete_outcome_unknown",
-                            instance_id=old["id"],
-                            next_action="Resume the same rollout file to observe; the intent will not be resent.",
-                        )
-                    attempt["request_outcome"] = "succeeded"
-                    record["deletions"][key] = "accepted"
-                    store.save()
-                # Both accepted and uncertain intents are observation-only on resume.
-                report["operation_phase"] = "replacement_wait"
-                while True:
-                    _, instances = _read_with_budget(
-                        adapter, spec, deadline, retry_callback=observation_retry
-                    )
-                    current_ids = {i["id"] for i in instances}
-                    remaining_old = {
-                        i for i in old_ids if record["deletions"][str(i)] == "pending"
-                    }
-                    if old["id"] not in current_ids and _replacement_health(
-                        instances, spec["replicas"], remaining_old, purpose
-                    ):
-                        if current_ids & old_ids != remaining_old:
-                            _blocked("rollout_instance_drift")
-                        for existing in record["replacements"]:
-                            current = next(
-                                (i for i in instances if i["id"] == existing["id"]),
-                                None,
-                            )
-                            if (
-                                current is None
-                                or instance_generation(current) != existing
-                            ):
-                                _blocked("rollout_replacement_drift")
-                        record["deletions"][key] = "gone"
-                        record["replacements"] = sorted(
-                            [
-                                instance_generation(i)
-                                for i in instances
-                                if i["id"] not in old_ids
-                            ],
-                            key=lambda i: i["id"],
-                        )
-                        store.save()
-                        break
-                    if progress_callback:
-                        progress_callback(
-                            {
-                                "phase": "replacing",
-                                "instance_id": old["id"],
-                                "ready_replicas": sum(
-                                    i.get("state") == "running" for i in instances
-                                ),
-                                "expected_replicas": spec["replicas"],
-                                "elapsed_seconds": timeout_seconds
-                                - max(0, deadline - time.monotonic()),
-                                "identity": spec["identity"],
-                                "instances": [
-                                    {"id": i.get("id"), "state": i.get("state")}
-                                    for i in instances
-                                ],
-                            }
-                        )
-                    time.sleep(
-                        min(interval_seconds, max(0, deadline - time.monotonic()))
-                    )
-            record["phase"] = "complete"
-            record["last_error"] = None
+        def obs_retry(reason):
+            m = "State read failed; retrying observation within the remaining budget."
+            _prog("observing", observation_stale=True, reason=reason, message=m)
+
+        def _insts():
+            return _read_with_budget(adapter, sp, dl, retry_callback=obs_retry)[1]
+
+        def delete_one(old_id, key):
+            rep["operation_phase"] = "instance_preflight"
+            insts, dels, oi = _insts(), rec["deletions"], sp["old_instances"]
+            curr = {i["id"]: i for i in insts}
+            old_e = {i["id"]: i for i in oi if dels[str(i["id"])] == "pending"}
+            exp = old_e | {i["id"]: i for i in rec["replacements"]}
+            ok_h = _replacement_health(insts, sp["replicas"], set(old_e), purpose)
+            gen_bad = any(_re.instance_generation(curr[i]) != exp[i] for i in exp)
+            if not ok_h or set(curr) != set(exp) or gen_bad:
+                _blocked("rollout_instance_drift")
+            rep["operation_phase"], rec["phase"] = "write_intent", "running"
+            dels[key] = "intent"
             store.save()
-            report["operation_phase"] = "completed"
-            report["runtime_verification"] = "required"
-            return report
-        except (CLIError, KeyboardInterrupt) as exc:
-            reason = (
-                exc.details.get("reason", exc.code)
-                if isinstance(exc, CLIError)
-                else "rollout_interrupted"
-            )
-            if isinstance(exc, KeyboardInterrupt):
-                exc = UserActionRequiredError(
-                    "Rollout interrupted; completed operation evidence is retained.",
-                    details={"reason": reason},
-                )
-            if (
-                report["operation_phase"] == "inference_preflight"
-                and "smoke" not in report
-            ):
-                raw_count = exc.details.get("request_count")
-                count = raw_count if type(raw_count) is int and raw_count >= 0 else 0
-                unknown = exc.details.get("remote_consumption_unknown", raw_count != 0)
-                report.update(
-                    inference_requests=count,
-                    remote_consumption_unknown=unknown,
-                    inference_preflight="unknown" if unknown else "failed",
-                    smoke={
-                        "smoke_success": False,
-                        "request_count": count,
-                        "remote_consumption_unknown": unknown,
-                        "error": {"code": exc.code, "reason": reason},
-                    },
-                )
-            record["last_error"] = reason
-            if reason == "rollout_record_write_failed":
-                report["journal_persistence"] = "unknown"
-                report["journal_error"] = {"code": exc.code, "reason": reason}
-            else:
+            if (rem := dl - time.monotonic()) <= 0:
+                dels[key] = "pending"
+                store.save()
+                _blocked("rollout_wait_timeout")
+            att = {"instance_id": old_id, "request_outcome": "unknown"}
+            try:
+                rep["operation_phase"], rep["remote_write"] = "deletion", True
+                rep["deletion_attempts"].append(att)
+                dt = min(10.0, rem)
+                adapter.delete_runtime_instance_once(old_id, timeout_seconds=dt)
+            except (Exception, KeyboardInterrupt) as exc:
+                if (out := write_outcome(exc)) not in {"not_sent", "failed"}:
+                    kw = {"instance_id": old_id, "next_action": _M_DEL_UNK}
+                    _blocked("rollout_delete_outcome_unknown", **kw)
+                att["request_outcome"] = out
+                dels[key] = "pending" if out == "not_sent" else "rejected"
+                atts, ro = rep["deletion_attempts"], "request_outcome"
+                rep["remote_write"] = any(a[ro] != "not_sent" for a in atts)
+                if out == "not_sent" and not isinstance(exc, _er.CLIError):
+                    store.save()
+                raise
+            att["request_outcome"], dels[key] = "succeeded", "accepted"
+            store.save()
+
+        def wait_rep(old_id, key, old_ids):
+            rep["operation_phase"] = "replacement_wait"
+            while True:
+                insts = _insts()
+                cids, dels = {i["id"] for i in insts}, rec["deletions"]
+                rem_old = {i for i in old_ids if dels[str(i)] == "pending"}
+                ok_r = _replacement_health(insts, sp["replicas"], rem_old, purpose)
+                if old_id not in cids and ok_r:
+                    if cids & old_ids != rem_old:
+                        _blocked("rollout_instance_drift")
+                    cur_m = {i["id"]: i for i in insts}
+                    for er in rec["replacements"]:
+                        cur = cur_m.get(er["id"])
+                        if cur is None or _re.instance_generation(cur) != er:
+                            _blocked("rollout_replacement_drift")
+                    rem_ins = [i for i in insts if i["id"] not in old_ids]
+                    dels[key] = "gone"
+                    rec["replacements"] = _re.sorted_generations(rem_ins)
+                    store.save()
+                    return
+                rr = sum(i.get("state") == "running" for i in insts)
+                il = [{"id": i.get("id"), "state": i.get("state")} for i in insts]
+                kw = {"instance_id": old_id, "ready_replicas": rr, "instances": il}
+                _prog("replacing", expected_replicas=sp["replicas"], **kw)
+                time.sleep(min(iv, max(0, dl - time.monotonic())))
+
+        try:
+            insts = _insts()
+            if rec["phase"] == "complete":
+                _require_completed_generations(rec, insts)
+                return rep | {"operation_phase": "completed"}
+            cred_ok = purpose == "recovery"
+            old_ids, ident = {i["id"] for i in sp["old_instances"]}, sp["identity"]
+            for old in sp["old_instances"]:
+                key, old_id = str(old["id"]), old["id"]
+                if (st := rec["deletions"][key]) == "gone":
+                    continue
+                if st == "rejected":
+                    r_rj = "rollout_deletion_rejected_replan_required"
+                    _blocked(r_rj, instance_id=old_id)
+                if st == "pending":
+                    if datetime.fromisoformat(sp["expires_at"]) <= datetime.now(UTC):
+                        _blocked("rollout_plan_expired")
+                    if not cred_ok:
+                        if (rem := dl - time.monotonic()) <= 0:
+                            _blocked("rollout_wait_timeout")
+                        lim = min(st_s, rem)
+                        rep["operation_phase"] = "inference_preflight"
+                        lim_d = {"timeout_seconds": lim, "max_tokens": 256}
+                        rep["inference_preflight_limits"] = lim_d
+                        rn = ident.get("effective_name") or ident["route_name"]
+                        kw = {"management_base_url": ident["server_url"]}
+                        kw |= {"route_name": rn, "expected_route_id": ident["route_id"]}
+                        kw |= {"max_tokens": 256, "api_key": inf_key}
+                        sm, _ = run_inference_smoke(client, **kw, timeout_seconds=lim)
+                        ru = sm["remote_consumption_unknown"]
+                        rep |= {"smoke": sm, "inference_requests": sm["request_count"]}
+                        rep |= {"inference_preflight": "verified"}
+                        rep["remote_consumption_unknown"] = ru
+                        cred_ok = True
+                    delete_one(old_id, key)
+                wait_rep(old_id, key, old_ids)
+            rec["phase"], rec["last_error"] = "complete", None
+            store.save()
+            rep["operation_phase"] = "completed"
+            rep["runtime_verification"] = "required"
+            return rep
+        except (_er.CLIError, KeyboardInterrupt) as exc:
+            is_c = isinstance(exc, _er.CLIError)
+            rsn = exc.details.get("reason", exc.code) if is_c else "rollout_interrupted"
+            if not is_c:
+                m = "Rollout interrupted; completed operation evidence is retained."
+                exc = _er.UserActionRequiredError(m, details={"reason": rsn})
+            if rep["operation_phase"] == "inference_preflight" and "smoke" not in rep:
+                cnt, unk = err_req_info(exc.details)
+                sm_d = {"smoke_success": False, "request_count": cnt}
+                sm_d |= {"error": {"code": exc.code, "reason": rsn}}
+                sm_d["remote_consumption_unknown"] = unk
+                pf_st = "unknown" if unk else "failed"
+                rep |= {"inference_requests": cnt, "remote_consumption_unknown": unk}
+                rep |= {"smoke": sm_d, "inference_preflight": pf_st}
+            j_err = exc if rsn == "rollout_record_write_failed" else None
+            rec["last_error"] = rsn
+            if j_err is None:
                 try:
                     store.save()
-                except CLIError as save_error:
-                    report["journal_persistence"] = "unknown"
-                    report["journal_error"] = {
-                        "code": save_error.code,
-                        "reason": save_error.details.get("reason"),
-                    }
-            exc.data = report
-            exc.details.update(
-                rollout_file=path,
-                deletion_states=dict(record["deletions"]),
-                next_action="Inspect this same rollout and its persistence status; do not retry uncertain deletions using a new plan.",
-            )
+                except _er.CLIError as se:
+                    j_err = se
+            if j_err is not None:
+                jr = rsn if j_err is exc else j_err.details.get("reason")
+                rep["journal_persistence"] = "unknown"
+                rep["journal_error"] = {"code": j_err.code, "reason": jr}
+            exc.data = rep
+            ec = {"rollout_file": path, "deletion_states": dict(rec["deletions"])}
+            exc.details.update(ec, next_action=_M_NEXT)
             raise exc
 
 
-def _require_completed_generations(
-    record: dict[str, Any], instances: list[dict[str, Any]]
-) -> None:
-    observed = sorted(
-        [instance_generation(i) for i in instances], key=lambda i: i["id"]
-    )
-    if (
-        record["phase"] != "complete"
-        or not healthy_instances(instances, record["spec"]["replicas"])
-        or observed != record["replacements"]
-    ):
+def _require_completed_generations(record, instances):
+    ok = record["phase"] == "complete"
+    ok = ok and healthy_instances(instances, record["spec"]["replicas"])
+    if not ok or _re.sorted_generations(instances) != record["replacements"]:
         _blocked("rollout_generation_unverified")
 
 
-def verify_runtime_configuration(
-    client: Any,
-    *,
-    path: str | None,
-    plan: Mapping[str, Any],
-    applied_result: Mapping[str, Any],
-    deadline: float | None = None,
-) -> dict[str, Any]:
+def verify_runtime_configuration(client: Any, **o) -> D:
     """Select replacement or fresh-current evidence without causing a restart."""
-    effect = assess_change_effect(
-        plan.get("configuration_before"), plan.get("configuration_after")
-    )
-    if path or effect["instance_replacement_required"]:
-        return verify_rollout_runtime(
-            client,
-            path=path,
-            plan=plan,
-            applied_result=applied_result,
-            deadline=deadline,
-        )
-    checked = correlate_receipt(client, plan, applied_result)
-    # Legacy/partial before evidence cannot qualify for a non-replacement path.
-    before = checked.get("configuration_revision")
-    if (
-        not isinstance(before, Mapping)
-        or before.get("configuration") != checked["configuration_before"]
-        or compare_configuration_revisions(before, before)["status"] != "matched"
-    ):
+    path, plan, ar, dl = o["path"], o["plan"], o["applied_result"], o.get("deadline")
+    cb, ca = plan.get("configuration_before"), plan.get("configuration_after")
+    if path or _dc.assess_change_effect(cb, ca)["instance_replacement_required"]:
+        return verify_rollout_runtime(client, **o)
+    ch = correlate_receipt(client, plan, ar)
+    bef, cb_cfg = ch.get("configuration_revision"), ch["configuration_before"]
+    same_cfg = _map(bef) and bef.get("configuration") == cb_cfg
+    rev_c = _ci.compare_configuration_revisions(bef, bef)["status"]
+    if not same_cfg or rev_c != "matched":
         _blocked("runtime_starting_configuration_unknown", status="unknown")
-    return observe_current_runtime(
-        client,
-        identity=checked["target_identity"],
-        revision=checked["configuration_after_revision"],
-        deadline=deadline,
-    )
+    ti, rev = ch["target_identity"], ch["configuration_after_revision"]
+    return observe_current_runtime(client, identity=ti, revision=rev, deadline=dl)
 
 
-def verify_rollout_runtime(
-    client: Any,
-    *,
-    path: str | None,
-    plan: Mapping[str, Any],
-    applied_result: Mapping[str, Any],
-    deadline: float | None = None,
-) -> dict[str, Any]:
+def verify_rollout_runtime(client: Any, **o) -> D:
+    """Verify startup configuration across all replacement instances of a finished rollout."""
+    path, plan, ar, dl = o["path"], o["plan"], o["applied_result"], o.get("deadline")
     if not path:
         _blocked("runtime_rollout_evidence_required", status="unknown")
-    checked = correlate_receipt(client, plan, applied_result)
-    adapter = adapt_client(client)
-    unsupported = runtime_support(checked["configuration_after"], checked["changes"])
-    if unsupported:
-        _blocked(
-            "runtime_verification_unsupported", status="unknown", fields=unsupported
-        )
-    with locked_rollout(path) as store:
-        record, spec = store.record, store.record["spec"]
-        if (
-            spec["source_plan_id"] != checked["plan_id"]
-            or spec["source_plan_hash"] != checked["plan_hash"]
-            or compare_configuration_revisions(
-                spec["configuration_revision"], checked["configuration_after_revision"]
-            )["status"]
-            != "matched"
-        ):
+    adapter, ch = adapt_client(client), correlate_receipt(client, plan, ar)
+    ca_cfg, after_rev = ch["configuration_after"], ch["configuration_after_revision"]
+    if unsup := _re.runtime_support(ca_cfg, ch["changes"]):
+        _blocked("runtime_verification_unsupported", status="unknown", fields=unsup)
+    with _or.locked_rollout(path) as store:
+        rec, sp = store.record, store.record["spec"]
+        bad = sp["source_plan_id"] != ch["plan_id"]
+        bad = bad or sp["source_plan_hash"] != ch["plan_hash"]
+        cr = sp["configuration_revision"]
+        cr_c = _ci.compare_configuration_revisions(cr, after_rev)["status"]
+        if bad or cr_c != "matched":
             _blocked("rollout_receipt_mismatch")
-        _, instances = _observe_bounded(
-            runtime_budget(deadline),
-            lambda: observe_target(adapter, spec, rollout=True),
-        )
-        _require_completed_generations(record, instances)
-        evidence = read_runtime_evidence(
-            adapter, checked["configuration_after"], instances, deadline=deadline
-        )
-        _, final_instances = _observe_bounded(
-            runtime_budget(deadline),
-            lambda: observe_target(adapter, spec, rollout=True),
-        )
-        _require_completed_generations(record, final_instances)
-        return {
-            "status": "matched",
-            "rollout_spec_hash": record["spec_hash"],
-            "instances": evidence,
-            "binding": runtime_binding(
-                checked["target_identity"], checked["configuration_after_revision"]
-            ),
-            "scope": runtime_verification_scope(
-                checked["configuration_after"].get("backend")
-            ),
-            "instance_replacement": "verified",
-            "unverified_runtime_fields": unverified_runtime_fields(
-                checked["configuration_after_revision"]["configuration"]
-            ),
-        }
+
+        def _obs():
+            return observe_target(adapter, sp, rollout=True)
+
+        _, insts = _observe_bounded(runtime_budget(dl), _obs)
+        _require_completed_generations(rec, insts)
+        ev = read_runtime_evidence(adapter, ca_cfg, insts, deadline=dl)
+        _, fin = _observe_bounded(runtime_budget(dl), _obs)
+        _require_completed_generations(rec, fin)
+        ex = {"rollout_spec_hash": rec["spec_hash"]}
+        return _re._runtime_result(ev, ch["target_identity"], after_rev, "verified", ex)
 
 
-def inspect_rollout(client: Any, path: str) -> dict[str, Any]:
-    with locked_rollout(path) as store:
-        _, instances = _observe_bounded(
-            10.0,
-            lambda: observe_target(
-                adapt_client(client), store.record["spec"], rollout=True
-            ),
-        )
-        return {
-            "rollout": store.record,
-            "current_instances": [
-                {
-                    key: i.get(key)
-                    for key in ("id", "model_id", "state", "worker_id", "restart_count")
-                }
-                for i in instances
-            ],
-            "remote_write": False,
-        }
+def inspect_rollout(client: Any, path: str) -> D:
+    """Inspect a rollout journal alongside current matching instances."""
+    with _or.locked_rollout(path) as store:
+        sp, ac = store.record["spec"], adapt_client(client)
+        _, insts = _observe_bounded(10.0, lambda: observe_target(ac, sp, rollout=True))
+        cur = [{k: i.get(k) for k in _INSP_K} for i in insts]
+        out = {"rollout": store.record, "current_instances": cur}
+        return out | {"remote_write": False}

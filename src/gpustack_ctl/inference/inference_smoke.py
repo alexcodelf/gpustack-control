@@ -2,437 +2,172 @@
 
 from __future__ import annotations
 
-import math
 import os
-from collections.abc import Mapping
 from time import monotonic, perf_counter
 from typing import Any
 
-from ..clients.gpustack_adapter import adapt_client
-from ..core.credential_input import read_credential
-from ..core.errors import APIError, CLIError, UserActionRequiredError, ValidationError
-from ..core.redaction import scrub_public_text
-from ..core.urls import derive_inference_api_base
-from ..core.value_utils import int_or_none
-from ..resources.route_identity import resolve_route_identity
-from .inference_execution import (
-    InferenceRun,
-    observe_with_deadline,
-    response_limits,
-    run_sync,
-)
-from .inference_protocol import (
-    parse_response,
-    parse_stream_response,
-    response_validation_details,
-)
+from ..core import errors as _er
+from ..core.file_input import read_credential
+from ..core.value_utils import derive_inference_api_base
+from ..resources.route_management import resolve_route_identity
+from . import inference_execution as _ie
+from .inference_execution import InferenceRun, parse_response, parse_stream_response
 
-DEFAULT_INFERENCE_KEY_ENV = "GPUSTACK_INFERENCE_API_KEY"
-MAX_SMOKE_TOKENS = 256
-_SUPPORTED_SMOKE_CATEGORIES = ["llm", "embedding", "reranker", "decision"]
-SMOKE_ENDPOINT_PATHS = {
-    "chat_completions": "/chat/completions",
-    "embeddings": "/embeddings",
-    "rerank": "/rerank",
-    "decision": "/systemone",
-}
-_SMOKE_ENDPOINT_PATHS = SMOKE_ENDPOINT_PATHS
-_CATEGORY_PROTOCOL_PRIORITY = (
-    ("llm", "chat_completions"),
-    ("embedding", "embeddings"),
-    ("reranker", "rerank"),
-    ("decision", "decision"),
-    ("unknown", "chat_completions"),
-)
-_DECISION_QUESTION: dict[str, Any] = {
-    "type": "choice",
-    "instructions": "Select the candidate model best suited for the request.",
-    "criteria": {
-        "candidate-fast": (
-            "Fast general assistant with low latency and shorter reasoning."
-        ),
-        "candidate-deep": (
-            "Thorough analytical assistant with stronger reasoning and higher latency."
-        ),
-    },
-}
+DEFAULT_INFERENCE_KEY_ENV, MAX_SMOKE_TOKENS = "GPUSTACK_INFERENCE_API_KEY", 256
+_SUP_CATS = ["llm", "embedding", "reranker", "decision"]
+_SP1 = "chat_completions:/chat/completions embeddings:/embeddings rerank:/rerank decision:/systemone"
+_SP2 = "llm:chat_completions embedding:embeddings reranker:rerank decision:decision unknown:chat_completions"
+SMOKE_ENDPOINT_PATHS = dict(p.split(":") for p in _SP1.split())
+_CP = dict(p.split(":") for p in _SP2.split())
+_NS = {"request_count": 0, "remote_consumption_unknown": False}
+_DC_F = "Fast general assistant with low latency and shorter reasoning."
+_DC_D = "Thorough analytical assistant with stronger reasoning and higher latency."
+_DC = {"candidate-fast": _DC_F, "candidate-deep": _DC_D}
+_C_SF = "inference_smoke_failed"
 
 
 def build_decision_payload(model_name: Any, state: str) -> dict[str, Any]:
-    """Build one jevcompat POST /v1/systemone request body."""
-
-    return {
-        "model": model_name,
-        "state": state,
-        "questions": {
-            "model_selection": {
-                "type": _DECISION_QUESTION["type"],
-                "instructions": _DECISION_QUESTION["instructions"],
-                "criteria": dict(_DECISION_QUESTION["criteria"]),
-            }
-        },
-    }
+    """Build one POST /v1/systemone request body."""
+    m = "Select the candidate model best suited for the request."
+    q = {"type": "choice", "instructions": m, "criteria": dict(_DC)}
+    return {"model": model_name, "state": state, "questions": {"model_selection": q}}
 
 
-def _route_categories(route: Mapping[str, Any]) -> list[str]:
+def _route_cats(route):
     raw = route.get("categories")
-    if raw is None and isinstance(route.get("raw"), Mapping):
+    if raw is None and isinstance(route.get("raw"), dict):
         raw = route["raw"].get("categories")
-    if not isinstance(raw, (list, tuple)):
-        return []
-    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    ok = isinstance(raw, (list, tuple))
+    return [x.strip() for x in raw if isinstance(x, str) and x.strip()] if ok else []
 
 
-def select_smoke_protocol(
-    route: Mapping[str, Any], route_identity: dict[str, Any]
-) -> str:
+def select_smoke_protocol(route: dict[str, Any], route_identity: dict[str, Any]) -> str:
     """Select the smoke protocol for a route category or reject unsupported ones."""
-
-    categories = _route_categories(route)
-    if not categories:
+    if not (cats := _route_cats(route)):
         return "chat_completions"
-    normalized = {item.lower() for item in categories}
-    for category, protocol in _CATEGORY_PROTOCOL_PRIORITY:
-        if category in normalized:
-            return protocol
-    raise ValidationError(
-        f"Route category {', '.join(categories)} is not supported by inference smoke; inference smoke was not sent.",
-        details={
-            "reason": "unsupported_route_category",
-            "categories": categories,
-            "supported_categories": list(_SUPPORTED_SMOKE_CATEGORIES),
-            "request_count": 0,
-            "remote_consumption_unknown": False,
-            "route": route_identity,
-        },
-    )
+    norm = {c.lower() for c in cats}
+    for cat, proto in _CP.items():
+        if cat in norm:
+            return proto
+    det = dict(_NS, reason="unsupported_route_category", categories=cats)
+    det |= dict(supported_categories=list(_SUP_CATS), route=route_identity)
+    cs = ", ".join(cats)
+    m = f"Route category {cs} is not supported by inference smoke; inference smoke was not sent."
+    raise _er.ValidationError(m, details=det)
 
 
-def _build_smoke_payload(
-    *,
-    protocol: str,
-    model_name: Any,
-    prompt: str,
-    max_tokens: int,
-    stream: bool,
-) -> dict[str, Any]:
-    if protocol == "embeddings":
-        return {"model": model_name, "input": prompt}
-    if protocol == "rerank":
-        return {"model": model_name, "query": prompt, "documents": [prompt]}
-    if protocol == "decision":
-        return build_decision_payload(model_name, prompt)
-    return {
-        "model": model_name,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "stream": stream,
-    }
+def _raise_smoke_err(exc, ri, ep, el):
+    d = {"route": ri, "elapsed_seconds": el}
+    if isinstance(exc, KeyboardInterrupt):
+        m = "Inference smoke was interrupted before a complete response was received."
+        d |= {"reason": "inference_interrupted", "request_count": 1}
+        d["remote_consumption_unknown"] = True
+        raise _er.UserActionRequiredError(m, details=d) from exc
+    if isinstance(exc, _er.UserActionRequiredError):
+        exc.details = _NS | d | exc.details
+        raise exc
+    if isinstance(exc, _er.APIError):
+        ed = exc.details
+        rem = {"code": exc.code, "status_code": ed.get("status_code")}
+        rem |= _ie.response_validation_details(ed)
+        tr = "inference_timeout_or_transport_failure"
+        d["reason"] = _ie.classify_api_reason(exc, timeout_reason=tr)
+        d["request_count"], d["remote_consumption_unknown"] = _ie.err_req_info(ed)
+        d |= {"execution": ed.get("execution"), "endpoint": ep, "remote_error": rem}
+        m = "Inference smoke request failed."
+        raise _er.APIError(m, code=_C_SF, details=d) from exc
+    d |= {"reason": "unexpected_response", "request_count": 1, "endpoint": ep}
+    d |= {"remote_consumption_unknown": True, "exception_type": type(exc).__name__}
+    m = "Inference smoke response was invalid."
+    raise _er.APIError(m, code=_C_SF, details=d) from exc
 
 
-def run_inference_smoke(
-    client: Any,
-    *,
-    management_base_url: str,
-    route_name: str,
-    api_key: str,
-    prompt: str = "Reply with OK.",
-    max_tokens: int = 32,
-    timeout_seconds: float = 30.0,
-    stream: bool = False,
-    max_response_bytes: int | None = None,
-    expected_route_id: int | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Send exactly one bounded request after checking route identity/readiness."""
-
-    _validate_options(
-        api_key=api_key,
-        prompt=prompt,
-        max_tokens=max_tokens,
-        timeout_seconds=timeout_seconds,
-    )
-    response_bytes, line_bytes = response_limits(max_response_bytes)
-    normalized_api_key = api_key.strip()
-    credential_evidence = adapt_client(client).validate_restricted_inference_key(
-        normalized_api_key
-    )
-    started = perf_counter()
-    deadline = monotonic() + timeout_seconds
+def run_inference_smoke(client, **o):
+    """Send one bounded request after verifying route identity and readiness."""
+    rn, key = o["route_name"], o["api_key"]
+    prompt, max_tokens = o.get("prompt", "Reply with OK."), o.get("max_tokens", 32)
+    ts, stream = o.get("timeout_seconds", 30.0), o.get("stream", False)
+    bv, bad_s, mt_s = _ie._bv, _ie._bad_str, MAX_SMOKE_TOKENS
+    bv(bad_s(key), "Inference smoke requires a non-empty restricted API key.")
+    bv(bad_s(prompt), "Inference smoke prompt cannot be empty.")
+    m_mt = "Smoke max tokens must be between 1 and 256."
+    bv(_ie._bad_int(max_tokens, 1, mt_s), m_mt, max_tokens=max_tokens, maximum=mt_s)
+    m_to = "Smoke timeout must be finite and between 0 and 3600 seconds."
+    bv(_ie._bad_timeout(ts), m_to, timeout_seconds=ts)
+    rb, lb = _ie.response_limits(o.get("max_response_bytes"))
+    started, dl = perf_counter(), monotonic() + ts
     try:
-        route, warnings = observe_with_deadline(
-            deadline,
-            lambda: resolve_route_identity(client, route_name, True),
-        )
-    except CLIError as exc:
-        exc.details.update(request_count=0, remote_consumption_unknown=False)
+        pa = (client, rn, key, dl, resolve_route_identity)
+        dm = "The inference route changed before verification; no request was sent."
+        pk = ("inference smoke", dm, "route_identity_mismatch")
+        erid = o.get("expected_route_id")
+        r_i = _ie.prepare_route(*pa, erid, *pk, with_categories=True)
+        key, cev, route, ri, warns, eff = r_i
+        proto = select_smoke_protocol(route, ri)
+        if stream and proto != "chat_completions":
+            det = _NS | {"reason": "stream_unsupported_for_category", "protocol": proto}
+            det |= {"categories": _route_cats(route), "route": ri}
+            s0 = "--stream is only supported for chat_completions smoke routes,"
+            m = f"{s0} not {proto}; inference smoke was not sent."
+            raise _er.ValidationError(m, details=det)
+        _ie.check_route_ready(route, ri, op_label="inference smoke", include_cmd=True)
+    except _er.CLIError as exc:
+        exc.details = _NS | exc.details
         raise
-    if expected_route_id is not None and route.get("id") != expected_route_id:
-        raise UserActionRequiredError(
-            "The inference route changed before verification; no request was sent.",
-            details={"reason": "route_identity_mismatch", "request_count": 0},
-        )
-    public_requested_route = scrub_public_text(route_name)
-    raw_effective_model_name = route.get("effective_name")
-    route_identity = {
-        "route_id": route.get("id"),
-        "route_name": scrub_public_text(route.get("name")),
-        "requested_route": public_requested_route,
-        "effective_model_name": scrub_public_text(raw_effective_model_name),
-        "identity_verified": route.get("identity_verified"),
-        "ready_targets": route.get("ready_targets"),
-        "target_count": route.get("target_count"),
-        "categories": route.get("categories"),
-    }
-    if not route.get("identity_verified", False) or not raw_effective_model_name:
-        raise UserActionRequiredError(
-            "The route-visible model name could not be verified; inference smoke was not sent.",
-            details={
-                "reason": "route_identity_unverified",
-                "request_count": 0,
-                "route": route_identity,
-            },
-        )
-    protocol = select_smoke_protocol(route, route_identity)
-    if stream and protocol != "chat_completions":
-        raise ValidationError(
-            f"--stream is only supported for chat_completions smoke routes, not {protocol}; inference smoke was not sent.",
-            details={
-                "reason": "stream_unsupported_for_category",
-                "protocol": protocol,
-                "categories": _route_categories(route),
-                "request_count": 0,
-                "remote_consumption_unknown": False,
-                "route": route_identity,
-            },
-        )
-    ready_targets = int_or_none(route.get("ready_targets"), coerce=True)
-    if ready_targets is None:
-        raise UserActionRequiredError(
-            "Route readiness is unknown; inference smoke was not sent.",
-            details={
-                "reason": "route_readiness_unknown",
-                "request_count": 0,
-                "route": route_identity,
-                "suggested_commands": [
-                    f"gpustackctl models status --route {public_requested_route}"
-                ],
-            },
-        )
-    if ready_targets <= 0:
-        raise UserActionRequiredError(
-            "Route has no ready target; inference smoke was not sent.",
-            details={
-                "reason": "route_not_ready",
-                "request_count": 0,
-                "route": route_identity,
-                "suggested_commands": [
-                    f"gpustackctl models wait --route {public_requested_route}"
-                ],
-            },
-        )
+    if proto == "embeddings":
+        payload = {"model": eff, "input": prompt}
+    elif proto == "rerank":
+        payload = {"model": eff, "query": prompt, "documents": [prompt]}
+    elif proto == "decision":
+        payload = build_decision_payload(eff, prompt)
+    else:
+        msg = [{"role": "user", "content": prompt}]
+        payload = {"model": eff, "messages": msg, "max_tokens": max_tokens}
+        payload["stream"] = stream
+    ep = f"{derive_inference_api_base(o['management_base_url'])}{SMOKE_ENDPOINT_PATHS[proto]}"
 
-    payload = _build_smoke_payload(
-        protocol=protocol,
-        model_name=raw_effective_model_name,
-        prompt=prompt,
-        max_tokens=max_tokens,
-        stream=stream,
-    )
-    endpoint = f"{derive_inference_api_base(management_base_url)}{_SMOKE_ENDPOINT_PATHS[protocol]}"
+    async def _once():
+        rk = {"endpoint": ep, "api_key": key, "deadline": dl, "protocol": proto}
+        rk |= {"max_bytes": rb, "max_line_bytes": lb}
+        async with InferenceRun(client, **rk) as run:
+            ex_s = await run.execute([payload], concurrency=1, timeout_seconds=ts)
+            if (s := ex_s[0])["error"] is not None:
+                raise s["error"]
+        return {**s["result"], "execution": s["execution"]}
+
     try:
-        result = run_sync(
-            lambda: _execute_smoke(
-                client,
-                endpoint=endpoint,
-                api_key=normalized_api_key,
-                payload=payload,
-                deadline=deadline,
-                timeout=timeout_seconds,
-                max_bytes=response_bytes,
-                max_line_bytes=line_bytes,
-                protocol=protocol,
-            )
-        )
-    except KeyboardInterrupt as exc:
-        raise UserActionRequiredError(
-            "Inference smoke was interrupted before a complete response was received.",
-            details={
-                "reason": "inference_interrupted",
-                "request_count": 1,
-                "remote_consumption_unknown": True,
-                "route": route_identity,
-                "elapsed_seconds": perf_counter() - started,
-            },
-        ) from exc
-    except UserActionRequiredError as exc:
-        details = dict(exc.details)
-        details.setdefault("request_count", 0)
-        details.setdefault("remote_consumption_unknown", False)
-        details.setdefault("route", route_identity)
-        details.setdefault("elapsed_seconds", perf_counter() - started)
-        exc.details = details
-        raise
-    except APIError as exc:
-        remote_error = {"code": exc.code, "status_code": exc.details.get("status_code")}
-        remote_error.update(response_validation_details(exc.details))
-        raise APIError(
-            "Inference smoke request failed.",
-            code="inference_smoke_failed",
-            details={
-                "reason": _failure_reason(exc),
-                "request_count": exc.details.get("request_count", 0),
-                "remote_consumption_unknown": exc.details.get(
-                    "remote_consumption_unknown", False
-                ),
-                "execution": exc.details.get("execution"),
-                "route": route_identity,
-                "endpoint": endpoint,
-                "elapsed_seconds": perf_counter() - started,
-                "remote_error": remote_error,
-            },
-        ) from exc
-    except Exception as exc:
-        raise APIError(
-            "Inference smoke response was invalid.",
-            code="inference_smoke_failed",
-            details={
-                "reason": "unexpected_response",
-                "request_count": 1,
-                "remote_consumption_unknown": True,
-                "route": route_identity,
-                "endpoint": endpoint,
-                "elapsed_seconds": perf_counter() - started,
-                "exception_type": type(exc).__name__,
-            },
-        ) from exc
-
-    elapsed = perf_counter() - started
-    report = {
-        "smoke_success": True,
-        "credential_evidence": credential_evidence,
-        "request_count": int(result["execution"]["request_sent"]),
-        "remote_consumption_unknown": result["execution"]["remote_consumption_unknown"],
-        "execution": result["execution"],
-        "route": route_identity,
-        "model": route_identity["effective_model_name"],
-        "protocol": protocol,
-        "endpoint": endpoint,
-        "stream": stream,
-        "http_status": result["http_status"],
-        "finish_reason": result["finish_reason"],
-        "response_content_length": len(result["content"]),
-        "response_excerpt": result["content"].replace(normalized_api_key, "[REDACTED]")[
-            :200
-        ],
-        "usage": result.get("usage"),
-        "elapsed_seconds": elapsed,
-        "request_limits": {
-            "max_tokens": max_tokens if protocol == "chat_completions" else None,
-            "timeout_seconds": timeout_seconds,
-            "max_response_bytes": response_bytes,
-            "max_line_bytes": line_bytes,
-        },
-    }
-    if "protocol_summary" in result and result["protocol_summary"] is not None:
-        protocol_summary = dict(result["protocol_summary"])
-        if isinstance(protocol_summary.get("choice"), str):
-            protocol_summary["choice"] = protocol_summary["choice"].replace(
-                normalized_api_key, "[REDACTED]"
-            )
-        report["protocol_summary"] = protocol_summary
-    return report, warnings
+        res = _ie.run_sync(_once)
+    except (KeyboardInterrupt, Exception) as exc:
+        _raise_smoke_err(exc, ri, ep, perf_counter() - started)
+    ex, ct, el = res["execution"], res["content"], perf_counter() - started
+    mt = max_tokens if proto == "chat_completions" else None
+    lm = {"max_tokens": mt, "timeout_seconds": ts}
+    lm |= {"max_response_bytes": rb, "max_line_bytes": lb}
+    r = {"smoke_success": True, "credential_evidence": cev, "stream": stream}
+    r |= {"request_count": int(ex["request_sent"]), "execution": ex, "route": ri}
+    r |= {"endpoint": ep, "protocol": proto, "model": ri["effective_model_name"]}
+    r |= {"remote_consumption_unknown": ex["remote_consumption_unknown"]}
+    r |= {"http_status": res["http_status"], "finish_reason": res["finish_reason"]}
+    r |= {"usage": res.get("usage"), "response_content_length": len(ct)}
+    r["response_excerpt"] = ct.replace(key, "[REDACTED]")[:200]
+    r |= {"elapsed_seconds": el, "request_limits": lm}
+    if (ps := res.get("protocol_summary")) is not None:
+        if isinstance(chv := ps.get("choice"), str):
+            ps = ps | {"choice": chv.replace(key, "[REDACTED]")}
+        r["protocol_summary"] = ps
+    return r, warns
 
 
-async def _execute_smoke(
-    client: Any,
-    *,
-    endpoint: str,
-    api_key: str,
-    payload: dict[str, Any],
-    deadline: float,
-    timeout: float,
-    max_bytes: int,
-    max_line_bytes: int,
-    protocol: str = "chat_completions",
-) -> dict[str, Any]:
-    async with InferenceRun(
-        client,
-        endpoint=endpoint,
-        api_key=api_key,
-        deadline=deadline,
-        max_bytes=max_bytes,
-        max_line_bytes=max_line_bytes,
-        protocol=protocol,
-    ) as run:
-        sample = (await run.execute([payload], concurrency=1, timeout_seconds=timeout))[
-            0
-        ]
-        if sample["error"] is not None:
-            raise sample["error"]
-    return {**sample["result"], "execution": sample["execution"]}
+def load_inference_key(*, use_stdin=False, key_file=None, env=None):
+    """Load a restricted key without exposing its value in metadata."""
+    src = "stdin" if use_stdin else "file" if key_file is not None else "environment"
+    em = os.environ if env is None else env
+    ev = em.get(DEFAULT_INFERENCE_KEY_ENV) if src == "environment" else None
+    if not (val := read_credential(path=key_file, use_stdin=use_stdin, value=ev)):
+        d = {"source": src, "env_var": DEFAULT_INFERENCE_KEY_ENV}
+        m = "A restricted inference key is required; use stdin, a protected file, or GPUSTACK_INFERENCE_API_KEY."
+        raise _er.ValidationError(m, details=d)
+    return val, src
 
 
-def load_inference_key(
-    *,
-    use_stdin: bool = False,
-    key_file: str | None = None,
-    env: dict[str, str] | None = None,
-) -> tuple[str, str]:
-    """Load a restricted key without ever returning its source value in metadata."""
-
-    source = "stdin" if use_stdin else "file" if key_file is not None else "environment"
-    value = read_credential(
-        path=key_file,
-        use_stdin=use_stdin,
-        value=(os.environ if env is None else env).get(DEFAULT_INFERENCE_KEY_ENV)
-        if source == "environment"
-        else None,
-    )
-    if not value:
-        raise ValidationError(
-            "A restricted inference key is required; use stdin, a protected file, or GPUSTACK_INFERENCE_API_KEY.",
-            details={"source": source, "env_var": DEFAULT_INFERENCE_KEY_ENV},
-        )
-    return value, source
-
-
-def _validate_options(
-    *, api_key: str, prompt: str, max_tokens: int, timeout_seconds: float
-) -> None:
-    if not isinstance(api_key, str) or not api_key.strip():
-        raise ValidationError(
-            "Inference smoke requires a non-empty restricted API key."
-        )
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise ValidationError("Inference smoke prompt cannot be empty.")
-    if type(max_tokens) is not int or max_tokens <= 0 or max_tokens > MAX_SMOKE_TOKENS:
-        raise ValidationError(
-            "Smoke max tokens must be between 1 and 256.",
-            details={"max_tokens": max_tokens, "maximum": MAX_SMOKE_TOKENS},
-        )
-    if (
-        type(timeout_seconds) not in (int, float)
-        or not math.isfinite(timeout_seconds)
-        or not 0 < timeout_seconds <= 3600
-    ):
-        raise ValidationError(
-            "Smoke timeout must be finite and between 0 and 3600 seconds.",
-            details={"timeout_seconds": timeout_seconds},
-        )
-
-
-_parse_response = parse_response
-_parse_stream_response = parse_stream_response
-
-
-def _failure_reason(error: APIError) -> str:
-    status = error.details.get("status_code")
-    if status in {401, 403} or error.code == "remote_access_denied":
-        return "authentication_failed"
-    if status == 404 or error.code == "remote_not_found":
-        return "route_or_model_not_found"
-    if status is not None and status >= 500:
-        return "inference_service_error"
-    if error.code == "remote_unavailable":
-        return "inference_timeout_or_transport_failure"
-    return "inference_request_failed"
+_parse_response, _parse_stream_response = parse_response, parse_stream_response

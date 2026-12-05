@@ -1,28 +1,35 @@
-"""Runtime configuration loading and validation."""
+"""Runtime configuration loading, validation, and private file persistence."""
 
 from __future__ import annotations
 
 import errno
 import os
 import re
-import secrets
 import stat
 import tomllib
-from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .errors import CLIError, ConfigError
-from .urls import derive_public_server_base, validate_server_url
+from .errors import ConfigError
+from .value_utils import derive_public_server_base, validate_server_url
 
-CONFIG_DIR_NAME = "gpustackctl"
-CONFIG_FILE_NAME = "config.toml"
+CONFIG_DIR_NAME, CONFIG_FILE_NAME = "gpustackctl", "config.toml"
 MAX_CONFIG_BYTES = 1_000_000
 PROFILE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 ASCII_DIGITS_RE = re.compile(r"^0*[1-9][0-9]*$")
+_NF = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+_TESC = {c: f"\\{k}" for c, k in zip('\\"\b\t\n\f\r', '\\"btnfr', strict=True)}
+_PFIELDS = ("url", "api_key", "organization_id")
+_M_PRIV = "Credential configuration must be private (0600), owned by this user, with one link and a non-shared parent. Fix permissions before retrying."
+_M_UPAR = "Configuration parent must be an owned directory without group or other write access; symlinks are not accepted."
+_M_UDST = "Configuration destination must be a regular file owned by this user with one hard link."
+_M_TOML = "Configuration must be a regular UTF-8 TOML file of at most 1000000 bytes; links and special files are not accepted."
+_M_SDIR = "Cannot prepare the private state directory; check GPUSTACKCTL_STATE_DIR and directory permissions."
+_M_SRV = "GPUSTACK_URL selects a different Server; supply its own GPUSTACK_API_KEY or use its profile."
+_M_URL = "GPUSTACK_URL must be an absolute http(s) service URL with a valid host and port, without user information, query, fragment or whitespace. Supply credentials separately."
 
 
 @dataclass(slots=True)
@@ -34,17 +41,6 @@ class Settings:
     gpustack_organization_id: str | None = None
     profile: str | None = field(default=None, compare=False)
     sources: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
-
-    def with_profile_fallback(self, profile: ConfigProfile | None) -> Settings:
-        """Fill missing optional settings from a selected profile."""
-
-        if profile is None:
-            return self
-        return replace(
-            self,
-            gpustack_organization_id=self.gpustack_organization_id
-            or profile.organization_id,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,840 +62,366 @@ class ConfigDocument:
     profiles: dict[str, ConfigProfile]
 
 
-def is_pure_env_override(
-    env: Mapping[str, str] | None = None,
-    *,
-    profile: str | None = None,
-) -> bool:
-    """Return True when GPUSTACK_URL and GPUSTACK_API_KEY are set with no profile selected."""
-    source = os.environ if env is None else env
-    return (
-        profile is None
-        and env_string(source, "GPUSTACK_PROFILE") is None
-        and env_string(source, "GPUSTACK_URL") is not None
-        and env_string(source, "GPUSTACK_API_KEY") is not None
-    )
+def _err(msg: str, **details: Any) -> ConfigError:
+    return ConfigError(msg, details=details)
 
 
-def load_settings(
-    env: Mapping[str, str] | None = None,
-    *,
-    profile: str | None = None,
-    config_path: str | Path | None = None,
-    document: ConfigDocument | None = None,
-) -> Settings:
+def env_string(env: Any, key: str) -> str | None:
+    """Return a stripped non-empty environment value or None."""
+    return str(val).strip() or None if (val := env.get(key)) is not None else None
+
+
+def is_pure_env_override(env: Any = None, *, profile: str | None = None) -> bool:
+    """Return True when URL and API key come from env with no profile."""
+    s = os.environ if env is None else env
+    ok = env_string(s, "GPUSTACK_URL") and env_string(s, "GPUSTACK_API_KEY")
+    return bool(profile is None and not env_string(s, "GPUSTACK_PROFILE") and ok)
+
+
+def load_settings(env: Any = None, *, profile: Any = None, **kw: Any) -> Settings:
     """Read GPUStack settings from config profiles and environment overrides."""
-
-    source = os.environ if env is None else env
-    env_profile = env_string(source, "GPUSTACK_PROFILE")
-    if profile is not None:
-        profile_name: str | None = _profile_name(profile)
-        profile_source: str | None = "argument:--profile"
-    elif env_profile is not None:
-        profile_name = _profile_name(env_profile)
-        profile_source = "environment:GPUSTACK_PROFILE"
-    else:
-        profile_name = None
-        profile_source = None
-    pure_env_override = document is None and is_pure_env_override(
-        source, profile=profile_name
-    )
-    if pure_env_override:
-        try:
-            document = load_config(env=source, path=config_path)
-            selected_profile_name, selected_profile = select_config_profile(
-                document, profile=None
-            )
-        except ConfigError:
-            document = None
-            selected_profile_name, selected_profile = None, None
-    else:
-        if document is None:
-            document = load_config(env=source, path=config_path)
-        selected_profile_name, selected_profile = select_config_profile(
-            document, profile=profile_name
-        )
-    if profile_source is None:
-        if selected_profile_name is None:
-            profile_source = "unset"
-        elif document is not None and document.default_profile == selected_profile_name:
-            profile_source = "config:default_profile"
-        else:
-            profile_source = "config:profile"
-    override_url = env_string(source, "GPUSTACK_URL")
-    if (
-        override_url
-        and selected_profile
-        and selected_profile.api_key
-        and not env_string(source, "GPUSTACK_API_KEY")
-        and (
-            not selected_profile.url
-            or derive_public_server_base(override_url)
-            != derive_public_server_base(selected_profile.url)
-        )
-    ):
-        raise ConfigError(
-            "GPUSTACK_URL selects a different Server; supply its own GPUSTACK_API_KEY or use its profile.",
-            details={
-                "reason": "credential_server_mismatch",
-                "profile": selected_profile_name,
-            },
-        )
-    sources = {"profile": profile_source}
-    for field_name, variable in (
-        ("url", "GPUSTACK_URL"),
-        ("api_key", "GPUSTACK_API_KEY"),
-        ("organization_id", "GPUSTACK_ORGANIZATION_ID"),
-    ):
-        if env_string(source, variable):
-            sources[field_name] = f"environment:{variable}"
-        elif selected_profile and getattr(selected_profile, field_name):
-            sources[field_name] = f"profile:{selected_profile_name}"
-        else:
-            sources[field_name] = "unset"
-    return Settings(
-        gpustack_url=env_string(source, "GPUSTACK_URL")
-        or (selected_profile.url if selected_profile else None),
-        gpustack_api_key=env_string(source, "GPUSTACK_API_KEY")
-        or (selected_profile.api_key if selected_profile else None),
-        gpustack_organization_id=env_string(source, "GPUSTACK_ORGANIZATION_ID"),
-        profile=selected_profile_name,
-        sources=sources,
-    ).with_profile_fallback(selected_profile)
+    s = os.environ if env is None else env
+    ep = env_string(s, "GPUSTACK_PROFILE")
+    pn = _profile_name(profile or ep) if (profile or ep) else None
+    psrc = "argument:--profile" if profile else (ep and "environment:GPUSTACK_PROFILE")
+    d0, sel_n, sel = kw.get("document"), None, None
+    pure = d0 is None and is_pure_env_override(s, profile=pn)
+    try:
+        doc = load_config(env=s, path=kw.get("config_path")) if d0 is None else d0
+        sel_n, sel = select_config_profile(doc, profile=None if pure else pn)
+    except ConfigError:
+        if not pure:
+            raise
+        doc = None
+    if not psrc:
+        df = doc and doc.default_profile == sel_n
+        psrc = "unset" if sel_n is None else f"config:{'default_' if df else ''}profile"
+    url, key, org = (env_string(s, f"GPUSTACK_{f.upper()}") for f in _PFIELDS)
+    if url and sel and sel.api_key and not key:
+        b = derive_public_server_base
+        if not sel.url or b(url) != b(sel.url):
+            raise _err(_M_SRV, reason="credential_server_mismatch", profile=sel_n)
+    srcs = {"profile": psrc}
+    for fn, ev in zip(_PFIELDS, (url, key, org), strict=True):
+        pf = f"profile:{sel_n}" if sel and getattr(sel, fn) else "unset"
+        srcs[fn] = f"environment:GPUSTACK_{fn.upper()}" if ev else pf
+    u, k = url or (sel.url if sel else None), key or (sel.api_key if sel else None)
+    return Settings(u, k, org or (sel.organization_id if sel else None), sel_n, srcs)
 
 
-def default_config_path(env: Mapping[str, str] | None = None) -> Path:
+def default_config_path(env: Any = None) -> Path:
     """Return the local profile config path."""
-
-    source = os.environ if env is None else env
-    xdg_config_home = env_string(source, "XDG_CONFIG_HOME")
-    if xdg_config_home:
-        base = Path(xdg_config_home).expanduser()
-    else:
-        home = env_string(source, "HOME")
-        base = Path(home).expanduser() / ".config" if home else Path.home() / ".config"
-    return base / CONFIG_DIR_NAME / CONFIG_FILE_NAME
+    s = os.environ if env is None else env
+    if xdg := env_string(s, "XDG_CONFIG_HOME"):
+        return Path(xdg).expanduser() / CONFIG_DIR_NAME / CONFIG_FILE_NAME
+    b = Path(h).expanduser() if (h := env_string(s, "HOME")) else Path.home()
+    return b / ".config" / CONFIG_DIR_NAME / CONFIG_FILE_NAME
 
 
-def default_state_dir(env: Mapping[str, str] | None = None) -> Path:
-    """Return the private directory for plans, receipts and snapshots.
-
-    Follows the ``~/.kube`` and ``~/.aws`` convention: a dotdir under the user's
-    home directory. It is deliberately separate from the connection profile,
-    which stays on the XDG config path. ``GPUSTACKCTL_STATE_DIR`` overrides the
-    location, which callers and tests use to keep writes inside a sandbox.
-    """
-
-    source = os.environ if env is None else env
-    override = env_string(source, "GPUSTACKCTL_STATE_DIR")
-    if override:
-        return Path(override).expanduser()
-    home = env_string(source, "HOME")
-    base = Path(home).expanduser() if home else Path.home()
-    return base / f".{CONFIG_DIR_NAME}"
+def default_state_dir(env: Any = None) -> Path:
+    """Return the private directory for saved plans, receipts, and snapshots."""
+    s = os.environ if env is None else env
+    if ovr := env_string(s, "GPUSTACKCTL_STATE_DIR"):
+        return Path(ovr).expanduser()
+    b = Path(h).expanduser() if (h := env_string(s, "HOME")) else Path.home()
+    return b / f".{CONFIG_DIR_NAME}"
 
 
-def _ensure_private_dir(target: Path) -> None:
-    """Create a user-owned 0o700 directory without following symlinks."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with suppress(FileExistsError):
-        os.mkdir(target, 0o700)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
-    fd = os.open(target, flags)
+def state_category_dir(category: str, *, env: Any = None) -> Path:
+    """Create and return one private state subdirectory such as plans."""
+    d = (root := default_state_dir(env)) / category
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise OSError(f"{target} is not a directory")
-        if info.st_uid != os.getuid():
-            raise PermissionError(f"{target} is not owned by the current user")
-        os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
-
-
-def state_category_dir(
-    category: str,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> Path:
-    """Create and return one private state subdirectory such as ``plans``."""
-
-    root = default_state_dir(env)
-    directory = root / category
-    try:
-        _ensure_private_dir(root)
-        _ensure_private_dir(directory)
+        for target in (root, d):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with suppress(FileExistsError):
+                os.mkdir(target, 0o700)
+            fd = os.open(target, _NF)
+            try:
+                i = os.fstat(fd)
+                if not stat.S_ISDIR(i.st_mode) or i.st_uid != os.getuid():
+                    raise PermissionError(f"{target} is unsafe")
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
     except OSError as exc:
-        raise ConfigError(
-            "Cannot prepare the private state directory; check GPUSTACKCTL_STATE_DIR and directory permissions.",
-            details={
-                "reason": "state_directory_unavailable",
-                "path": str(directory),
-                "os_error": str(exc),
-            },
-        ) from exc
-    return directory
+        r = "state_directory_unavailable"
+        raise _err(_M_SDIR, reason=r, path=str(d), os_error=str(exc)) from exc
+    return d
 
 
-def resolve_state_path(
-    value: str | None,
-    *,
-    category: str,
-    stem: str,
-    env: Mapping[str, str] | None = None,
-    now: datetime | None = None,
-) -> str:
-    """Return the private destination for a saved plan, receipt or snapshot.
-
-    An omitted or blank ``value`` writes into the default state directory with a
-    UTC-timestamped name, so repeated runs never collide or overwrite. Any
-    explicit path, relative or absolute, is used exactly as given.
-    """
-
+def resolve_state_path(value: Any, *, category: str, stem: str, **kw: Any) -> str:
+    """Return an explicit destination or a timestamped path under state dir."""
     if value is not None and value.strip():
         return value
-    moment = now or datetime.now(UTC)
-    stamp = moment.strftime("%Y%m%dT%H%M%S%fZ")
-    return str(state_category_dir(category, env=env) / f"{stem}-{stamp}.json")
+    stamp = (kw.get("now") or datetime.now(UTC)).strftime("%Y%m%dT%H%M%S%fZ")
+    return str(state_category_dir(category, env=kw.get("env")) / f"{stem}-{stamp}.json")
 
 
 def _read_config_file(path: Path) -> tuple[bytes, os.stat_result]:
-    """Validate parent safety and read a regular config file once without following symlinks."""
     if not path.name:
-        raise ValueError("configuration path is empty")
-    parent_fd = _open_safe_config_parent(path.parent)
+        raise ValueError("empty")
+    pfd = _open_safe_parent(path.parent)
     try:
-        fd = os.open(
-            path.name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=parent_fd,
-        )
+        ro = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, ro, dir_fd=pfd)
     finally:
-        os.close(parent_fd)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("configuration is not a regular file")
-        content = stream.read(MAX_CONFIG_BYTES + 1)
-    if len(content) > MAX_CONFIG_BYTES:
-        raise ValueError("configuration exceeds size limit")
-    return content, info
+        os.close(pfd)
+    with os.fdopen(fd, "rb") as st:
+        if not stat.S_ISREG((i := os.fstat(st.fileno())).st_mode):
+            raise ValueError("not regular")
+        data = st.read(MAX_CONFIG_BYTES + 1)
+    if len(data) > MAX_CONFIG_BYTES:
+        raise ValueError("too large")
+    return data, i
 
 
-def _load_config_document(
-    *,
-    env: Mapping[str, str] | None = None,
-    path: str | Path | None = None,
-    allow_non_private: bool = False,
-) -> tuple[ConfigDocument, dict[str, Any] | None]:
-    """Read the local profile config file, optionally returning a privacy warning."""
-
-    config_path = (
-        Path(path).expanduser() if path is not None else default_config_path(env)
-    )
+def _load_doc(env: Any = None, path: Any = None, allow: bool = False) -> Any:
+    p = Path(path).expanduser() if path is not None else default_config_path(env)
+    ps = str(p)
     try:
-        content, info = _read_config_file(config_path)
-        raw = tomllib.loads(content.decode("utf-8"))
+        data, info = _read_config_file(p)
+        raw = tomllib.loads(data.decode("utf-8"))
     except FileNotFoundError:
-        return (
-            ConfigDocument(
-                path=config_path,
-                exists=False,
-                default_profile=None,
-                profiles={},
-            ),
-            None,
-        )
-    except ConfigError:
-        raise
-    except (OSError, ValueError, UnicodeError, CLIError):
-        raise ConfigError(
-            "Configuration must be a regular UTF-8 TOML file of at most 1000000 bytes; links and special files are not accepted.",
-            details={"path": str(config_path), "reason": "config_input_invalid"},
-        ) from None
-
+        return ConfigDocument(p, False, None, {}), None
+    except (OSError, ValueError, UnicodeError):
+        raise _err(_M_TOML, path=ps, reason="config_input_invalid") from None
     if not isinstance(raw, dict):
-        raise ConfigError(
-            "gpustackctl config file must contain a TOML document.",
-            details={"path": str(config_path)},
-        )
-    default_profile = _optional_string(
-        raw.get("default_profile"),
-        field="default_profile",
-        path=config_path,
-    )
-    profiles_payload = raw.get("profiles", {})
-    if profiles_payload is None:
-        profiles_payload = {}
-    if not isinstance(profiles_payload, dict):
-        raise ConfigError(
-            "gpustackctl config profiles must be a TOML table.",
-            details={"path": str(config_path), "field": "profiles"},
-        )
-    profiles: dict[str, ConfigProfile] = {}
-    for name, payload in profiles_payload.items():
-        profile_name = _profile_name(name)
-        if not isinstance(payload, dict):
-            raise ConfigError(
-                "gpustackctl config profile must be a TOML table.",
-                details={
-                    "path": str(config_path),
-                    "profile": profile_name or str(name),
-                },
-            )
-        profiles[profile_name] = ConfigProfile(
-            url=_optional_string(payload.get("url"), field="url", path=config_path),
-            api_key=_optional_string(
-                payload.get("api_key"), field="api_key", path=config_path
-            ),
-            organization_id=_optional_string(
-                payload.get("organization_id"),
-                field="organization_id",
-                path=config_path,
-                coerce_int=True,
-            ),
-        )
+        raise _err("Config file must contain a TOML document.", path=ps)
 
-    warning: dict[str, Any] | None = None
-    if any(profile.api_key for profile in profiles.values()):
-        try:
-            require_safe_config_parent(config_path.parent)
-            if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
-                raise ValueError("configuration file is not private")
-        except (OSError, ValueError, CLIError):
-            details: dict[str, Any] = {
-                "reason": "config_credentials_not_private",
-                "path": str(config_path),
-            }
-            if info.st_mode & 0o077:
-                details["mode"] = f"0{stat.S_IMODE(info.st_mode):03o}"
-            message = (
-                "Credential configuration must be private (0600), owned by this user, "
-                "with one link and a non-shared parent. Fix permissions before retrying. "
-                f"Run 'chmod 600 {config_path}' before retrying."
-            )
-            if not allow_non_private:
-                raise ConfigError(message, details=details) from None
-            warning = {
-                "code": "config_credentials_not_private",
-                "message": message,
-                "details": {
-                    **details,
-                    "suggested_commands": [f"chmod 600 {config_path}"],
-                },
-            }
-    if default_profile is not None and default_profile not in profiles:
-        if not allow_non_private:
-            raise ConfigError(
-                "gpustackctl config default_profile does not reference an existing profile.",
-                details={
-                    "path": str(config_path),
-                    "default_profile": default_profile,
-                    "profiles": sorted(profiles),
-                },
-            )
-        if warning is None:
-            warning = {
-                "code": "config_default_profile_missing",
-                "message": "gpustackctl config default_profile does not reference an existing profile.",
-                "details": {
-                    "path": str(config_path),
-                    "default_profile": default_profile,
-                    "profiles": sorted(profiles),
-                },
-            }
+    def _opt(v: Any, fld: str, cint: bool = False) -> str | None:
+        if cint and type(v) is int:
+            return str(v)
+        if v is not None and not isinstance(v, str):
+            raise _err("Config field must be a string.", path=ps, field=fld)
+        return v.strip() or None if v is not None else None
 
-    return (
-        ConfigDocument(
-            path=config_path,
-            exists=True,
-            default_profile=default_profile,
-            profiles=profiles,
-        ),
-        warning,
-    )
+    def_p = _opt(raw.get("default_profile"), "default_profile")
+    profs_raw = raw.get("profiles") or {}
+    if not isinstance(profs_raw, dict):
+        raise _err("Config profiles must be a TOML table.", path=ps, field="profiles")
+    profs: dict[str, ConfigProfile] = {}
+    for name, body in profs_raw.items():
+        pn = _profile_name(name)
+        if not isinstance(body, dict):
+            raise _err("Config profile must be a TOML table.", path=ps, profile=pn)
+        vals = (_opt(body.get(f), f, f == "organization_id") for f in _PFIELDS)
+        profs[pn] = ConfigProfile(*vals)
+    warn: Any = None
+
+    def _warn(c: str, msg: str, det: dict[str, Any]) -> None:
+        nonlocal warn
+        det["path"] = ps
+        if not allow:
+            raise ConfigError(msg, details=det) from None
+        warn = warn or {"code": c, "message": msg, "details": det}
+
+    priv_bad = info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1
+    if priv_bad and any(x.api_key for x in profs.values()):
+        det: dict[str, Any] = {"reason": "config_credentials_not_private"}
+        if info.st_mode & 0o077:
+            det["mode"] = f"0{stat.S_IMODE(info.st_mode):03o}"
+        if allow:
+            det["suggested_commands"] = [f"chmod 600 {ps}"]
+        msg = f"{_M_PRIV} Run 'chmod 600 {ps}' before retrying."
+        _warn("config_credentials_not_private", msg, det)
+    if def_p is not None and def_p not in profs:
+        det = {"default_profile": def_p, "profiles": sorted(profs)}
+        _warn("config_default_profile_missing", "Missing default_profile target.", det)
+    return ConfigDocument(p, True, def_p, profs), warn
 
 
-def load_config(
-    *,
-    env: Mapping[str, str] | None = None,
-    path: str | Path | None = None,
-) -> ConfigDocument:
+def load_config(*, env: Any = None, path: Any = None) -> ConfigDocument:
     """Read the local profile config file if present."""
-
-    document, _ = _load_config_document(env=env, path=path, allow_non_private=False)
-    return document
+    return _load_doc(env, path, False)[0]
 
 
-def load_config_for_listing(
-    *,
-    env: Mapping[str, str] | None = None,
-    path: str | Path | None = None,
-) -> tuple[ConfigDocument, dict[str, Any] | None]:
-    """Read profiles for non-secret inspection, returning a warning instead of failing on 0644."""
-
-    return _load_config_document(env=env, path=path, allow_non_private=True)
+def load_config_for_listing(*, env: Any = None, path: Any = None) -> Any:
+    """Read profiles for listing, returning a warning instead of failing."""
+    return _load_doc(env, path, True)
 
 
-def select_config_profile(
-    document: ConfigDocument,
-    *,
-    profile: str | None = None,
-) -> tuple[str | None, ConfigProfile | None]:
+def select_config_profile(document: Any, *, profile: str | None = None) -> Any:
     """Select a profile from a config document using stable defaults."""
-
+    ps, profs = sorted(document.profiles), document.profiles
     if profile is not None:
-        if profile not in document.profiles:
-            raise ConfigError(
-                "gpustackctl config profile was not found.",
-                details={
-                    "path": str(document.path),
-                    "profile": profile,
-                    "profiles": sorted(document.profiles),
-                },
-            )
-        return profile, document.profiles[profile]
-
-    if not document.profiles:
+        if profile not in profs:
+            m = "Config profile was not found."
+            raise _err(m, path=str(document.path), profile=profile, profiles=ps)
+        return profile, profs[profile]
+    if not profs:
         return None, None
-
-    profile_name = document.default_profile
-    if profile_name is None and "default" in document.profiles:
-        profile_name = "default"
-    if profile_name is None and len(document.profiles) == 1:
-        profile_name = next(iter(document.profiles))
-    if profile_name is None:
-        raise ConfigError(
-            "gpustackctl config file has profiles but no default_profile.",
-            details={"path": str(document.path), "profiles": sorted(document.profiles)},
-        )
-    return profile_name, document.profiles[profile_name]
+    only = ps[0] if len(ps) == 1 else None
+    fb = "default" if "default" in profs else only
+    if not (name := document.default_profile or fb):
+        m = "Config file has profiles but no default_profile."
+        raise _err(m, path=str(document.path), profiles=ps)
+    return name, profs[name]
 
 
-def save_config_profile(
-    *,
-    profile: str,
-    settings: Settings,
-    make_default: bool = True,
-    env: Mapping[str, str] | None = None,
-    path: str | Path | None = None,
-) -> ConfigDocument:
+def _load_mut(p: str, env: Any, path: Any, chk: bool = True, sel: bool = False) -> Any:
+    dest = Path(path).expanduser() if path is not None else default_config_path(env)
+    name = _profile_name(p)
+    if chk:
+        _require_safe_dest(dest)
+    doc = load_config(env=env, path=dest)
+    s = select_config_profile(doc, profile=name)[1] if sel else None
+    return (name, doc, s) if sel else (name, doc)
+
+
+def save_config_profile(*, profile: str, settings: Settings, make_default=True, **kw):
     """Persist one profile to the local config file."""
-
-    profile_name = _profile_name(profile)
     validate_settings(settings)
-    _require_safe_config_destination(
-        Path(path).expanduser() if path is not None else default_config_path(env)
-    )
-    document = load_config(env=env, path=path)
-    profiles = dict(document.profiles)
-    profiles[profile_name] = ConfigProfile(
-        url=settings.gpustack_url,
-        api_key=settings.gpustack_api_key,
-        organization_id=settings.gpustack_organization_id,
-    )
-    default_profile = profile_name if make_default else document.default_profile
-    if default_profile is None:
-        default_profile = profile_name
-
-    new_document = ConfigDocument(
-        path=document.path,
-        exists=True,
-        default_profile=default_profile,
-        profiles=profiles,
-    )
-    _write_config_document(new_document)
-    return new_document
+    pn, doc = _load_mut(profile, kw.get("env"), kw.get("path"))
+    u, k = settings.gpustack_url, settings.gpustack_api_key
+    pr = ConfigProfile(u, k, settings.gpustack_organization_id)
+    dp = pn if make_default or doc.default_profile is None else doc.default_profile
+    return _write_doc(ConfigDocument(doc.path, True, dp, {**doc.profiles, pn: pr}))
 
 
-def use_config_profile(
-    profile: str,
-    *,
-    env: Mapping[str, str] | None = None,
-    path: str | Path | None = None,
-) -> ConfigDocument:
-    """Switch the local default without replacing any profile or using environment credentials."""
-    name = _profile_name(profile)
-    destination = (
-        Path(path).expanduser() if path is not None else default_config_path(env)
-    )
-    _require_safe_config_destination(destination)
-    document = load_config(env=env, path=destination)
-    select_config_profile(document, profile=name)
-    if document.default_profile == name:
-        return document
-    document = replace(document, default_profile=name)
-    _write_config_document(document)
-    return document
+def use_config_profile(profile: str, *, env: Any = None, path: Any = None) -> Any:
+    """Switch the local default profile without replacing profiles or reading env."""
+    pn, doc, _ = _load_mut(profile, env, path, sel=True)
+    if doc.default_profile == pn:
+        return doc
+    return _write_doc(replace(doc, default_profile=pn))
 
 
-def clear_config_key(
-    profile: str,
-    *,
-    env: Mapping[str, str] | None = None,
-    path: str | Path | None = None,
-) -> tuple[ConfigDocument, bool]:
-    """Remove one stored key without reading environment credentials or revoking remotely."""
-    name = _profile_name(profile)
-    document = load_config(env=env, path=path)
-    _, selected = select_config_profile(document, profile=name)
-    if selected is None:
-        raise ConfigError(
-            "gpustackctl config profile was not found.",
-            details={
-                "path": str(document.path),
-                "profile": name,
-                "profiles": sorted(document.profiles),
-            },
-        )
-    if selected.api_key is None:
-        return document, False
-    profiles = {**document.profiles, name: replace(selected, api_key=None)}
-    document = replace(document, profiles=profiles)
-    _write_config_document(document)
-    return document, True
+def clear_config_key(profile: str, *, env: Any = None, path: Any = None) -> Any:
+    """Remove one stored API key locally without revoking it remotely."""
+    pn, doc, sel = _load_mut(profile, env, path, chk=False, sel=True)
+    if sel is None or sel.api_key is None:
+        return doc, False
+    ndoc = replace(doc, profiles={**doc.profiles, pn: replace(sel, api_key=None)})
+    return _write_doc(ndoc), True
 
 
-def delete_config_profile(
-    profile: str,
-    *,
-    env: Mapping[str, str] | None = None,
-    path: str | Path | None = None,
-) -> ConfigDocument:
+def delete_config_profile(profile: str, *, env: Any = None, path: Any = None) -> Any:
     """Remove one local profile without revoking remote credentials."""
-    name = _profile_name(profile)
-    destination = (
-        Path(path).expanduser() if path is not None else default_config_path(env)
-    )
-    _require_safe_config_destination(destination)
-    document = load_config(env=env, path=destination)
-    select_config_profile(document, profile=name)
-    remaining = {k: v for k, v in document.profiles.items() if k != name}
-    default_profile = document.default_profile
-    if default_profile == name:
-        if "default" in remaining:
-            default_profile = "default"
-        elif len(remaining) == 1:
-            default_profile = next(iter(remaining))
-        else:
-            default_profile = None
-    new_document = ConfigDocument(
-        path=document.path,
-        exists=True,
-        default_profile=default_profile,
-        profiles=remaining,
-    )
-    _write_config_document(new_document)
-    return new_document
+    pn, doc, _ = _load_mut(profile, env, path, sel=True)
+    rem = {k: v for k, v in doc.profiles.items() if k != pn}
+    fb = "default" if "default" in rem else (next(iter(rem)) if len(rem) == 1 else None)
+    dp = fb if doc.default_profile == pn else doc.default_profile
+    return _write_doc(ConfigDocument(doc.path, True, dp, rem))
 
 
 def validate_settings(settings: Settings) -> None:
-    """Validate settings before building the upstream client."""
-
-    url = _required_string(settings.gpustack_url, "GPUSTACK_URL")
-    _required_string(settings.gpustack_api_key, "GPUSTACK_API_KEY")
+    """Validate required connection settings before building a client."""
+    for name in ("GPUSTACK_URL", "GPUSTACK_API_KEY"):
+        val = getattr(settings, name.lower())
+        if val is None or not str(val).strip():
+            m = f"Missing required connection setting {name}. Run 'gpustackctl configure', select a configured profile with '--profile NAME', or set {name}."
+            raise _err(m, missing=name)
     try:
-        validate_server_url(url)
+        validate_server_url(settings.gpustack_url or "")
     except ValueError:
-        raise ConfigError(
-            "GPUSTACK_URL must be an absolute http(s) service URL with a valid host and port, without user information, query, fragment or whitespace. Supply credentials separately.",
-            details={"field": "GPUSTACK_URL", "reason": "server_url_invalid"},
-        ) from None
-    organization_id = settings.gpustack_organization_id
-    if organization_id is not None and not ASCII_DIGITS_RE.fullmatch(organization_id):
-        raise ConfigError(
-            "GPUSTACK_ORGANIZATION_ID must be a positive numeric string when provided.",
-            details={"value": organization_id},
-        )
+        raise _err(_M_URL, field="GPUSTACK_URL", reason="server_url_invalid") from None
+    org = settings.gpustack_organization_id
+    if org is not None and not ASCII_DIGITS_RE.fullmatch(org):
+        raise _err("GPUSTACK_ORGANIZATION_ID must be a positive integer.", value=org)
 
 
-def _required_string(value: str | None, name: str) -> str:
-    text = env_string({name: value} if value is not None else {}, name)
-    if text is None:
-        raise ConfigError(
-            f"Missing required connection setting {name}. "
-            "Run 'gpustackctl configure', select a configured profile with "
-            f"'--profile NAME', or set {name}.",
-            details={"missing": name},
-        )
-    return text
+def _profile_name(val: Any) -> str:
+    if not isinstance(val, str) or not (p := val.strip()):
+        raise _err("Config profile name must be a non-empty string.", profile=val)
+    if not PROFILE_NAME_PATTERN.match(p):
+        raise _err("Config profile name allows letters, digits, ., _, -.", profile=p)
+    return p
 
 
-def env_string(env: Mapping[str, str | None], key: str) -> str | None:
-    value = env.get(key)
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _profile_name(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ConfigError(
-            "Config profile name must be a non-empty string.",
-            details={"profile": value},
-        )
-    profile = value.strip()
-    if not PROFILE_NAME_PATTERN.match(profile):
-        raise ConfigError(
-            "Config profile name may only contain letters, numbers, dot, underscore, and hyphen.",
-            details={"profile": profile},
-        )
-    return profile
-
-
-def _optional_string(
-    value: Any,
-    *,
-    field: str,
-    path: Path,
-    coerce_int: bool = False,
-) -> str | None:
-    if value is None:
-        return None
-    if coerce_int and isinstance(value, int) and not isinstance(value, bool):
-        return str(value)
-    if not isinstance(value, str):
-        raise ConfigError(
-            "gpustackctl config field must be a string.",
-            details={"path": str(path), "field": field},
-        )
-    text = value.strip()
-    return text or None
-
-
-def _unsafe_parent_error() -> ConfigError:
-    return ConfigError(
-        "Configuration parent must be an owned directory without group or other write access; symlinks are not accepted.",
-        details={"reason": "unsafe_config_parent"},
-    )
-
-
-def _open_safe_config_parent(
-    directory: Path | str, *, dir_fd: int | None = None
-) -> int:
-    """Open an existing directory without following symlinks and verify ownership and mode."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+def _open_safe_parent(d, dir_fd=None, root_ok=False, create=False) -> int:
     try:
-        fd = (
-            os.open(directory, flags)
-            if dir_fd is None
-            else os.open(directory, flags, dir_fd=dir_fd)
-        )
-    except FileNotFoundError:
-        raise
-    except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-            raise _unsafe_parent_error() from None
-        raise
-    try:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.getuid()
-            or (info.st_mode & 0o022) != 0
-        ):
-            raise _unsafe_parent_error()
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def _prepare_safe_config_parent(directory: Path) -> int:
-    """Validate an existing parent directory or create missing segments safely."""
-    try:
-        return _open_safe_config_parent(directory)
-    except FileNotFoundError:
-        pass
-    missing: list[str] = []
-    current = directory
-    while True:
-        if current == current.parent:
-            base_linfo = os.lstat(current)
-            break
-        missing.append(current.name)
-        current = current.parent
+        kw = {"dir_fd": dir_fd} if dir_fd is not None else {}
+        fl, lnk = _NF, False
+        if root_ok and stat.S_ISLNK((st := os.lstat(d, **kw)).st_mode):
+            if st.st_uid != 0:
+                raise _err(_M_UPAR, reason="unsafe_config_parent")
+            fl, lnk = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), True
+        fd = os.open(d, fl, **kw)
         try:
-            base_linfo = os.lstat(current)
-            break
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-                raise _unsafe_parent_error() from None
+            if not lnk:
+                i = os.fstat(fd)
+                u, m = i.st_uid, i.st_mode
+                ok_r = root_ok and u == 0 and (not m & 0o022 or bool(m & stat.S_ISVTX))
+                ok = (u == os.getuid() and not m & 0o022) or ok_r
+                if not stat.S_ISDIR(m) or not ok:
+                    raise _err(_M_UPAR, reason="unsafe_config_parent")
+        except BaseException:
+            os.close(fd)
             raise
-
-    if stat.S_ISLNK(base_linfo.st_mode):
-        if base_linfo.st_uid != 0:
-            raise _unsafe_parent_error()
-        base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    else:
-        if not stat.S_ISDIR(base_linfo.st_mode):
-            raise _unsafe_parent_error()
-        if base_linfo.st_uid != 0 and (
-            base_linfo.st_uid != os.getuid() or (base_linfo.st_mode & 0o022) != 0
-        ):
-            raise _unsafe_parent_error()
-        if (
-            base_linfo.st_uid == 0
-            and (base_linfo.st_mode & 0o022) != 0
-            and not (base_linfo.st_mode & stat.S_ISVTX)
-        ):
-            raise _unsafe_parent_error()
-        base_flags = (
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
-        )
-
-    try:
-        cur_fd = os.open(current, base_flags)
+        return fd
     except OSError as exc:
         if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-            raise _unsafe_parent_error() from None
-        raise
-    try:
-        for segment in reversed(missing):
-            if not segment:
-                raise _unsafe_parent_error()
+            raise _err(_M_UPAR, reason="unsafe_config_parent") from None
+        if exc.errno != errno.ENOENT or not create:
+            raise
+        if d == d.parent or not d.name:
+            raise _err(_M_UPAR, reason="unsafe_config_parent") from None
+        pfd = _open_safe_parent(d.parent, root_ok=True, create=True)
+        try:
             with suppress(FileExistsError):
-                os.mkdir(segment, 0o700, dir_fd=cur_fd)
-            next_fd = _open_safe_config_parent(segment, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = next_fd
-    except BaseException:
-        os.close(cur_fd)
-        raise
-    return cur_fd
+                os.mkdir(d.name, 0o700, dir_fd=pfd)
+            return _open_safe_parent(d.name, pfd)
+        finally:
+            os.close(pfd)
 
 
 def require_safe_config_parent(directory: Path) -> None:
-    os.close(_open_safe_config_parent(directory))
+    """Verify that directory is owned by the caller without group/world write bits."""
+    os.close(_open_safe_parent(directory))
 
 
-def _require_safe_config_destination(
-    path: Path, *, parent_fd: int | None = None
-) -> None:
-    if parent_fd is None:
+def _require_safe_dest(path: Path, parent_fd: int | None = None) -> None:
+    with suppress(FileNotFoundError):
+        pfd = _open_safe_parent(path.parent) if parent_fd is None else parent_fd
         try:
-            owned_fd = _open_safe_config_parent(path.parent)
-        except FileNotFoundError:
-            return
-        try:
-            _require_safe_config_destination(path, parent_fd=owned_fd)
+            i = os.lstat(path.name, dir_fd=pfd)
+            bad = not stat.S_ISREG(i.st_mode) or i.st_uid != os.getuid()
+            if bad or i.st_nlink != 1:
+                raise _err(_M_UDST, reason="unsafe_config_destination")
         finally:
-            os.close(owned_fd)
-        return
-    try:
-        info = os.lstat(path.name, dir_fd=parent_fd)
-    except FileNotFoundError:
-        return
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_nlink != 1
-    ):
-        raise ConfigError(
-            "Configuration destination must be a regular file owned by this user with one link.",
-            details={"reason": "unsafe_config_destination"},
-        )
+            if parent_fd is None:
+                os.close(pfd)
 
 
-def _write_config_document(document: ConfigDocument) -> None:
-    if not document.path.name:
-        raise _unsafe_parent_error()
-    parent_fd = _prepare_safe_config_parent(document.path.parent)
-    tmp_name: str | None = None
-    tmp_fd: int | None = None
+def _write_doc(doc: ConfigDocument) -> ConfigDocument:
+    if not doc.path.name:
+        raise _err(_M_UPAR, reason="unsafe_config_parent")
+    dp = doc.default_profile
+    lines = [f"default_profile = {_toml_string(dp)}", ""] if dp else []
+    for pn, pr in sorted(doc.profiles.items()):
+        lines.append(f"[profiles.{_toml_string(pn)}]")
+        for k in _PFIELDS:
+            if (v := getattr(pr, k)) is not None:
+                lines.append(f"{k} = {_toml_string(v)}")
+        lines.append("")
+    content = "\n".join(lines).rstrip() + "\n"
+    if len(content.encode("utf-8")) > MAX_CONFIG_BYTES:
+        raise _err("Config exceeds input size limit.", reason="config_size_limit")
+    pfd, tmp_name = _open_safe_parent(doc.path.parent, create=True), None
     try:
-        _require_safe_config_destination(document.path, parent_fd=parent_fd)
-        content = _render_config_document(document)
-        if len(content.encode("utf-8")) > MAX_CONFIG_BYTES:
-            raise ConfigError(
-                "The saved configuration would exceed the input size limit.",
-                details={"reason": "config_size_limit"},
-            )
-        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        for _ in range(16):
-            candidate = f".config-{secrets.token_hex(8)}.tmp"
-            try:
-                tmp_fd = os.open(candidate, tmp_flags, 0o600, dir_fd=parent_fd)
-                tmp_name = candidate
-                break
-            except FileExistsError:
-                continue
-        if tmp_fd is None or tmp_name is None:
-            raise OSError("unable to allocate temporary configuration file")
-        os.fchmod(tmp_fd, 0o600)
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as stream:
-            tmp_fd = None
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if os.rename in os.supports_dir_fd:
-            os.rename(
-                tmp_name,
-                document.path.name,
-                src_dir_fd=parent_fd,
-                dst_dir_fd=parent_fd,
-            )
-        else:
-            parent_info = os.fstat(parent_fd)
-            current_parent = os.lstat(document.path.parent)
-            if (current_parent.st_dev, current_parent.st_ino) != (
-                parent_info.st_dev,
-                parent_info.st_ino,
-            ):
-                raise _unsafe_parent_error()
-            os.replace(document.path.parent / tmp_name, document.path)
+        _require_safe_dest(doc.path, pfd)
+        fl = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        cand = f".config-{os.urandom(12).hex()}.tmp"
+        fd = os.open(cand, fl, 0o600, dir_fd=pfd)
+        tmp_name = cand
+        with os.fdopen(fd, "w", encoding="utf-8") as st:
+            os.fchmod(st.fileno(), 0o600)
+            st.write(content)
+            st.flush()
+            os.fsync(st.fileno())
+        os.rename(tmp_name, doc.path.name, src_dir_fd=pfd, dst_dir_fd=pfd)
         tmp_name = None
     finally:
-        if tmp_fd is not None:
-            with suppress(OSError):
-                os.close(tmp_fd)
         if tmp_name is not None:
             with suppress(OSError):
-                os.unlink(tmp_name, dir_fd=parent_fd)
-        os.close(parent_fd)
-
-
-def _render_config_document(document: ConfigDocument) -> str:
-    lines: list[str] = []
-    if document.default_profile:
-        lines.append(f"default_profile = {_toml_string(document.default_profile)}")
-        lines.append("")
-    for profile_name in sorted(document.profiles):
-        profile = document.profiles[profile_name]
-        lines.append(f"[profiles.{_toml_string(profile_name)}]")
-        if profile.url is not None:
-            lines.append(f"url = {_toml_string(profile.url)}")
-        if profile.organization_id is not None:
-            lines.append(f"organization_id = {_toml_string(profile.organization_id)}")
-        if profile.api_key is not None:
-            lines.append(f"api_key = {_toml_string(profile.api_key)}")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+                os.unlink(tmp_name, dir_fd=pfd)
+        os.close(pfd)
+    return doc
 
 
 def _toml_string(value: str) -> str:
-    out: list[str] = []
-    for char in value:
-        code = ord(char)
-        if char == "\\":
-            out.append("\\\\")
-        elif char == '"':
-            out.append('\\"')
-        elif char == "\b":
-            out.append("\\b")
-        elif char == "\t":
-            out.append("\\t")
-        elif char == "\n":
-            out.append("\\n")
-        elif char == "\f":
-            out.append("\\f")
-        elif char == "\r":
-            out.append("\\r")
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04x}")
-        else:
-            out.append(char)
-    return '"' + "".join(out) + '"'
+    out = []
+    for c in value:
+        h = f"\\u{ord(c):04x}" if ord(c) < 0x20 or ord(c) == 0x7F else c
+        out.append(_TESC.get(c, h))
+    return f'"{"".join(out)}"'

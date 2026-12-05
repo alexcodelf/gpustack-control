@@ -1,9 +1,6 @@
 """Planner entrypoints."""
 
-from .base import DeploymentPlan
+from .contracts import DeploymentPlan
 from .deploy import build_deployment_plan
 
-__all__ = [
-    "DeploymentPlan",
-    "build_deployment_plan",
-]
+__all__ = ["DeploymentPlan", "build_deployment_plan"]

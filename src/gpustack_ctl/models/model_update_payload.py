@@ -1,4 +1,4 @@
-"""Model update request contract and safe GPUStack payload projection."""
+"""Model update request contract, CLI parsing, and schema validation."""
 
 from __future__ import annotations
 
@@ -7,1222 +7,507 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import Any
 
-from ..core.errors import APIError, DependencyError, ValidationError
-from ..core.value_utils import get_field, jsonable, string_or_none
-from ..deploy.creation_verification import (
-    expected_model_configuration,
-    model_field_matches,
-)
-from ..resources.catalog_reference import project_catalog_model_create_fields
-from .model_update_schema import (
-    field_schema,
-    is_read_only,
-    model_update_properties,
-    validate_patch_value,
-)
-from .reviewed_compatibility import NEUTRAL_FIELDS, neutral_value, reviewed_property
+from ..core import control_input as _ci
+from ..core import errors as _er
+from ..core import file_input as _fi
+from ..core import structured_input as _si
+from ..core import value_utils as _vu
+from ..deploy.creation_verification import expected_model_configuration as _emc
+from ..deploy.creation_verification import model_field_matches as _mfm
+from . import configuration_identity as _cfg
+
+MODEL_UPDATE_SCHEMA, NEUTRAL_FIELDS = _cfg.MODEL_UPDATE_SCHEMA, _cfg.NEUTRAL_FIELDS
+MODEL_UPDATE_PROTECTED_FIELDS = _cfg.MODEL_UPDATE_PROTECTED_FIELDS
+MODEL_UPDATE_VERSION_GATED_FIELDS = _cfg.MODEL_UPDATE_VERSION_GATED_FIELDS
+SOURCE_IDENTITY_FIELDS, _w, _t = _cfg.SOURCE_IDENTITY_FIELDS, _cfg._w, _cfg._t
+normalize_source, reviewed_property = _cfg.normalize_source, _cfg.reviewed_property
+validate_model_update_request = _cfg.validate_model_update_request
+
+_MU, _SOURCE_FIELDS = MODEL_UPDATE_SCHEMA, set(SOURCE_IDENTITY_FIELDS)
+_GS = "name description categories meta generic_proxy native_anthropic_api access_policy;;source huggingface_repo_id huggingface_filename model_scope_model_id model_scope_file_path local_path;;replicas cluster_id placement_strategy distributed_inference_across_workers worker_selector gpu_selector gpu_type_selector distributable scaling_schedule;;items additionalProperties unevaluatedProperties unevaluatedItems contains not if then else propertyNames;;properties patternProperties $defs dependentSchemas;;allOf anyOf oneOf prefixItems;;default example examples"
+_G7 = tuple(_w(x) for x in _GS.split(";;"))
+_META_G, _SRC_G, _PLC_G, _NEST_KEYS, _N_MAP, _N_LST, _N_ANN = _G7
+_SCH_R = "replicas_managed_by_scaling_schedule"
+_SCH_FS = ["replicas", "scaling_schedule"]
+_NK0 = ("extended_kv_cache", {"mode", "cache_service_id"})
+_NEST_CHK = (_NK0, ("scaling_schedule", {"paused"}))
+_BAD_KW, _D = ("$id", "$schema", "$dynamicRef", "$recursiveRef"), _er.DependencyError
+_MV = {"bool": ("true|false|null", "true|false"), "int": ("INTEGER|null", "INTEGER")}
+_MV["string"] = ("VALUE|null", "VALUE")
+_VMSGS_S = "sch_val=Model update value does not satisfy the Server request schema.;;req_obj=Model update request must be an object.;;patch_obj=Model update patch must be an object.;;patch_confl=Model update patch conflicts with explicit fields.;;any_set=Provide at least one model setting to update.;;unsup_f=GPUStack does not support the requested model update fields.;;ro_f=GPUStack declares the requested model update fields read-only.;;unrev_f=Server field definitions do not match the reviewed compatibility policy.;;p_json=Model update patch must be a JSON object.;;p_keys=Model update patch keys must be non-empty strings.;;p_prot=Model update patch contains server-managed fields.;;oa_req=GPUStack OpenAPI schema is required to validate unknown model update fields.;;p_unsup=Model update patch contains fields unsupported by GPUStack.;;set_unsup=GPUStack does not declare the requested model setting.;;set_ro=GPUStack declares the requested model setting read-only.;;nest_unsup=GPUStack does not declare the requested nested model fields.;;not_pers=GPUStack accepted the model update but did not persist all requested fields.;;src_unsup=GPUStack model source is unsupported for update payload construction.;;miss_name=GPUStack model is missing required field name.;;miss_src=GPUStack model is missing required field source.;;bad_src_id=Source identity fields do not match the selected source.;;pj_max=Model update patch exceeds the input size limit.;;pj_obj=--patch-json must contain a JSON object.;;bp_arr=--backend-parameters-json must contain a JSON string array.;;sch_unavail=GPUStack model update request schema cannot be resolved safely.;;oa_unavail=GPUStack OpenAPI schema is unavailable; model update fields cannot be validated.;;m_sch=The Server computes replicas from an enabled scaling schedule; disable the schedule before setting replicas explicitly.;;m_rt=Success verifies saved settings; instance replacement and runtime verification are separate operations.;;m_pt=Use a sparse JSON object for multiple fields; omission preserves a field and explicit null clears a nullable field.;;m_bp=Replace backend parameters with one value. Repeat this option for multiple values; use --backend-parameter=--flag for values that start with '--'.;;m_bpj=Replace backend parameters with a JSON string array or null.;;m_dist=Distribute inference across Workers: true, false, or null to clear. New deployments also accept auto.;;m_plc=Placement strategy: binpack or spread. Omission preserves the existing value.;;h_pj=Apply a sparse JSON object patch for fields supported by GPUStack.;;h_pf=Apply a sparse JSON or YAML object patch read from PATH, or '-' for stdin.;;p_f_err=Unable to read model update patch file.;;p_f_type=--patch-file must contain a JSON or YAML mapping object."
+_VMSGS = dict(p.split("=", 1) for p in _VMSGS_S.split(";;"))
+_err, _vr = _cfg._errs(_VMSGS)
+_MB = _fi.MAX_RECORD_BYTES
+_PKW = {"allow_stdin": True, "require_private": False, "max_bytes": _MB}
+_PKW |= {"invalid_reason": "patch_input_invalid", "error_message": _VMSGS["p_f_err"]}
+_PKW["type_error_message"] = _VMSGS["p_f_type"]
 
 
 class _Unset:
-    def __repr__(self) -> str:  # pragma: no cover - diagnostic only
+    def __repr__(self):
         return "UNSET"
 
 
 UNSET = _Unset()
 
-MODEL_UPDATE_PROTECTED_FIELDS = frozenset(
-    {
-        "id",
-        "owner_principal_id",
-        "ready_replicas",
-        "created_at",
-        "updated_at",
-        "has_stale_lora_instances",
-        "state",
-        "state_message",
-        "role_status",
-        "stale",
-        "degradations",
-        "restarting_since",
-        "deleted_at",
-    }
-)
 
-# These fields are present in newer GPUStack model representations but are not
-# writable on every ModelUpdate API version. Require an explicit server schema
-# declaration before sending them.
-# ``revision_history_limit`` first appears in Server v2.3.0, so an older Server
-# must declare it before this CLI sends or predicts restoration for it.
-MODEL_UPDATE_VERSION_GATED_FIELDS = frozenset(
-    {"gpu_type_selector", "scaling_schedule", "revision_history_limit"}
-)
+def _unavail():
+    return _err("sch_unavail", "schema_unavailable", _D)
 
 
-@dataclass(frozen=True, slots=True)
-class ModelUpdateField:
-    kind: str
-    nullable: bool = True
-    choices: tuple[str, ...] = ()
-    element_kind: str | None = None
-    cli_flag: str | None = None
-    cli_dest: str | None = None
-    cli_json_kind: str | None = None
-    source: str | None = None
-    identity_role: str | None = None
+def _au(cond):
+    if cond:
+        raise _unavail()
+
+
+def _write_validator_cls():
+    from jsonschema import Draft202012Validator, validators
+    from jsonschema.exceptions import ValidationError as SchemaValError
+
+    def _ro(_v, read_only, _val, _s):
+        if read_only is True:
+            yield SchemaValError("The property is read-only.")
+
+    return validators.extend(Draft202012Validator, {"readOnly": _ro})
+
+
+def _ref_target(doc, ref, trail):
+    pfxs = ("#/components/schemas/", "#/components/requestBodies/")
+    bad = not isinstance(ref, str) or not ref.startswith(pfxs)
+    _au(bad or ref in trail or len(trail) >= 16)
+    try:
+        return _cfg._ptr(doc, ref)
+    except (KeyError, TypeError):
+        raise _unavail() from None
+
+
+def _norm_schema(s, doc, trail=(), depth=0, *, budget=None):
+    budget = [4096] if budget is None else budget
+    budget[0] -= 1
+    _au(budget[0] < 0 or depth > 32 or not isinstance(s, (Mapping, bool)))
+    if isinstance(s, bool):
+        return s
+    _au(any(k in s for k in _BAD_KW))
+    res = dict(s)
+    for ann in _N_ANN:
+        res.pop(ann, None)
+    if res.pop("nullable", False) is True and isinstance(res.get("type"), str):
+        res["type"] = [res["type"], "null"]
+    for bnd, exc in (("minimum", "exclusiveMinimum"), ("maximum", "exclusiveMaximum")):
+        if type(res.get(exc)) is bool and res.pop(exc):
+            _au(bnd not in res)
+            res[exc] = res.pop(bnd)
+
+    def _ns(x, tr=trail):
+        return _norm_schema(x, doc, tr, depth + 1, budget=budget)
+
+    for k in _N_MAP:
+        if k in res:
+            _au(not isinstance(res[k], Mapping))
+            res[k] = {n: _ns(v) for n, v in res[k].items()}
+    for k in _NEST_KEYS:
+        if k in res:
+            res[k] = _ns(res[k])
+    for k in _N_LST:
+        if k in res:
+            _au(not isinstance(res[k], list))
+            res[k] = [_ns(v) for v in res[k]]
+    if "$ref" in res:
+        ref = res.pop("$ref")
+        tgt = _ns(_ref_target(doc, ref, trail), (*trail, ref))
+        return {"allOf": [tgt, res]} if res else tgt
+    return res
+
+
+def _schema_props(s, doc, depth=0, *, trail=(), budget):
+    budget[0] -= 1
+    bad = depth > 32 or budget[0] < 0 or not isinstance(s, Mapping)
+    bad_k = any(k in s for k in ("anyOf", "oneOf", "not", *_BAD_KW))
+    _au(bad or bad_k or s.get("readOnly") is True)
+    raw_p, raw_a = s.get("properties", {}), s.get("allOf", [])
+    _au(not isinstance(raw_p, Mapping) or not isinstance(raw_a, list))
+    props, ok_t = dict(raw_p), (Mapping, bool)
+    for n, v in props.items():
+        _au(not isinstance(n, str) or not isinstance(v, ok_t))
+    decl, parts = "properties" in s, [(p, trail) for p in raw_a]
+    if "$ref" in s:
+        ref = s["$ref"]
+        parts.append((_ref_target(doc, ref, trail), (*trail, ref)))
+    for part, pt in parts:
+        if part == {}:
+            continue
+        inh, inh_d = _schema_props(part, doc, depth + 1, trail=pt, budget=budget)
+        decl |= inh_d
+        for n, v in inh.items():
+            props[n] = {"allOf": [props[n], v]} if n in props else v
+    return props, decl
+
+
+def model_update_properties(document):
+    """Extract writable ModelUpdate request properties from an OpenAPI document."""
+    from jsonschema import SchemaError
+
+    _au(not isinstance(paths := document.get("paths"), Mapping))
+    for p in ("/v2/models/{id}", "/models/{id}"):
+        if isinstance(m := paths.get(p), Mapping) and isinstance(m.get("put"), Mapping):
+            path = p
+            break
+    else:
+        raise _unavail()
+    try:
+        body, trail = paths[path]["put"]["requestBody"], ()
+        while isinstance(body, Mapping) and "$ref" in body:
+            ref = body["$ref"]
+            body, trail = _ref_target(document, ref, trail), (*trail, ref)
+        sch = body["content"]["application/json"]["schema"]
+        props, decl = _schema_props(sch, document, budget=[4096])
+    except (KeyError, TypeError, SchemaError, RecursionError):
+        raise _unavail() from None
+    _au(not decl)
+    return path, props
+
+
+def field_schema(schema, document):
+    """Resolve and validate one OpenAPI property schema for local checking."""
+    from jsonschema import SchemaError
+
+    wv = _write_validator_cls()
+    try:
+        res = _norm_schema(schema, document)
+        wv.check_schema(res)
+    except (RecursionError, SchemaError):
+        raise _unavail() from None
+    return res
+
+
+def is_read_only(schema):
+    """Return True if a normalized property schema or allOf branch is read-only."""
+    if not isinstance(schema, Mapping):
+        return False
+    ok_r = schema.get("readOnly") is True
+    return ok_r or any(is_read_only(p) for p in schema.get("allOf", []))
+
+
+def validate_patch_value(field, value, schema):
+    """Validate one patch field value against a resolved OpenAPI property schema."""
+    try:
+        err = next(_write_validator_cls()(schema).iter_errors(value), None)
+    except RecursionError:
+        raise _unavail() from None
+    if err is not None:
+        kw = {"fields": [field], "constraint": err.validator}
+        raise _err("sch_val", "schema_value_invalid", **kw)
 
 
 @dataclass(frozen=True, slots=True)
 class ModelUpdateRequest:
-    """Explicit fields for one model update.
-
-    ``values`` contains only fields the caller supplied. A value of ``None``
-    therefore means an intentional JSON ``null`` rather than an omitted flag.
-    """
+    """Explicit fields and sparse patch for one model update."""
 
     values: Mapping[str, Any] = dataclass_field(default_factory=dict)
     patch: Mapping[str, Any] = dataclass_field(default_factory=dict)
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.values, Mapping):
-            raise ValidationError(
-                "Model update request must be an object.",
-                details={"field": "overrides"},
-            )
-        if not isinstance(self.patch, Mapping):
-            raise ValidationError(
-                "Model update patch must be an object.",
-                details={"field": "patch"},
-            )
-        normalized_values = (
-            validate_model_update_request(self.values) if self.values else {}
-        )
-        normalized_patch = validate_model_update_patch(self.patch)
-        overlap = sorted(set(normalized_values).intersection(normalized_patch))
-        if overlap:
-            raise ValidationError(
-                "Model update patch conflicts with explicit fields.",
-                details={"fields": overlap},
-            )
-        merged = {**normalized_values, **normalized_patch}
-        schedule = merged.get("scaling_schedule")
-        schedule_enabled = (
-            isinstance(schedule, dict) and schedule.get("enabled") is True
-        )
-        if schedule_enabled and "replicas" in merged:
-            raise ValidationError(
-                "The Server computes replicas from an enabled scaling schedule; "
-                "disable the schedule before setting replicas explicitly.",
-                details={
-                    "reason": "replicas_managed_by_scaling_schedule",
-                    "fields": ["replicas", "scaling_schedule"],
-                },
-            )
-        if not normalized_values and not normalized_patch:
-            raise ValidationError("Provide at least one model setting to update.")
-        object.__setattr__(self, "values", normalized_values)
-        object.__setattr__(self, "patch", normalized_patch)
+    def __post_init__(self):
+        _vr(not isinstance(self.values, Mapping), "req_obj", field="overrides")
+        _vr(not isinstance(self.patch, Mapping), "patch_obj", field="patch")
+        nv = validate_model_update_request(self.values) if self.values else {}
+        np = validate_model_update_patch(self.patch)
+        _vr(bool(ov := sorted(set(nv).intersection(np))), "patch_confl", fields=ov)
+        merged = {**nv, **np}
+        sched = merged.get("scaling_schedule")
+        bad_s = isinstance(sched, dict) and sched.get("enabled") is True
+        _vr(bad_s and "replicas" in merged, "m_sch", _SCH_R, fields=_SCH_FS)
+        _vr(not nv and not np, "any_set")
+        object.__setattr__(self, "values", nv)
+        object.__setattr__(self, "patch", np)
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self):
         return dict(self.values)
 
-    def patch_dict(self) -> dict[str, Any]:
+    def patch_dict(self):
         return dict(self.patch)
 
-    def all_values(self) -> dict[str, Any]:
+    def all_values(self):
         return {**self.values, **self.patch}
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedModelUpdate:
-    """Validated payload and the fields whose round-trip must be verified."""
-
     payload: dict[str, Any]
     expected_fields: dict[str, Any]
 
 
-MODEL_UPDATE_SCHEMA: dict[str, ModelUpdateField] = {
-    "name": ModelUpdateField(
-        "string", nullable=False, cli_flag="--new-name", cli_dest="update_name"
-    ),
-    "description": ModelUpdateField("string", cli_flag="--description"),
-    "source": ModelUpdateField(
-        "string",
-        nullable=False,
-        choices=("huggingface", "modelscope", "model_scope", "local_path"),
-        cli_flag="--source",
-    ),
-    "replicas": ModelUpdateField(
-        "int", nullable=False, cli_flag="--replicas", cli_dest="replicas"
-    ),
-    "categories": ModelUpdateField(
-        "list",
-        nullable=False,
-        element_kind="string",
-        cli_flag="--categories-json",
-        cli_dest="categories_json",
-        cli_json_kind="list",
-    ),
-    "meta": ModelUpdateField(
-        "object",
-        cli_flag="--meta-json",
-        cli_dest="meta_json",
-        cli_json_kind="object",
-    ),
-    "cpu_offloading": ModelUpdateField(
-        "bool", cli_flag="--cpu-offloading", cli_dest="cpu_offloading"
-    ),
-    "backend": ModelUpdateField("string", cli_flag="--backend"),
-    "backend_version": ModelUpdateField("string", cli_flag="--backend-version"),
-    "backend_parameters": ModelUpdateField(
-        "list",
-        element_kind="string",
-        cli_flag="--backend-parameters-json",
-        cli_dest="backend_parameters_json",
-        cli_json_kind="list",
-    ),
-    "cluster_id": ModelUpdateField("int", cli_flag="--cluster-id"),
-    "placement_strategy": ModelUpdateField(
-        "string",
-        nullable=False,
-        choices=("spread", "binpack"),
-        cli_flag="--placement-strategy",
-    ),
-    "distributed_inference_across_workers": ModelUpdateField(
-        "bool",
-        cli_flag="--distributed-across-workers",
-        cli_dest="distributed_inference_across_workers",
-    ),
-    "worker_selector": ModelUpdateField(
-        "object",
-        cli_flag="--worker-selector-json",
-        cli_dest="worker_selector_json",
-        cli_json_kind="object",
-    ),
-    "gpu_selector": ModelUpdateField(
-        "object",
-        cli_flag="--gpu-selector-json",
-        cli_dest="gpu_selector_json",
-        cli_json_kind="object",
-    ),
-    "gpu_type_selector": ModelUpdateField(
-        "object",
-        cli_flag="--gpu-type-selector-json",
-        cli_dest="gpu_type_selector_json",
-        cli_json_kind="object",
-    ),
-    "env": ModelUpdateField(
-        "object", cli_flag="--env-json", cli_dest="env_json", cli_json_kind="object"
-    ),
-    "image_name": ModelUpdateField("string", cli_flag="--image-name"),
-    "run_command": ModelUpdateField("string", cli_flag="--run-command"),
-    "restart_on_error": ModelUpdateField(
-        "bool", cli_flag="--restart-on-error", cli_dest="restart_on_error"
-    ),
-    "distributable": ModelUpdateField(
-        "bool", cli_flag="--distributable", cli_dest="distributable"
-    ),
-    "extended_kv_cache": ModelUpdateField(
-        "object",
-        cli_flag="--extended-kv-cache-json",
-        cli_dest="extended_kv_cache_json",
-        cli_json_kind="object",
-    ),
-    "speculative_config": ModelUpdateField(
-        "object",
-        cli_flag="--speculative-config-json",
-        cli_dest="speculative_config_json",
-        cli_json_kind="object",
-    ),
-    "revision_history_limit": ModelUpdateField(
-        "int",
-        nullable=False,
-        cli_flag="--revision-history-limit",
-        cli_dest="revision_history_limit",
-    ),
-    "scaling_schedule": ModelUpdateField(
-        "object",
-        cli_flag="--scaling-schedule-json",
-        cli_dest="scaling_schedule_json",
-        cli_json_kind="object",
-    ),
-    "generic_proxy": ModelUpdateField(
-        "bool", cli_flag="--generic-proxy", cli_dest="generic_proxy"
-    ),
-    "native_anthropic_api": ModelUpdateField(
-        "bool",
-        nullable=False,
-        cli_flag="--native-anthropic-api",
-        cli_dest="native_anthropic_api",
-    ),
-    "lora_list": ModelUpdateField(
-        "list",
-        element_kind="object",
-        cli_flag="--lora-list-json",
-        cli_dest="lora_list_json",
-        cli_json_kind="list",
-    ),
-    "access_policy": ModelUpdateField(
-        "string",
-        nullable=False,
-        choices=("public", "authed", "allowed_users", "allowed_principals"),
-        cli_flag="--access-policy",
-    ),
-    "huggingface_repo_id": ModelUpdateField(
-        "string",
-        cli_flag="--huggingface-repo-id",
-        source="huggingface",
-        identity_role="required",
-    ),
-    "huggingface_filename": ModelUpdateField(
-        "string",
-        cli_flag="--huggingface-filename",
-        source="huggingface",
-        identity_role="optional",
-    ),
-    "model_scope_model_id": ModelUpdateField(
-        "string",
-        cli_flag="--model-scope-model-id",
-        source="model_scope",
-        identity_role="required",
-    ),
-    "model_scope_file_path": ModelUpdateField(
-        "string",
-        cli_flag="--model-scope-file-path",
-        source="model_scope",
-        identity_role="optional",
-    ),
-    "local_path": ModelUpdateField(
-        "string", cli_flag="--local-path", source="local_path", identity_role="required"
-    ),
-}
-
-MODEL_UPDATE_FIELDS = tuple(
-    field for field, spec in MODEL_UPDATE_SCHEMA.items() if spec.identity_role is None
-)
-SOURCE_IDENTITY_FIELDS = tuple(
-    field
-    for field, spec in MODEL_UPDATE_SCHEMA.items()
-    if spec.identity_role is not None
-)
-_SOURCE_FIELDS = set(SOURCE_IDENTITY_FIELDS)
-
-
-def normalize_source(value: Any) -> str | None:
-    source = string_or_none(value, coerce=True, allow_enum=True)
-    if source == "modelscope":
-        return "model_scope"
-    return source
-
-
-def validate_model_update_request(
-    request: ModelUpdateRequest | Mapping[str, Any],
-) -> dict[str, Any]:
-    """Validate and normalize a request before any remote lookup occurs."""
-
-    if isinstance(request, ModelUpdateRequest):
-        return request.as_dict()
-    elif isinstance(request, Mapping):
-        values = dict(request)
-    else:
-        raise ValidationError(
-            "Model update request must be an object.",
-            details={"field": "overrides"},
-        )
-    if not values:
-        raise ValidationError(
-            "Provide at least one model setting to update.",
-            details={"options": list(MODEL_UPDATE_FIELDS)},
-        )
-    unknown = sorted(
-        (
-            field
-            for field in values
-            if field not in MODEL_UPDATE_SCHEMA and field not in NEUTRAL_FIELDS
-        ),
-        key=str,
-    )
-    if unknown:
-        raise ValidationError(
-            "Model update contains unsupported fields.",
-            details={"fields": unknown},
-        )
-
-    normalized: dict[str, Any] = {}
-    for field, value in values.items():
-        if field in NEUTRAL_FIELDS:
-            if not neutral_value(field, value):
-                raise ValidationError(
-                    "This workflow supports only the reviewed neutral value.",
-                    details={"field": field, "reason": "unreviewed_field_value"},
-                )
-            normalized[field] = value
-            continue
-        if field in _SOURCE_FIELDS:
-            _validate_identity(field, value)
-            normalized[field] = value
-            continue
-        spec = MODEL_UPDATE_SCHEMA[field]
-        if value is None:
-            if not spec.nullable:
-                raise ValidationError(
-                    f"{field} cannot be null.", details={"field": field}
-                )
-            normalized[field] = None
-            continue
-        _validate_value(field, value, spec)
-        if field == "source":
-            normalized[field] = normalize_source(value)
-        elif field == "gpu_selector":
-            selector = {key: item for key, item in value.items() if item is not None}
-            normalized[field] = selector or None
-        elif field == "lora_list":
-            normalized[field] = _normalize_lora_list(value)
-        else:
-            normalized[field] = value
-    return normalized
-
-
-def validate_model_update_server_capabilities(
-    fields: set[str] | frozenset[str],
-    *,
-    openapi_document: Mapping[str, Any],
-) -> None:
+def validate_model_update_server_capabilities(fields, *, openapi_document):
     """Require version-gated fields to be writable in the server schema."""
-
-    requested = sorted(
-        set(fields).intersection(
-            MODEL_UPDATE_VERSION_GATED_FIELDS | NEUTRAL_FIELDS.keys()
-        )
-    )
-    if not requested:
+    gated = MODEL_UPDATE_VERSION_GATED_FIELDS | NEUTRAL_FIELDS.keys()
+    if not (req := sorted(set(fields).intersection(gated))):
         return
-    _, properties = model_update_properties(openapi_document)
-    unsupported = [field for field in requested if field not in properties]
-    if unsupported:
-        raise DependencyError(
-            "GPUStack does not support the requested model update fields.",
-            details={
-                "reason": "model_update_fields_unsupported",
-                "fields": unsupported,
-            },
-        )
-    read_only = [
-        field
-        for field in requested
-        if is_read_only(field_schema(properties[field], openapi_document))
-    ]
-    if read_only:
-        raise DependencyError(
-            "GPUStack declares the requested model update fields read-only.",
-            details={
-                "reason": "model_update_fields_read_only",
-                "fields": read_only,
-            },
-        )
-    unreviewed = [
-        field
-        for field in requested
-        if field in NEUTRAL_FIELDS and not reviewed_property(field, properties[field])
-    ]
-    if unreviewed:
-        raise DependencyError(
-            "Server field definitions do not match the reviewed compatibility policy.",
-            details={"reason": "unreviewed_field_schema", "fields": unreviewed},
-        )
+    _, props = model_update_properties(openapi_document)
+    unsup = [f for f in req if f not in props]
+    _vr(bool(unsup), "unsup_f", "model_update_fields_unsupported", _D, fields=unsup)
+    ro = [f for f in req if is_read_only(field_schema(props[f], openapi_document))]
+    _vr(bool(ro), "ro_f", "model_update_fields_read_only", _D, fields=ro)
+    nf = [f for f in req if f in NEUTRAL_FIELDS]
+    unrev = [f for f in nf if not reviewed_property(f, props[f])]
+    _vr(bool(unrev), "unrev_f", "unreviewed_field_schema", _D, fields=unrev)
 
 
-def validate_model_update_patch(
-    patch: Mapping[str, Any],
-    *,
-    openapi_document: Mapping[str, Any] | None = None,
-    require_openapi: bool = False,
-) -> dict[str, Any]:
-    """Validate a sparse patch and protect the server-managed field surface.
-
-    Local fields use the same value rules as explicit flags. Unknown fields are
-    accepted only when a caller supplies the server schema and it declares them;
-    GPUStack remains responsible for their full runtime semantics.
-    """
-
-    if not isinstance(patch, Mapping):
-        raise ValidationError(
-            "Model update patch must be a JSON object.",
-            details={"field": "patch"},
-        )
+def validate_model_update_patch(patch, *, openapi_document=None, require_openapi=False):
+    """Validate a sparse patch and protect server-managed fields."""
+    _vr(not isinstance(patch, Mapping), "p_json", field="patch")
     values = dict(patch)
-    invalid_keys = [
-        repr(key) for key in values if not isinstance(key, str) or not key.strip()
-    ]
-    if invalid_keys:
-        raise ValidationError(
-            "Model update patch keys must be non-empty strings.",
-            details={"field": "patch"},
-        )
-    protected = sorted(set(values).intersection(MODEL_UPDATE_PROTECTED_FIELDS))
-    if protected:
-        raise ValidationError(
-            "Model update patch contains server-managed fields.",
-            details={"fields": protected},
-        )
-
-    normalized: dict[str, Any] = {}
-    local_values = {
-        field: value for field, value in values.items() if field in MODEL_UPDATE_SCHEMA
-    }
-    if local_values:
-        normalized.update(validate_model_update_request(local_values))
-
-    unknown = {
-        field: value
-        for field, value in values.items()
-        if field not in MODEL_UPDATE_SCHEMA
-    }
-    if unknown:
+    bad_k = any(not isinstance(k, str) or not k.strip() for k in values)
+    _vr(bad_k, "p_keys", field="patch")
+    prot = sorted(set(values).intersection(MODEL_UPDATE_PROTECTED_FIELDS))
+    _vr(bool(prot), "p_prot", fields=prot)
+    norm = {}
+    if local := {k: v for k, v in values.items() if k in _MU}:
+        norm.update(validate_model_update_request(local))
+    if unk := {k: v for k, v in values.items() if k not in _MU}:
         if openapi_document is None:
-            if not require_openapi:
-                normalized.update(unknown)
-                return normalized
-            raise DependencyError(
-                "GPUStack OpenAPI schema is required to validate unknown model update fields.",
-                details={"reason": "schema_unavailable", "fields": sorted(unknown)},
-            )
-        _, properties = model_update_properties(openapi_document)
-        undeclared = sorted(field for field in unknown if field not in properties)
-        if undeclared:
-            raise ValidationError(
-                "Model update patch contains fields unsupported by GPUStack.",
-                details={"fields": undeclared},
-            )
-        for field, value in unknown.items():
-            property_schema = field_schema(properties[field], openapi_document)
-            if is_read_only(property_schema):
-                raise ValidationError(
-                    "Model update patch contains server-managed fields.",
-                    details={"fields": [field]},
-                )
-            validate_patch_value(field, value, property_schema)
-            normalized[field] = value
-    return normalized
+            _vr(require_openapi, "oa_req", "schema_unavailable", _D, fields=sorted(unk))
+            return norm | unk
+        _, props = model_update_properties(openapi_document)
+        undec = sorted(f for f in unk if f not in props)
+        _vr(bool(undec), "p_unsup", fields=undec)
+        for f, v in unk.items():
+            ps = field_schema(props[f], openapi_document)
+            _vr(is_read_only(ps), "p_prot", fields=[f])
+            validate_patch_value(f, v, ps)
+            norm[f] = v
+    return norm
 
 
-def validate_model_update_capabilities(
-    adapter: Any, request: ModelUpdateRequest
-) -> None:
-    """Validate server-dependent fields before a model selector is resolved."""
-
-    normalized = request.all_values()
-    unknown_patch_fields = {
-        field for field in request.patch_dict() if field not in MODEL_UPDATE_SCHEMA
-    }
-    version_gated_fields = set(normalized).intersection(
-        MODEL_UPDATE_VERSION_GATED_FIELDS
-        | (request.as_dict().keys() & NEUTRAL_FIELDS.keys())
-    )
-    nested_schema_fields = {
-        field
-        for field, additions in (
-            ("extended_kv_cache", {"mode", "cache_service_id"}),
-            ("scaling_schedule", {"paused"}),
-        )
-        if isinstance(normalized.get(field), dict)
-        and additions.intersection(normalized[field])
-    }
-    schema_validated_fields = (
-        unknown_patch_fields | version_gated_fields | nested_schema_fields
-    )
-    if schema_validated_fields:
-        try:
-            openapi_document = adapter.get_openapi_json()
-        except DependencyError as exc:
-            details = {
-                "reason": "schema_unavailable",
-                "fields": sorted(schema_validated_fields),
-            }
-            if exc.details:
-                details["cause"] = exc.details
-            raise DependencyError(
-                "GPUStack OpenAPI schema is unavailable; model update fields cannot be validated.",
-                details=details,
-            ) from exc
-        except APIError as exc:
-            if exc.code != "remote_not_found":
-                raise
-            raise DependencyError(
-                "GPUStack OpenAPI schema is unavailable; model update fields cannot be validated.",
-                details={
-                    "reason": "schema_unavailable",
-                    "fields": sorted(schema_validated_fields),
-                },
-            ) from exc
-        if unknown_patch_fields:
-            validate_model_update_patch(
-                {
-                    field: value
-                    for field, value in request.patch_dict().items()
-                    if field in unknown_patch_fields
-                },
-                openapi_document=openapi_document,
-                require_openapi=True,
-            )
-        if nested_schema_fields:
-            _, properties = model_update_properties(openapi_document)
-            for field in sorted(nested_schema_fields):
-                if field not in properties:
-                    raise DependencyError(
-                        "GPUStack does not declare the requested model setting.",
-                        details={
-                            "reason": "model_update_fields_unsupported",
-                            "fields": [field],
-                        },
-                    )
-                schema = field_schema(properties[field], openapi_document)
-                if is_read_only(schema):
-                    raise DependencyError(
-                        "GPUStack declares the requested model setting read-only.",
-                        details={
-                            "reason": "model_update_fields_read_only",
-                            "fields": [field],
-                        },
-                    )
-                validate_patch_value(field, normalized[field], schema)
-                additions = (
-                    {"mode", "cache_service_id"}
-                    if field == "extended_kv_cache"
-                    else {"paused"}
-                )
-                members = schema.get("anyOf", [schema])
-                if not any(
-                    isinstance(member, dict)
-                    and additions.intersection(normalized[field])
-                    <= set(member.get("properties", {}))
-                    for member in members
-                ):
-                    raise DependencyError(
-                        "GPUStack does not declare the requested nested model fields.",
-                        details={
-                            "reason": "model_update_fields_unsupported",
-                            "fields": [field],
-                        },
-                    )
-        validate_model_update_server_capabilities(
-            version_gated_fields,
-            openapi_document=openapi_document,
-        )
+def validate_model_update_capabilities(adapter, request):
+    """Validate server-dependent fields before resolving a model selector."""
+    norm, pd = request.all_values(), request.patch_dict()
+    unk = {f for f in pd if f not in _MU}
+    req_k = request.as_dict().keys() & NEUTRAL_FIELDS.keys()
+    vg = set(norm).intersection(MODEL_UPDATE_VERSION_GATED_FIELDS | req_k)
+    nested = {}
+    for f, ks in _NEST_CHK:
+        if isinstance(v := norm.get(f), dict) and ks & v.keys():
+            nested[f] = ks
+    if not (all_f := unk | vg | nested.keys()):
+        return
+    try:
+        doc = adapter.get_openapi_json()
+    except (_D, _er.APIError) as exc:
+        if isinstance(exc, _er.APIError) and exc.code != "remote_not_found":
+            raise
+        det = {"fields": sorted(all_f)}
+        if isinstance(exc, _D) and exc.details:
+            det["cause"] = exc.details
+        raise _err("oa_unavail", "schema_unavailable", _D, **det) from exc
+    if unk:
+        p = {f: v for f, v in pd.items() if f in unk}
+        validate_model_update_patch(p, openapi_document=doc, require_openapi=True)
+    if nested:
+        _, props = model_update_properties(doc)
+        um = "model_update_fields_unsupported"
+        rm = "model_update_fields_read_only"
+        for f in sorted(nested):
+            _vr(f not in props, "set_unsup", um, _D, fields=[f])
+            s = field_schema(props[f], doc)
+            _vr(is_read_only(s), "set_ro", rm, _D, fields=[f])
+            validate_patch_value(f, norm[f], s)
+            k, ms = nested[f] & norm[f].keys(), s.get("anyOf", [s])
+            p = (m.get("properties") or {} for m in ms if isinstance(m, dict))
+            _vr(not any(k <= x.keys() for x in p), "nest_unsup", um, _D, fields=[f])
+    validate_model_update_server_capabilities(vg, openapi_document=doc)
 
 
-def prepare_model_update(
-    model: Any,
-    request: ModelUpdateRequest,
-) -> PreparedModelUpdate:
+def prepare_model_update(model, request):
     """Build one sparse model update payload after capability validation."""
-
     payload = build_model_update_payload(model, overrides=request)
-    values = request.all_values()
-    stored_schedule = get_field(model, "scaling_schedule")
-    if (
-        "scaling_schedule" not in values
-        and get_field(stored_schedule, "enabled") is True
-        and "replicas" in values
-        and values["replicas"] != get_field(model, "replicas")
-    ):
-        raise ValidationError(
-            "The Server computes replicas from an enabled scaling schedule; "
-            "disable the schedule before setting replicas explicitly.",
-            details={
-                "reason": "replicas_managed_by_scaling_schedule",
-                "fields": ["replicas", "scaling_schedule"],
-            },
-        )
-    expected = expected_model_configuration(payload)
-    return PreparedModelUpdate(
-        payload=payload,
-        expected_fields={field: expected[field] for field in request.all_values()},
-    )
+    vals, sched = request.all_values(), _vu.get_field(model, "scaling_schedule")
+    no_sch = "scaling_schedule" not in vals and _vu.get_field(sched, "enabled") is True
+    chg_r = "replicas" in vals and vals["replicas"] != _vu.get_field(model, "replicas")
+    _vr(no_sch and chg_r, "m_sch", _SCH_R, fields=_SCH_FS)
+    exp = _emc(payload)
+    return PreparedModelUpdate(payload, {f: exp[f] for f in vals})
 
 
-def submit_model_update(
-    adapter: Any, *, model_id: int, prepared: PreparedModelUpdate
-) -> None:
-    """Submit one prepared update exactly once; the caller classifies the outcome."""
-
+def submit_model_update(adapter, *, model_id, prepared):
+    """Submit one prepared update once; the caller classifies the outcome."""
     adapter.update_item_json(
         "models", model_id, prepared.payload, resource_name="model"
     )
 
 
-def read_verified_model_update(
-    adapter: Any, *, model_id: int, prepared: PreparedModelUpdate
-) -> dict[str, Any]:
-    """Read the accepted update back and require every requested field."""
-
+def read_verified_model_update(adapter, *, model_id, prepared):
+    """Read the accepted update back and verify every requested field."""
     after = adapter.get_item_json("models", model_id, resource_name="model")
     verify_model_update_persistence(after, prepared, model_id=model_id)
     return after
 
 
-def verify_model_update_persistence(
-    model_after: Mapping[str, Any],
-    prepared: PreparedModelUpdate,
-    *,
-    model_id: int | None = None,
-) -> None:
-    """Verify every explicit update; HTTP acceptance alone is not persistence."""
-
-    not_persisted = sorted(
-        field
-        for field, expected in prepared.expected_fields.items()
-        if field not in model_after
-        or not model_field_matches(field, expected, model_after[field])
-    )
-    if not_persisted:
-        details: dict[str, Any] = {
-            "reason": "fields_not_persisted",
-            "fields": not_persisted,
-        }
-        if model_id is not None:
-            details["model_id"] = model_id
-        raise DependencyError(
-            "GPUStack accepted the model update but did not persist all requested fields.",
-            details=details,
-        )
+def verify_model_update_persistence(model_after, prepared, *, model_id=None):
+    """Verify every explicit update field persisted on readback."""
+    exp, ma = prepared.expected_fields, model_after
+    if bad := [f for f, e in exp.items() if f not in ma or not _mfm(f, e, ma[f])]:
+        ex = {} if model_id is None else {"model_id": model_id}
+        kw = {"fields": sorted(bad), **ex}
+        raise _err("not_pers", "fields_not_persisted", _D, **kw)
 
 
-def _validate_identity(field: str, value: Any) -> None:
-    if value is not None and (not isinstance(value, str) or not value.strip()):
-        raise ValidationError(
-            f"{field} must be a non-empty string or null.",
-            details={"field": field},
-        )
+def _source_id_fields(source):
+    fs = [(f, s) for f, s in _MU.items() if s.source == source and s.identity_role]
+    _vr(not fs, "src_unsup", source=source)
+    req = tuple(f for f, s in fs if s.identity_role == "required")
+    return req, tuple(f for f, s in fs if s.identity_role == "optional")
 
 
-def _validate_value(field: str, value: Any, spec: ModelUpdateField) -> None:
-    if spec.kind == "string":
-        if not isinstance(value, str):
-            raise ValidationError(
-                f"{field} must be a string.", details={"field": field}
-            )
-        if (not spec.nullable or field == "backend") and not value.strip():
-            raise ValidationError(
-                f"{field} must be a non-empty string.", details={"field": field}
-            )
-        if spec.choices and value not in spec.choices:
-            raise ValidationError(
-                f"{field} must be one of: {', '.join(spec.choices)}.",
-                details={"field": field, "choices": list(spec.choices)},
-            )
-    elif spec.kind == "int":
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValidationError(
-                f"{field} must be an integer.", details={"field": field}
-            )
-        if field in {"replicas", "cluster_id", "revision_history_limit"} and value < 0:
-            raise ValidationError(
-                f"{field} must be zero or greater.", details={"field": field}
-            )
-    elif spec.kind == "bool":
-        if not isinstance(value, bool):
-            raise ValidationError(
-                f"{field} must be a boolean or null.", details={"field": field}
-            )
-    elif spec.kind == "list":
-        if not isinstance(value, list):
-            raise ValidationError(
-                f"{field} must be a JSON array or null.", details={"field": field}
-            )
-        for index, item in enumerate(value):
-            if spec.element_kind == "string" and (
-                not isinstance(item, str) or not item.strip()
-            ):
-                raise ValidationError(
-                    f"{field}[{index}] must be a non-empty string.",
-                    details={"field": field, "index": index},
-                )
-            if spec.element_kind == "object":
-                if not isinstance(item, dict):
-                    raise ValidationError(
-                        f"{field}[{index}] must be an object.",
-                        details={"field": field, "index": index},
-                    )
-                _validate_lora_entry(field, index, item)
-    elif spec.kind == "object":
-        if not isinstance(value, dict):
-            raise ValidationError(
-                f"{field} must be a JSON object or null.", details={"field": field}
-            )
-        _validate_object(field, value)
-
-
-def _validate_lora_entry(field: str, index: int, item: dict[str, Any]) -> None:
-    name = item.get("lora_name")
-    if not isinstance(name, str) or not name.strip():
-        raise ValidationError(
-            f"{field}[{index}].lora_name must be a non-empty string.",
-            details={"field": field, "index": index},
-        )
-    source = item.get("source", "huggingface")
-    if not isinstance(source, str) or not source.strip():
-        raise ValidationError(
-            f"{field}[{index}].source must be a supported source string.",
-            details={"field": f"{field}[{index}].source"},
-        )
-    if normalize_source(source) not in {"huggingface", "model_scope", "local_path"}:
-        raise ValidationError(
-            f"{field}[{index}].source is unsupported.",
-            details={"field": f"{field}[{index}].source"},
-        )
-    for key in (
-        "lora_repo_name",
-        "huggingface_filename",
-        "model_scope_file_path",
-        "local_path",
-    ):
-        if key in item and item[key] is not None and not isinstance(item[key], str):
-            raise ValidationError(
-                f"{field}[{index}].{key} must be a string or null.",
-                details={"field": f"{field}[{index}].{key}"},
-            )
-
-
-def _normalize_lora_list(value: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for item in value:
-        copy = dict(item)
-        if "source" in copy:
-            copy["source"] = normalize_source(copy["source"])
-        normalized.append(copy)
-    return normalized
-
-
-def _validate_object(field: str, value: dict[str, Any]) -> None:
-    if field in {"env", "worker_selector"}:
-        if not all(
-            isinstance(key, str) and isinstance(item, str)
-            for key, item in value.items()
-        ):
-            raise ValidationError(
-                f"{field} must map strings to strings.", details={"field": field}
-            )
-    elif field == "gpu_selector":
-        _validate_gpu_selector(value)
-    elif field == "gpu_type_selector":
-        _validate_gpu_type_selector(value)
-    elif field == "speculative_config":
-        try:
-            project_catalog_model_create_fields({"speculative_config": value})
-        except ValueError as exc:
-            raise ValidationError(
-                "Speculative config contains unsupported fields or value types.",
-                details={"field": field},
-            ) from exc
-    elif field == "extended_kv_cache":
-        _validate_extended_kv_cache(value)
-    elif field == "scaling_schedule":
-        _validate_scaling_schedule(value)
-
-
-def _validate_gpu_selector(value: dict[str, Any]) -> None:
-    allowed = {"gpu_ids", "gpus_per_replica"}
-    if set(value) - allowed:
-        raise ValidationError(
-            "gpu_selector contains unsupported fields.",
-            details={"field": "gpu_selector"},
-        )
-    ids = value.get("gpu_ids")
-    if ids is not None and (
-        not isinstance(ids, list)
-        or any(not isinstance(item, str) or not item.strip() for item in ids)
-    ):
-        raise ValidationError(
-            "gpu_selector.gpu_ids must be a string array.",
-            details={"field": "gpu_selector.gpu_ids"},
-        )
-    count = value.get("gpus_per_replica")
-    if count is not None and (isinstance(count, bool) or not isinstance(count, int)):
-        raise ValidationError(
-            "gpu_selector.gpus_per_replica must be an integer or null.",
-            details={"field": "gpu_selector.gpus_per_replica"},
-        )
-
-
-def _validate_gpu_type_selector(value: dict[str, Any]) -> None:
-    allowed = {
-        "type",
-        "accelerator_sliced_memory_percentage",
-        "accelerator_sliced_cores_percentage",
-        "accelerator_partitioned_profile",
-    }
-    if set(value) - allowed:
-        raise ValidationError(
-            "gpu_type_selector contains unsupported fields.",
-            details={"field": "gpu_type_selector"},
-        )
-    if not isinstance(value.get("type"), str) or not value["type"].strip():
-        raise ValidationError(
-            "gpu_type_selector.type is required.",
-            details={"field": "gpu_type_selector.type"},
-        )
-    for key in (
-        "accelerator_sliced_memory_percentage",
-        "accelerator_sliced_cores_percentage",
-    ):
-        item = value.get(key)
-        if item is not None and (
-            isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 100
-        ):
-            raise ValidationError(
-                f"{key} must be an integer from 0 to 100.",
-                details={"field": f"gpu_type_selector.{key}"},
-            )
-    profile = value.get("accelerator_partitioned_profile")
-    if profile is not None and not isinstance(profile, str):
-        raise ValidationError(
-            "accelerator_partitioned_profile must be a string or null.",
-            details={"field": "gpu_type_selector.accelerator_partitioned_profile"},
-        )
-    if profile:
-        if any(
-            isinstance(value.get(key), int) and value[key] > 0
-            for key in (
-                "accelerator_sliced_memory_percentage",
-                "accelerator_sliced_cores_percentage",
-            )
-        ):
-            raise ValidationError(
-                "gpu_type_selector partition profile cannot use slicing percentages.",
-                details={"field": "gpu_type_selector"},
-            )
-        return
-
-    memory = value.get("accelerator_sliced_memory_percentage")
-    cores = value.get("accelerator_sliced_cores_percentage")
-    memory_sliced = isinstance(memory, int) and memory > 0
-    cores_sliced = isinstance(cores, int) and cores > 0
-    if not memory_sliced and not cores_sliced:
-        return
-    if not memory_sliced:
-        raise ValidationError(
-            "accelerator_sliced_memory_percentage is required for a sliced request.",
-            details={"field": "gpu_type_selector.accelerator_sliced_memory_percentage"},
-        )
-    if cores is not None and not cores_sliced:
-        raise ValidationError(
-            "accelerator_sliced_cores_percentage must be positive for a sliced request.",
-            details={"field": "gpu_type_selector.accelerator_sliced_cores_percentage"},
-        )
-
-
-def _validate_extended_kv_cache(value: dict[str, Any]) -> None:
-    allowed = {
-        "enabled",
-        "mode",
-        "cache_service_id",
-        "ram_ratio",
-        "ram_size",
-        "chunk_size",
-    }
-    if set(value) - allowed:
-        raise ValidationError(
-            "extended_kv_cache contains unsupported fields.",
-            details={"field": "extended_kv_cache"},
-        )
-    if "enabled" in value and not isinstance(value["enabled"], bool):
-        raise ValidationError(
-            "extended_kv_cache.enabled must be boolean.",
-            details={"field": "extended_kv_cache.enabled"},
-        )
-    if (
-        "ram_ratio" in value
-        and value["ram_ratio"] is not None
-        and (
-            isinstance(value["ram_ratio"], bool)
-            or not isinstance(value["ram_ratio"], (int, float))
-        )
-    ):
-        raise ValidationError(
-            "ram_ratio must be numeric or null.",
-            details={"field": "extended_kv_cache.ram_ratio"},
-        )
-    for key in ("ram_size", "chunk_size"):
-        item = value.get(key)
-        if item is not None and (isinstance(item, bool) or not isinstance(item, int)):
-            raise ValidationError(
-                f"{key} must be an integer or null.",
-                details={"field": f"extended_kv_cache.{key}"},
-            )
-    mode = value.get("mode")
-    if mode is not None and (
-        not isinstance(mode, str) or mode not in {"local", "shared"}
-    ):
-        raise ValidationError(
-            "extended_kv_cache.mode must be local or shared or null.",
-            details={"field": "extended_kv_cache.mode"},
-        )
-    service_id = value.get("cache_service_id")
-    if service_id is not None and (
-        isinstance(service_id, bool)
-        or not isinstance(service_id, int)
-        or service_id <= 0
-    ):
-        raise ValidationError(
-            "cache_service_id must be a positive integer or null.",
-            details={"field": "extended_kv_cache.cache_service_id"},
-        )
-    if mode == "shared" and service_id is None:
-        raise ValidationError(
-            "A shared extended KV cache requires cache_service_id.",
-            details={"field": "extended_kv_cache.cache_service_id"},
-        )
-    if value.get("enabled") is True and mode != "shared" and service_id is not None:
-        raise ValidationError(
-            "cache_service_id is only valid when extended_kv_cache.mode is shared.",
-            details={"field": "extended_kv_cache.cache_service_id"},
-        )
-
-
-def _validate_scaling_schedule(value: dict[str, Any]) -> None:
-    allowed = {"enabled", "paused", "baseline_replicas", "rules"}
-    if "paused" in value and not isinstance(value["paused"], bool):
-        raise ValidationError(
-            "scaling_schedule.paused must be boolean.",
-            details={"field": "scaling_schedule.paused"},
-        )
-    if set(value) - allowed:
-        raise ValidationError(
-            "scaling_schedule contains unsupported fields.",
-            details={"field": "scaling_schedule"},
-        )
-    if "enabled" in value and not isinstance(value["enabled"], bool):
-        raise ValidationError(
-            "scaling_schedule.enabled must be boolean.",
-            details={"field": "scaling_schedule.enabled"},
-        )
-    baseline = value.get("baseline_replicas")
-    if baseline is not None and (
-        isinstance(baseline, bool) or not isinstance(baseline, int) or baseline < 0
-    ):
-        raise ValidationError(
-            "baseline_replicas must be a non-negative integer or null.",
-            details={"field": "scaling_schedule.baseline_replicas"},
-        )
-    rules = value.get("rules", [])
-    if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
-        raise ValidationError(
-            "scaling_schedule.rules must be an object array.",
-            details={"field": "scaling_schedule.rules"},
-        )
-    if value.get("enabled"):
-        if value.get("baseline_replicas") is None:
-            raise ValidationError(
-                "baseline_replicas is required when scaling schedule is enabled.",
-                details={"field": "scaling_schedule.baseline_replicas"},
-            )
-        if not rules:
-            raise ValidationError(
-                "At least one rule is required when scaling schedule is enabled.",
-                details={"field": "scaling_schedule.rules"},
-            )
-    for index, rule in enumerate(rules):
-        if "start_cron" not in rule:
-            if value.get("enabled"):
-                raise ValidationError(
-                    "start_cron is required for every enabled scaling rule.",
-                    details={"field": f"scaling_schedule.rules[{index}].start_cron"},
-                )
-        elif not isinstance(rule["start_cron"], str):
-            raise ValidationError(
-                "start_cron must be a string.",
-                details={"field": f"scaling_schedule.rules[{index}].start_cron"},
-            )
-        if value.get("enabled") and not rule.get("start_cron"):
-            raise ValidationError(
-                "start_cron is required for every enabled scaling rule.",
-                details={"field": f"scaling_schedule.rules[{index}].start_cron"},
-            )
-        if "replicas" not in rule:
-            raise ValidationError(
-                "replicas is required for every scaling rule.",
-                details={"field": f"scaling_schedule.rules[{index}].replicas"},
-            )
-        replicas = rule["replicas"]
-        if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 0:
-            raise ValidationError(
-                "replicas must be a non-negative integer.",
-                details={"field": f"scaling_schedule.rules[{index}].replicas"},
-            )
-        duration_seconds = rule.get("duration_seconds")
-        if duration_seconds is not None and (
-            isinstance(duration_seconds, bool)
-            or not isinstance(duration_seconds, int)
-            or duration_seconds < 1
-            or duration_seconds > 366 * 24 * 3600
-        ):
-            raise ValidationError(
-                "duration_seconds must be a positive integer.",
-                details={"field": f"scaling_schedule.rules[{index}].duration_seconds"},
-            )
-
-        if value.get("enabled") and not rule.get("duration_seconds"):
-            raise ValidationError(
-                "duration_seconds is required for every enabled scaling rule.",
-                details={"field": f"scaling_schedule.rules[{index}].duration_seconds"},
-            )
-        if (
-            "name" in rule
-            and rule["name"] is not None
-            and not isinstance(rule["name"], str)
-        ):
-            raise ValidationError(
-                "rule name must be a string or null.",
-                details={"field": f"scaling_schedule.rules[{index}].name"},
-            )
-
-
-def build_model_update_payload(
-    model: Any,
-    *,
-    overrides: Mapping[str, Any] | ModelUpdateRequest | None = None,
-) -> dict[str, Any]:
-    """Construct a sparse, safe ``ModelUpdate`` payload."""
-
+def build_model_update_payload(model, *, overrides=None):
+    """Construct a sparse ModelUpdate payload."""
+    gf, s_n, js = _vu.get_field, _vu.string_or_none, _vu.jsonable
     if isinstance(overrides, ModelUpdateRequest):
-        normalized = overrides.all_values()
+        norm = overrides.all_values()
     else:
-        raw_overrides = dict(overrides or {})
-        normalized = (
-            validate_model_update_request(raw_overrides) if raw_overrides else {}
-        )
-    source = normalize_source(normalized.get("source", get_field(model, "source")))
-    name = string_or_none(
-        normalized.get("name", get_field(model, "name")),
-        coerce=True,
-        allow_enum=True,
-    )
-    if not name:
-        raise ValidationError(
-            "GPUStack model is missing required field name.", details={"field": "name"}
-        )
-    if source is None:
-        raise ValidationError(
-            "GPUStack model is missing required field source.",
-            details={"field": "source"},
-        )
-
-    old_source = normalize_source(get_field(model, "source"))
-    old_name = string_or_none(get_field(model, "name"), coerce=True, allow_enum=True)
-    source_changed = "source" in normalized and source != old_source
-    # GPUStack persists only fields present in ModelUpdate.model_fields_set.
-    # Keep the request sparse so an update cannot overwrite changes made after
-    # this snapshot was read.
-    payload: dict[str, Any] = {"name": name, "source": source}
-
-    # ModelUpdate's validator derives this field from its submitted backend.
-    # Carry the observed value when the caller did not change it, otherwise a
-    # runtime-only update can silently change the stored setting.
-    distributed_field = "distributed_inference_across_workers"
-    if distributed_field not in normalized:
-        observed = get_field(model, distributed_field, UNSET)
-        if observed is not UNSET:
-            payload[distributed_field] = jsonable(observed)
-
-    # `image_name` and `run_command` are sparse like every other optional field:
-    # an update that does not name them leaves them off the request. Re-sending
-    # one of the pair protects nothing the other does not, so the asymmetry of
-    # carrying only `image_name` was removed rather than extended.
-
-    # The update route clears custom runner fields when the submitted backend
-    # is not Custom. Preserve that discriminator for existing custom models.
-    if (
-        "backend" not in normalized
-        and string_or_none(get_field(model, "backend"), coerce=True, allow_enum=True)
-        == "Custom"
-        and (get_field(model, "run_command") or get_field(model, "image_name"))
-    ):
+        norm = validate_model_update_request(dict(overrides)) if overrides else {}
+    src = normalize_source(norm.get("source", gf(model, "source")))
+    name = s_n(norm.get("name", gf(model, "name")), coerce=True, allow_enum=True)
+    _vr(not name, "miss_name", field="name")
+    _vr(src is None, "miss_src", field="source")
+    old_src = normalize_source(gf(model, "source"))
+    old_name = s_n(gf(model, "name"), coerce=True, allow_enum=True)
+    src_chg = "source" in norm and src != old_src
+    payload = {"name": name, "source": src}
+    df = "distributed_inference_across_workers"
+    if df not in norm and (obs := gf(model, df, UNSET)) is not UNSET:
+        payload[df] = js(obs)
+    be = s_n(gf(model, "backend"), coerce=True, allow_enum=True)
+    no_be = "backend" not in norm and be == "Custom"
+    if no_be and (gf(model, "run_command") or gf(model, "image_name")):
         payload["backend"] = "Custom"
-
-    # GPUStack stores LoRA names with the base model prefix. A rename must
-    # carry the existing list once so the controller can rebase those names.
-    if old_name and name != old_name and "lora_list" not in normalized:
-        observed_lora_list = get_field(model, "lora_list", UNSET)
-        if observed_lora_list is not UNSET and observed_lora_list is not None:
-            payload["lora_list"] = jsonable(
-                _rebase_lora_names(observed_lora_list, old_name)
-            )
-
-    source_required, source_optional = _source_identity_fields(source)
-    provided_identity = _SOURCE_FIELDS.intersection(normalized)
-    allowed_identity = set(source_required) | set(source_optional)
-    invalid_identity = sorted(
-        field
-        for field in provided_identity - allowed_identity
-        if normalized[field] is not None
-    )
-    if invalid_identity:
-        raise ValidationError(
-            "Source identity fields do not match the selected source.",
-            details={"source": source, "fields": invalid_identity},
-        )
-
-    # A source switch must clear the identity fields persisted for the old
-    # source. Omitting them leaves stale backend identity on GPUStack because
-    # ModelUpdate only mutates fields included in the request.
-    if source_changed and old_source is not None:
-        old_required, old_optional = _source_identity_fields(old_source)
-        for field in (*old_required, *old_optional):
-            payload[field] = None
-
-    for field in source_required:
-        value = normalized.get(field, UNSET)
-        if value is UNSET and not source_changed:
-            value = get_field(model, field, UNSET)
-        if value is UNSET or value is None or not str(value).strip():
-            raise ValidationError(
-                f"GPUStack model is missing required field {field}.",
-                details={"field": field, "source": source},
-            )
-        payload[field] = jsonable(value)
-    for field in source_optional:
-        value = normalized.get(field, UNSET)
-        if value is not UNSET:
-            payload[field] = jsonable(value)
-
-    for field, value in normalized.items():
-        if field in SOURCE_IDENTITY_FIELDS:
-            if field in source_required or field in source_optional or value is None:
-                payload[field] = jsonable(value)
-            continue
-        payload[field] = jsonable(value)
+    chg_n = old_name and name != old_name and "lora_list" not in norm
+    if chg_n and (obs_l := gf(model, "lora_list", UNSET)) not in (UNSET, None):
+        if isinstance(obs_l, list):
+            pfx, rebased = f"{old_name}:", []
+            for it in obs_l:
+                ent = dict(it) if isinstance(it, Mapping) else it
+                ln = ent.get("lora_name") if isinstance(ent, dict) else None
+                if isinstance(ln, str) and ln.startswith(pfx):
+                    ent["lora_name"] = ln[len(pfx) :]
+                rebased.append(ent)
+            obs_l = rebased
+        payload["lora_list"] = js(obs_l)
+    s_req, s_opt = _source_id_fields(src)
+    allowed_id = set(s_req) | set(s_opt)
+    bad_s = _SOURCE_FIELDS & norm.keys() - allowed_id
+    bad_f = [f for f in bad_s if norm[f] is not None]
+    _vr(bool(bad_id := sorted(bad_f)), "bad_src_id", source=src, fields=bad_id)
+    if src_chg and old_src is not None:
+        o_req, o_opt = _source_id_fields(old_src)
+        payload.update({f: None for f in (*o_req, *o_opt)})
+    for f in s_req:
+        v = norm.get(f, UNSET)
+        if v is UNSET and not src_chg:
+            v = gf(model, f, UNSET)
+        bad_v = v is UNSET or v is None or not str(v).strip()
+        m_req = f"GPUStack model is missing required field {f}."
+        _vr(bad_v, m_req, field=f, source=src)
+        payload[f] = js(v)
+    for f, v in norm.items():
+        if f not in SOURCE_IDENTITY_FIELDS or f in allowed_id or v is None:
+            payload[f] = js(v)
     return payload
 
 
-def _rebase_lora_names(value: Any, old_name: str) -> Any:
-    if not isinstance(value, list):
-        return value
-    prefix = f"{old_name}:"
-    rebased: list[Any] = []
-    for item in value:
-        if not isinstance(item, Mapping):
-            rebased.append(item)
+def register_model_update_options(parser):
+    """Register model update flags from the model update schema."""
+    ag = parser.add_argument_group
+    meta, src = ag("Metadata and access"), ag("Model source")
+    plc, rt = ag("Replicas and placement"), ag("Runtime settings", _VMSGS["m_rt"])
+    patch = ag("Patch input", _VMSGS["m_pt"])
+    rp = rt.add_mutually_exclusive_group()
+    rp.add_argument("--backend-parameters-json", help=_VMSGS["m_bpj"])
+    bkw = {"action": "append", "dest": "backend_parameters", "help": _VMSGS["m_bp"]}
+    rp.add_argument("--backend-parameter", **bkw)
+    for f, spec in _MU.items():
+        if f == "backend_parameters" or spec.cli_flag is None:
             continue
-        entry = dict(item)
-        lora_name = entry.get("lora_name")
-        if isinstance(lora_name, str) and lora_name.startswith(prefix):
-            entry["lora_name"] = lora_name[len(prefix) :]
-        rebased.append(entry)
-    return rebased
+        g0 = plc if f in _PLC_G else rt
+        grp = meta if f in _META_G else (src if f in _SRC_G else g0)
+        jk = spec.cli_json_kind
+        kw = {"dest": spec.cli_dest or (f"{f}_json" if jk else f), "default": UNSET}
+        if jk is not None:
+            kw["help"] = f"Replace {f} with a JSON {jk} or null."
+            grp.add_argument(spec.cli_flag, **kw)
+            continue
+        if spec.kind in _MV:
+            kw["metavar"] = _MV[spec.kind][0 if spec.nullable else 1]
+        flags = [spec.cli_flag]
+        if f == "distributed_inference_across_workers":
+            flags.append("--distributed-inference-across-workers")
+            kw["help"] = _VMSGS["m_dist"]
+        elif f == "placement_strategy":
+            kw["help"] = _VMSGS["m_plc"]
+        grp.add_argument(*flags, **kw)
+    ps = patch.add_mutually_exclusive_group()
+    ps.add_argument("--patch-json", default=UNSET, help=_VMSGS["h_pj"])
+    ps.add_argument("--patch-file", "-f", default=UNSET, help=_VMSGS["h_pf"])
 
 
-def _source_identity_fields(source: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    fields = tuple(
-        (field, spec)
-        for field, spec in MODEL_UPDATE_SCHEMA.items()
-        if spec.source == source and spec.identity_role is not None
-    )
-    if not fields:
-        raise ValidationError(
-            "GPUStack model source is unsupported for update payload construction.",
-            details={"source": source},
-        )
-    return (
-        tuple(field for field, spec in fields if spec.identity_role == "required"),
-        tuple(field for field, spec in fields if spec.identity_role == "optional"),
-    )
+def _parse_update_patch(args):
+    rj, rf = getattr(args, "patch_json", UNSET), getattr(args, "patch_file", UNSET)
+    if rj is UNSET and rf is UNSET:
+        return {}
+    if rj is not UNSET:
+        sz = len(rj.encode("utf-8") if isinstance(rj, str) else rj)
+        _vr(sz > _MB, "pj_max", option="--patch-json")
+        parsed = _ci.parse_json_argument(rj, option="--patch-json")
+        _vr(not isinstance(parsed, dict), "pj_obj", option="--patch-json")
+        return parsed
+    try:
+        return _si.load_structured_file_or_stdin(rf, **_PKW)
+    except _er.ValidationError as exc:
+        exc.details.setdefault("option", "--patch-file")
+        raise
+
+
+_BV = {"null": None, "true": True, "false": False}
+_JK = {"object": dict, "list": list}
+
+
+def build_model_update_request(args):
+    """Convert parsed CLI update arguments into a validated ModelUpdateRequest."""
+    vals = {}
+    for f, spec in _MU.items():
+        if f == "backend_parameters":
+            continue
+        jk = spec.cli_json_kind
+        arg = spec.cli_dest or (f if jk is None else f"{f}_json")
+        if (v := getattr(args, arg, UNSET)) is UNSET:
+            continue
+        if jk is None:
+            opt = spec.cli_flag or f"--{f.replace('_', '-')}"
+            if spec.kind == "string":
+                vals[f] = None if v == "null" else v
+            elif spec.kind == "bool":
+                _vr(v not in _BV, f"{opt} must be true, false, or null.", option=opt)
+                vals[f] = _BV[v]
+            elif spec.kind == "int":
+                try:
+                    ok_i = _cfg._is_int(v)
+                    vals[f] = v if ok_i else (None if v == "null" else int(v))
+                except (TypeError, ValueError) as exc:
+                    exp = "an integer or null" if spec.nullable else "an integer"
+                    raise _err(f"{opt} must contain {exp}.", option=opt) from exc
+            else:
+                vals[f] = v
+            continue
+        opt = spec.cli_flag or arg
+        p, et = _ci.parse_json_argument(v, option=opt), _JK.get(jk)
+        m = f"{spec.cli_flag} must contain a JSON {jk} or null."
+        _vr(p is not None and et is not None and not isinstance(p, et), m, option=opt)
+        vals[f] = p
+    rj = getattr(args, "backend_parameters_json", None)
+    rep = getattr(args, "backend_parameters", None)
+    if rj is not None and rj is not UNSET:
+        bp = _ci.parse_json_argument(rj, option="--backend-parameters-json")
+        bad_bp = not isinstance(bp, list) or any(not isinstance(x, str) for x in bp)
+        _vr(bp is not None and bad_bp, "bp_arr", option="--backend-parameters-json")
+        vals["backend_parameters"] = bp
+    elif rep is not None and rep is not UNSET:
+        vals["backend_parameters"] = list(rep)
+    return ModelUpdateRequest(vals, patch=_parse_update_patch(args))

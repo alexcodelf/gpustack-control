@@ -1,12 +1,10 @@
-"""One owner for inference tasks, total deadlines, bounded reads, and cleanup.
-
-The synchronous CLI may perform bounded management observations before entering
-this module. Inference itself uses native async transports, never reader threads.
-"""
+"""Bounded async inference execution, response parsing, and cleanup."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 from collections.abc import Awaitable, Callable
 from time import monotonic, perf_counter
 from typing import Any, TypeVar
@@ -14,148 +12,428 @@ from typing import Any, TypeVar
 import httpx
 
 from ..clients.gpustack_adapter import HTTP_ERROR_CODE_MAP, adapt_client
-from ..core.errors import (
-    APIError,
-    CLIError,
-    DependencyError,
-    UserActionRequiredError,
-    ValidationError,
-)
+from ..core import errors
 from ..core.read_deadline import ReadDeadlineExpired, bounded_read
-from .inference_protocol import StreamResponseParser, parse_response
+from ..core.redaction import scrub_public_text
+from ..core.value_utils import get_field, int_or_none
 
 T = TypeVar("T")
-MAX_RESPONSE_BYTES = 2_000_000
-MAX_LINE_BYTES = 262_144
+D, B = dict[str, Any], bool
+MAX_RESPONSE_BYTES, MAX_LINE_BYTES = 2_000_000, 262_144
+_VRS = "invalid_json invalid_response_object missing_choices missing_text invalid_text_type empty_text missing_finish_reason invalid_finish_reason invalid_stream_event incomplete_stream invalid_completion_usage invalid_embedding_response invalid_rerank_response invalid_decision_response"
+_VAL_REASONS = frozenset(_VRS.split())
+_FR = "stop length tool_calls function_call content_filter"
+_SI = "incomplete_stream invalid_json invalid_stream_event"
+_EB = "request_sent request_rejected response_complete remote_consumption_unknown"
+_FIN_REASONS = frozenset(_FR.split())
+_STREAM_INCOMP = frozenset(_SI.split())
+_EX_BOOLS = frozenset(_EB.split())
+_CF, _RU = "inference_cleanup_failed", "remote_consumption_unknown"
+_ERR_STOP = {"remote_access_denied": "authentication_failed", _CF: "cleanup_failed"}
+_H_SEND = {"stream": True, "auth": None, "follow_redirects": False}
+_EX0 = dict.fromkeys(_EX_BOOLS, False) | {"http_status": None}
+_EX0 |= {"response_cleanup": "not_required", "client_cleanup": "pending"}
+_S0 = {"sent": False, "success": False, "latency_seconds": None}
+_S0 |= {"result": None, "error": None}
+
+
+def err_req_info(det: D) -> tuple[int, bool]:
+    rc = det.get("request_count")
+    cnt = rc if type(rc) is int and rc >= 0 else 0
+    return cnt, det.get("remote_consumption_unknown", rc != 0)
+
+
+def _api(msg: str, code: str = "api_error", **d: Any) -> errors.APIError:
+    return errors.APIError(msg, code=code, details=d)
+
+
+def _uerr(msg: str, rsn: str, **d: Any) -> errors.UserActionRequiredError:
+    return errors.UserActionRequiredError(msg, details={"reason": rsn, **d})
+
+
+def _perr(msg: str, st: int, rsn: str, **d: Any) -> errors.APIError:
+    return _api(msg, status_code=st, validation_reason=rsn, **d)
+
+
+def _limit_err(mb, mlb, lk, st=None):
+    d = {"max_bytes": mb, "max_line_bytes": mlb, "limit_kind": lk}
+    if st is not None:
+        d["status_code"] = st
+    sfx = "." if st is None else ""
+    m = f"Inference response exceeded the client response limit{sfx}"
+    return _api(m, "inference_response_too_large", **d)
+
+
+def _bv(bad: B, msg: str, **det: Any) -> None:
+    if bad:
+        raise errors.ValidationError(msg, details=det or None)
+
+
+def _fin(v: Any) -> B:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _bad_str(v: Any) -> B:
+    return not isinstance(v, str) or not v.strip()
+
+
+def _bad_int(v: Any, lo: int = 1, hi: int | None = None) -> B:
+    return type(v) is not int or v < lo or (hi is not None and v > hi)
+
+
+def _bad_timeout(v: Any, lo: float = 0.0, *, strict_lo: B = True) -> B:
+    if type(v) not in (int, float) or not math.isfinite(v) or v > 3600:
+        return True
+    return v <= lo if strict_lo else v < lo
+
+
+def _head_dict(v: Any) -> D | None:
+    return v[0] if isinstance(v, list) and v and isinstance(v[0], dict) else None
 
 
 def response_limits(max_response_bytes: int | None) -> tuple[int, int]:
+    """Return validated (max_response_bytes, max_line_bytes) limits."""
     if max_response_bytes is None:
         return MAX_RESPONSE_BYTES, MAX_LINE_BYTES
-    if type(max_response_bytes) is not int or max_response_bytes <= 0:
-        raise ValidationError(
-            "Max response bytes must be a positive integer.",
-            details={"max_response_bytes": max_response_bytes},
-        )
+    bad = type(max_response_bytes) is not int or max_response_bytes <= 0
+    m = "Max response bytes must be a positive integer."
+    _bv(bad, m, max_response_bytes=max_response_bytes)
     return max_response_bytes, max_response_bytes
 
 
 def run_sync(operation: Callable[[], Awaitable[T]]) -> T:
-    """Enter the async runtime once, without orphaning a coroutine in a live loop."""
+    """Run an async inference coroutine when no event loop is active."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(operation())
-    raise DependencyError(
-        "Use the async inference interface inside a running event loop."
-    )
+    m = "Use the async inference interface inside a running event loop."
+    raise errors.DependencyError(m)
 
 
 def observe_with_deadline(deadline: float, operation: Callable[[], T]) -> T:
-    """Charge synchronous management preflight/recheck to the same run budget."""
+    """Run a synchronous management read charged to the total inference deadline."""
     try:
         return bounded_read(deadline - monotonic(), operation)
     except ReadDeadlineExpired:
-        raise APIError(
-            "Inference observation exceeded the total run deadline.",
-            code="remote_unavailable",
-            details={"reason": "total_deadline_exceeded", "request_count": 0},
-        ) from None
+        det = dict(reason="total_deadline_exceeded", request_count=0)
+        m = "Inference observation exceeded the total run deadline."
+        raise _api(m, "remote_unavailable", **det) from None
+
+
+def classify_api_reason(error: errors.APIError, *, timeout_reason: str) -> str:
+    """Map an inference APIError status/code into a compact failure reason."""
+    st, code = error.details.get("status_code"), error.code
+    if st in {401, 403} or code == "remote_access_denied":
+        return "authentication_failed"
+    if st == 404 or code == "remote_not_found":
+        return "route_or_model_not_found"
+    if (si := int_or_none(st, coerce=True)) is not None and si >= 500:
+        return "inference_service_error"
+    ru = "remote_unavailable"
+    return timeout_reason if code == ru else "inference_request_failed"
+
+
+def prepare_route(client, route_name, api_key, deadline, resolver, *args, **kw):
+    """Validate key, resolve route identity, and enforce readiness before send."""
+    exp_id, op_label, drift_msg, drift_reason = args
+    key = api_key.strip()
+    cred_ev = adapt_client(client).validate_restricted_inference_key(key)
+    rw = observe_with_deadline(deadline, lambda: resolver(client, route_name, True))
+    route, warns = rw
+    if exp_id is not None and route.get("id") != exp_id:
+        raise _uerr(drift_msg, drift_reason, request_count=0)
+    eff, _g, _s = route.get("effective_name"), route.get, scrub_public_text
+    ri = {"route_id": _g("id"), "requested_route": _s(route_name)}
+    ri |= {"route_name": _s(_g("name")), "effective_model_name": _s(eff)}
+    ri |= {"identity_verified": _g("identity_verified")}
+    ri |= {"ready_targets": _g("ready_targets"), "target_count": _g("target_count")}
+    if kw.get("with_categories"):
+        ri["categories"] = _g("categories")
+    if not _g("identity_verified", False) or not eff:
+        m = f"The route-visible model name could not be verified; {op_label} was not sent."
+        raise _uerr(m, "route_identity_unverified", request_count=0, route=ri)
+    return key, cred_ev, route, ri, warns, str(eff)
+
+
+def check_route_ready(route: D, ri: D, *, op_label: str, include_cmd: B = False):
+    """Require at least one ready route target before sending inference."""
+    ready = int_or_none(route.get("ready_targets"), coerce=True)
+    if ready is not None and ready > 0:
+        return
+    sub = "status" if ready is None else "wait"
+    rsn = "route_readiness_unknown" if ready is None else "route_not_ready"
+    st = "readiness is unknown" if ready is None else "has no ready target"
+    cmd = f"gpustackctl models {sub} --route {ri['requested_route']}"
+    kw = {"suggested_commands": [cmd]} if include_cmd else {}
+    m = f"Route {st}; {op_label} was not sent."
+    raise _uerr(m, rsn, request_count=0, route=ri, **kw)
+
+
+def _text_reason(ct, fin):
+    if ct is None:
+        return "missing_text"
+    if not isinstance(ct, str):
+        return "invalid_text_type"
+    if not ct.strip():
+        return "empty_text"
+    inv = fin is not None and not isinstance(fin, str)
+    return "invalid_finish_reason" if inv else "missing_finish_reason"
+
+
+def parse_response(response: Any, *, stream: B, protocol: str = "chat_completions"):
+    """Validate one inference response for the selected protocol."""
+    st = int_or_none(get_field(response, "status_code"), coerce=True) or 0
+    if stream:
+        return parse_stream_response(response, status=st)
+    try:
+        p = response.json()
+    except Exception as exc:
+        m = "Inference response was not valid JSON"
+        raise _perr(m, st, "invalid_json") from exc
+    if not isinstance(p, dict):
+        m = "Inference response was not a JSON object"
+        raise _perr(m, st, "invalid_response_object")
+    if protocol == "chat_completions":
+        if not isinstance(cs := p.get("choices"), list) or not cs:
+            m = "Inference response did not contain choices"
+            raise _perr(m, st, "missing_choices", response_shape=sorted(p))
+        ch = cs[0] if isinstance(cs[0], dict) else {}
+        msg = ch["message"] if isinstance(ch.get("message"), dict) else {}
+        ct, fin = msg.get("content"), ch.get("finish_reason")
+        if _bad_str(ct) or not isinstance(fin, str) or not fin:
+            msg = "Inference response did not contain completed text output"
+            rsn, f, cp = _text_reason(ct, fin), fin, bool(ct)
+            raise _perr(msg, st, rsn, finish_reason=f, content_present=cp)
+        out = {"http_status": st, "content": ct}
+        return out | {"finish_reason": fin, "usage": p.get("usage")}
+    if protocol not in ("embeddings", "rerank", "decision"):
+        raise ValueError(f"Unsupported inference protocol: {protocol}")
+    ct, fin, extra = None, protocol, {}
+    if p.get("error") is None:
+        if protocol == "embeddings":
+            row = _head_dict(data := p.get("data"))
+            emb = row.get("embedding") if row else None
+            is_l = isinstance(emb, list) and bool(emb) and all(_fin(x) for x in emb)
+            if is_l or (isinstance(emb, str) and bool(emb.strip())):
+                tag = "embedding_dim" if is_l else "embedding_base64_len"
+                ct = f"{tag}={len(emb)}"
+                fin, edim = "embedding", len(emb) if is_l else None
+                extra = {"vector_count": len(data), "embedding_dimensions": edim}
+        elif protocol == "rerank":
+            top = _head_dict(res := p.get("results"))
+            sc = top.get("relevance_score") if top else None
+            if top and type(top.get("index")) is int and _fin(sc):
+                ct = f"top_index={top['index']} relevance_score={sc}"
+                extra = {"result_count": len(res), "top_relevance_score": float(sc)}
+        else:
+            ans = p.get("answers")
+            ms = ans.get("model_selection") if isinstance(ans, dict) else None
+            ms = ms if isinstance(ms, dict) else {}
+            ch, cf, pr = ms.get("choice"), ms.get("confidence"), ms.get("probabilities")
+            if not _bad_str(ch) and _fin(cf) and isinstance(pr, dict) and pr:
+                ct = f"choice={ch} confidence={cf}"
+                extra = {"choice": ch, "confidence": float(cf)}
+    if ct is None:
+        rsn = f"invalid_{protocol.removesuffix('s')}_response"
+        m = f"Inference response did not contain valid {protocol} output"
+        raise _perr(m, st, rsn)
+    out = {"http_status": st, "content": ct, "finish_reason": fin}
+    ps = {"protocol": protocol, **extra}
+    return out | {"usage": p.get("usage"), "protocol_summary": ps}
+
+
+def completion_tokens(usage: Any) -> int | None:
+    """Return non-negative completion_tokens from a usage mapping, or None."""
+    v = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    return v if type(v) is int and v >= 0 else None
+
+
+def response_validation_details(details: D) -> D:
+    """Project safe validation and byte-limit fields from an inference error."""
+    out: D = {}
+    if isinstance(rsn := details.get("validation_reason"), str) and rsn in _VAL_REASONS:
+        out["validation_reason"] = rsn
+        if (fin := details.get("finish_reason")) is not None:
+            ok_f = isinstance(fin, str) and fin in _FIN_REASONS
+            out["finish_reason"] = fin if ok_f else "unknown"
+    if (lk := details.get("limit_kind")) in ("response_bytes", "sse_line_bytes"):
+        out["limit_kind"] = lk
+        ks = ("max_bytes", "max_line_bytes")
+        out |= {k: v for k in ks if type(v := details.get(k)) is int and v > 0}
+    return out
+
+
+class StreamResponseParser:
+    """Incremental SSE parser enforcing byte and line caps before buffering."""
+
+    def __init__(self, *, status, **o):
+        self.status, self.started = status, o.get("started")
+        self.max_bytes = o.get("max_bytes", MAX_RESPONSE_BYTES)
+        self.max_line_bytes = o.get("max_line_bytes", MAX_LINE_BYTES)
+        self.allow_reasoning_only = o.get("allow_reasoning_only", False)
+        self.total_bytes, self.pending, self.content_parts = 0, bytearray(), []
+        self.finish_reason = self.usage = self.ttft = self.generation_ttft = None
+        self.reasoning_present = self.done = False
+
+    def _cap(self, lk):
+        return _limit_err(self.max_bytes, self.max_line_bytes, lk, self.status)
+
+    def feed(self, chunk: bytes) -> None:
+        self.total_bytes += len(chunk)
+        if self.total_bytes > self.max_bytes:
+            raise self._cap("response_bytes")
+        self.pending.extend(chunk)
+        while not self.done:
+            end = self.pending.find(b"\n")
+            if (len(self.pending) if end < 0 else end) > self.max_line_bytes:
+                raise self._cap("sse_line_bytes")
+            if end < 0:
+                break
+            raw = bytes(self.pending[:end]).rstrip(b"\r")
+            del self.pending[: end + 1]
+            self._line(raw)
+
+    def _line(self, raw):
+        if not (raw := raw.removeprefix(b"\xef\xbb\xbf")).startswith(b"data:"):
+            return
+        if (text := raw[5:].strip()) == b"[DONE]":
+            self.done = True
+            return
+        try:
+            payload = json.loads(text)
+        except (ValueError, UnicodeError):
+            m = "Inference stream contained invalid JSON"
+            raise _perr(m, self.status, "invalid_json") from None
+        if not isinstance(payload, dict) or payload.get("error") is not None:
+            m = "Inference stream contained an invalid or error event"
+            raise _api(m, validation_reason="invalid_stream_event")
+        ch = _head_dict(payload.get("choices")) or {}
+        dl = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+        ct, rfs = dl.get("content"), ("reasoning", "reasoning_content")
+        rsn = any(isinstance(dl.get(f), str) and bool(dl[f].strip()) for f in rfs)
+        self.reasoning_present = self.reasoning_present or rsn
+        if isinstance(ct, str):
+            self.content_parts.append(ct)
+        has_ct = isinstance(ct, str) and bool(ct)
+        g_ok = (has_ct or rsn) and self.generation_ttft is None
+        if self.started is not None and ((has_ct and self.ttft is None) or g_ok):
+            el = perf_counter() - self.started
+            if self.generation_ttft is None:
+                self.generation_ttft = el
+            if has_ct and self.ttft is None:
+                self.ttft = el
+        if isinstance(fr := ch.get("finish_reason"), str):
+            self.finish_reason = fr
+        if (u := payload.get("usage")) is not None:
+            self.usage = u
+
+    def finish(self) -> D:
+        if self.pending and not self.done:
+            self._line(bytes(self.pending).rstrip(b"\r"))
+            self.pending.clear()
+        ct, rsn = "".join(self.content_parts), None
+        if not ct.strip() or not self.finish_reason:
+            rsn = _text_reason(ct, self.finish_reason)
+            ok_ro = self.allow_reasoning_only and self.reasoning_present
+            if ok_ro and self.finish_reason == "length":
+                tk = completion_tokens(self.usage)
+                bad_u = "invalid_completion_usage" if tk is None or tk <= 0 else None
+                rsn = "incomplete_stream" if not self.done else bad_u
+        if rsn is not None:
+            m = "Inference stream ended without completed text output"
+            fr = self.finish_reason
+            raise _perr(m, self.status, rsn, finish_reason=fr, content_present=bool(ct))
+        has, ttft = bool(ct.strip()), self.ttft if ct.strip() else None
+        out = {"http_status": self.status, "content": ct, "usage": self.usage}
+        out |= {"ttft_seconds": ttft, "finish_reason": self.finish_reason}
+        out |= {"generation_ttft_seconds": self.generation_ttft}
+        out["final_text_present"] = has
+        return out | {"reasoning_present": self.reasoning_present}
+
+
+def parse_stream_response(response: Any, *, status: int, **o) -> D:
+    """Parse pre-supplied SSE lines under byte, deadline, and stop checks."""
+    mb = o.get("max_bytes", MAX_RESPONSE_BYTES)
+    deadline, stop_event = o.get("deadline"), o.get("stop_event")
+    parser = StreamResponseParser(status=status, started=o.get("started"), max_bytes=mb)
+    try:
+        for raw in response.iter_lines():
+            if stop_event is not None and stop_event.is_set():
+                raise _uerr("Inference stream was interrupted", "stream_interrupted")
+            if deadline is not None and monotonic() >= deadline:
+                raise _api("Inference deadline exceeded", "remote_unavailable")
+            buf = raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
+            parser.feed(buf + b"\n")
+            if parser.done:
+                break
+    except KeyboardInterrupt:
+        m = "Inference stream was interrupted"
+        raise _uerr(m, "stream_interrupted", status_code=status) from None
+    return parser.finish()
 
 
 class InferenceRun:
-    """Own a fresh configured client and all samples for one inference run.
+    """Own a fresh AsyncClient and sample lifecycle for one inference run."""
 
-    A transport factory must return a NEW AsyncClient and cooperate with task
-    cancellation. Call execute repeatedly for warmup/measurement within the same
-    context. Per-request failures do not set the caller's run cancellation event.
-    """
+    def __init__(self, client, **o):
+        g = o.get
+        self.adapter, self.endpoint = adapt_client(client), o["endpoint"]
+        self.api_key, self.deadline = o["api_key"].strip(), o["deadline"]
+        pad = min(0.25, max(0.0, self.deadline - monotonic()) * 0.05)
+        self.work_deadline = self.deadline - pad
+        self.stop_event, self.stop_reason = g("stop_event"), None
+        self.max_bytes = g("max_bytes", MAX_RESPONSE_BYTES)
+        self.max_line_bytes = g("max_line_bytes", MAX_LINE_BYTES)
+        self.allow_reasoning_only = g("allow_reasoning_only", False)
+        self.protocol = g("protocol", "chat_completions")
+        self.http, self.cleanup_complete, self.samples = None, False, []
 
-    def __init__(
-        self,
-        client: Any,
-        *,
-        endpoint: str,
-        api_key: str,
-        deadline: float,
-        stop_event: Any = None,
-        max_bytes: int = MAX_RESPONSE_BYTES,
-        max_line_bytes: int = MAX_LINE_BYTES,
-        allow_reasoning_only: bool = False,
-        protocol: str = "chat_completions",
-    ):
-        self.adapter = adapt_client(client)
-        self.endpoint = endpoint
-        self.api_key = api_key.strip()
-        self.deadline = deadline
-        remaining = max(0.0, deadline - monotonic())
-        self.work_deadline = deadline - min(0.25, remaining * 0.05)
-        self.stop_event = stop_event
-        self.stop_reason: str | None = None
-        self.max_bytes = max_bytes
-        self.max_line_bytes = max_line_bytes
-        self.allow_reasoning_only = allow_reasoning_only
-        self.protocol = protocol
-        self.http: httpx.AsyncClient | None = None
-        self.cleanup_complete = False
-        self.samples: list[dict[str, Any]] = []
+    def _rem(self, cap=None, lo=0.0):
+        r = max(lo, self.deadline - monotonic())
+        return min(cap, r) if cap is not None else r
 
     async def __aenter__(self) -> InferenceRun:
         self.http = self.adapter.new_inference_http_client()
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        cleanup_error = None
+        cerr = None
         if self.http is not None:
             try:
-                async with asyncio.timeout(max(0.001, self.deadline - monotonic())):
+                async with asyncio.timeout(self._rem(lo=0.001)):
                     await self.http.aclose()
                 self.cleanup_complete = True
-            except (Exception, asyncio.CancelledError) as error:
-                self.stop_reason = "cleanup_failed"
-                cleanup_error = APIError(
-                    "Inference client cleanup failed.",
-                    code="inference_cleanup_failed",
-                    details={"exception_type": type(error).__name__},
-                )
-        for sample in self.samples:
-            sample["execution"]["client_cleanup"] = (
-                "completed" if self.cleanup_complete else "failed"
-            )
-            self._record_execution(sample)
-        if cleanup_error is not None:
-            details = {
-                "request_count": sum(sample["sent"] for sample in self.samples),
-                "remote_consumption_unknown": any(
-                    sample["execution"]["remote_consumption_unknown"]
-                    for sample in self.samples
-                ),
-            }
+            except (Exception, asyncio.CancelledError) as err:
+                self.stop_reason, et = "cleanup_failed", type(err).__name__
+                cerr = _api("Inference client cleanup failed.", _CF, exception_type=et)
+        cu = "completed" if self.cleanup_complete else "failed"
+        for s in self.samples:
+            s["execution"]["client_cleanup"] = cu
+            self._record_execution(s)
+        if cerr is not None:
+            rc = sum(s["sent"] for s in self.samples)
+            unk = any(s["execution"][_RU] for s in self.samples)
+            det: D = {"request_count": rc, _RU: unk}
             if len(self.samples) == 1:
-                details["execution"] = self.samples[0]["execution"]
-            if isinstance(exc, CLIError):
-                exc.details.update(details)
+                det["execution"] = self.samples[0]["execution"]
+            if isinstance(exc, errors.CLIError):
+                exc.details.update(det)
             elif exc is None:
-                cleanup_error.details.update(details)
-                raise cleanup_error from None
+                cerr.details.update(det)
+                raise cerr from None
 
     @staticmethod
-    def _record_execution(sample: dict[str, Any]) -> None:
-        execution = sample["execution"]
-        execution["request_sent"] = sample["sent"]
-        execution["remote_consumption_unknown"] = (
-            sample["sent"]
-            and not execution["response_complete"]
-            and not execution["request_rejected"]
-        )
-        if sample["error"] is not None:
-            sample["error"].details.update(
-                request_count=int(sample["sent"]),
-                remote_consumption_unknown=execution["remote_consumption_unknown"],
-                execution=execution,
-            )
+    def _record_execution(s):
+        ex = s["execution"]
+        ex["request_sent"] = s["sent"]
+        unk = s["sent"] and not ex["response_complete"] and not ex["request_rejected"]
+        ex["remote_consumption_unknown"] = unk
+        if s["error"] is not None:
+            kw_e = {"request_count": int(s["sent"]), "remote_consumption_unknown": unk}
+            s["error"].details.update(**kw_e, execution=ex)
 
-    def _stopped(self) -> bool:
+    def _stopped(self):
         if self.stop_reason is None:
             if self.stop_event is not None and self.stop_event.is_set():
                 self.stop_reason = "user_interrupted"
@@ -163,310 +441,165 @@ class InferenceRun:
                 self.stop_reason = "deadline_exceeded"
         return self.stop_reason is not None
 
-    async def execute(
-        self,
-        payloads: list[dict[str, Any]],
-        *,
-        concurrency: int,
-        timeout_seconds: float,
-    ) -> list[dict[str, Any]]:
-        """Return every planned sample, distinguishing unsent and in-flight work."""
+    async def execute(self, payloads, *, concurrency, timeout_seconds):
+        """Execute planned payloads with bounded concurrency and teardown."""
         if self.http is None:
             raise RuntimeError("InferenceRun must be entered before execute().")
-        samples = [
-            {
-                "sent": False,
-                "success": False,
-                "latency_seconds": None,
-                "result": None,
-                "error": None,
-                "execution": {
-                    "request_sent": False,
-                    "http_status": None,
-                    "request_rejected": False,
-                    "response_complete": False,
-                    "response_cleanup": "not_required",
-                    "client_cleanup": "pending",
-                    "remote_consumption_unknown": False,
-                },
-            }
-            for _ in payloads
-        ]
+        samples = [{**_S0, "execution": {**_EX0}} for _ in payloads]
         self.samples.extend(samples)
         work = iter(enumerate(payloads))
 
-        async def worker() -> None:
-            for index, payload in work:
+        async def worker():
+            for idx, payload in work:
                 if self._stopped():
                     return
-                sample = samples[index]
-                started = perf_counter()
+                s, started = samples[idx], perf_counter()
                 try:
-                    result = await self._request(
-                        payload, timeout_seconds, started, sample
-                    )
-                    if sample["error"] is None:
-                        sample["result"] = result
-                        sample["success"] = True
-                except asyncio.CancelledError:
-                    if sample["error"] is None:
-                        sample["error"] = self._cancel_error()
-                    raise
-                except KeyboardInterrupt:
+                    res = await self._request(payload, timeout_seconds, started, s)
+                    if s["error"] is None:
+                        s["result"], s["success"] = res, True
+                except (asyncio.CancelledError, KeyboardInterrupt) as err:
+                    s["error"] = s["error"] or self._cancel_error()
+                    if isinstance(err, asyncio.CancelledError):
+                        raise
                     self.stop_reason = "user_interrupted"
-                    if sample["error"] is None:
-                        sample["error"] = self._cancel_error()
                     return
-                except CLIError as error:
-                    if sample["error"] is None:
-                        sample["error"] = error
-                    if error.code == "remote_access_denied":
-                        self.stop_reason = "authentication_failed"
-                    elif error.code == "inference_cleanup_failed":
-                        self.stop_reason = "cleanup_failed"
-                    elif isinstance(error, UserActionRequiredError):
-                        self.stop_reason = "user_interrupted"
-                except Exception as error:
-                    if sample["error"] is None:
-                        sample["error"] = APIError(
-                            "Inference request failed.",
-                            details={"exception_type": type(error).__name__},
-                        )
+                except errors.CLIError as err:
+                    s["error"] = s["error"] or err
+                    ua = isinstance(err, errors.UserActionRequiredError)
+                    dflt = "user_interrupted" if ua else self.stop_reason
+                    self.stop_reason = _ERR_STOP.get(err.code, dflt)
+                except Exception as err:
+                    m, et = "Inference request failed.", type(err).__name__
+                    s["error"] = s["error"] or _api(m, exception_type=et)
                 finally:
-                    sample["latency_seconds"] = perf_counter() - started
-                    self._record_execution(sample)
-                    if sample["execution"]["response_cleanup"] == "failed":
+                    s["latency_seconds"] = perf_counter() - started
+                    self._record_execution(s)
+                    if s["execution"]["response_cleanup"] == "failed":
                         self.stop_reason = "cleanup_failed"
-                # Yield even when a test transport returns without network I/O.
                 await asyncio.sleep(0)
 
-        tasks = [
-            asyncio.create_task(worker(), name="gpustack-inference")
-            for _ in range(min(concurrency, len(payloads)))
-        ]
+        nw, fc = min(concurrency, len(payloads)), asyncio.FIRST_COMPLETED
+        nm = "gpustack-inference"
+        tasks = [asyncio.create_task(worker(), name=nm) for _ in range(nw)]
         try:
             pending = set(tasks)
             while pending and not self._stopped():
-                _, pending = await asyncio.wait(
-                    pending,
-                    timeout=min(0.02, max(0.0, self.work_deadline - monotonic())),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+                to = min(0.02, max(0.0, self.work_deadline - monotonic()))
+                _, pending = await asyncio.wait(pending, timeout=to, return_when=fc)
         except asyncio.CancelledError:
-            # CLI SIGINT cancels the top-level task. Return accounted partial
-            # results only after every child has unwound and closed its response.
             self.stop_reason = "user_interrupted"
         finally:
-            unfinished = [task for task in tasks if not task.done()]
-            for task in unfinished:
-                task.cancel()
-            if unfinished:
-                teardown_timeout = max(
-                    0.05, min(0.5, max(0.0, self.deadline - monotonic()) + 0.1)
-                )
-                _, still_pending = await asyncio.wait(
-                    unfinished, timeout=teardown_timeout
-                )
-                if still_pending:
+            if unfinished := [t for t in tasks if not t.done()]:
+                [t.cancel() for t in unfinished]
+                to = max(0.05, self._rem(cap=0.5, lo=0.0) + 0.1)
+                _, still = await asyncio.wait(unfinished, timeout=to)
+                if still:
                     self.stop_reason = "cleanup_failed"
-                    for task in still_pending:
-                        task.cancel()
-            for task in tasks:
-                if task.done() and not task.cancelled():
-                    task.exception()
-        for sample in samples:
-            if not sample["success"] and sample["error"] is None:
-                if sample["sent"]:
-                    if sample["execution"]["response_cleanup"] == "pending":
-                        sample["execution"]["response_cleanup"] = "failed"
-                    sample["error"] = APIError(
-                        "Inference task did not stop before teardown timeout.",
-                        code="inference_cleanup_failed",
-                        details={"reason": "task_teardown_timeout"},
-                    )
-                else:
-                    sample["error"] = self._cancel_error()
-            self._record_execution(sample)
+                    [t.cancel() for t in still]
+            [t.exception() for t in tasks if t.done() and not t.cancelled()]
+        for s in samples:
+            if not s["success"] and s["error"] is None:
+                ex = s["execution"]
+                if s["sent"] and ex["response_cleanup"] == "pending":
+                    ex["response_cleanup"] = "failed"
+                m = "Inference task did not stop before teardown timeout."
+                err = _api(m, _CF, reason="task_teardown_timeout")
+                s["error"] = err if s["sent"] else self._cancel_error()
+            self._record_execution(s)
         return samples
 
-    def _cancel_error(self) -> CLIError:
+    def _cancel_error(self):
         if self.stop_reason == "deadline_exceeded":
-            return APIError(
-                "Inference run deadline exceeded.",
-                code="remote_unavailable",
-                details={"reason": "total_deadline_exceeded"},
-            )
-        return UserActionRequiredError(
-            "Inference run was interrupted.", details={"reason": "stream_interrupted"}
-        )
+            m = "Inference run deadline exceeded."
+            return _api(m, "remote_unavailable", reason="total_deadline_exceeded")
+        return _uerr("Inference run was interrupted.", "stream_interrupted")
 
-    async def _request(
-        self,
-        payload: dict[str, Any],
-        timeout: float,
-        started: float,
-        sample: dict[str, Any],
-    ) -> dict[str, Any]:
-        http = self.http
-        if http is None:
-            raise APIError(
-                "Inference client is not initialized.",
-                details={"reason": "inference_client_uninitialized"},
-            )
-        remaining = min(timeout, self.work_deadline - monotonic())
-        if remaining <= 0:
-            raise APIError("Inference deadline exceeded.", code="remote_unavailable")
-        response = None
-        failure = None
-        execution = sample["execution"]
+    async def _request(self, payload, timeout, started, sample):
+        if self.http is None:
+            m = "Inference client is not initialized."
+            raise _api(m, reason="inference_client_uninitialized")
+        if (rem := min(timeout, self.work_deadline - monotonic())) <= 0:
+            raise _api("Inference deadline exceeded.", "remote_unavailable")
+        resp, fail, ex = None, None, sample["execution"]
         try:
-            async with asyncio.timeout(remaining):
-                request = http.build_request(
-                    "POST",
-                    self.endpoint,
-                    json=payload,
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Accept-Encoding": "identity",
-                    },
-                    timeout=remaining,
-                )
+            async with asyncio.timeout(rem):
+                hd = {"Authorization": f"Bearer {self.api_key}"}
+                hd["Accept-Encoding"] = "identity"
+                kw = {"json": payload, "headers": hd, "timeout": rem}
+                req = self.http.build_request("POST", self.endpoint, **kw)
                 sample["sent"] = True
-                response = await http.send(
-                    request, stream=True, auth=None, follow_redirects=False
-                )
-                execution["http_status"] = response.status_code
-                execution["response_cleanup"] = "pending"
-                execution["request_rejected"] = (
-                    300 <= response.status_code < 500 and response.status_code != 408
-                )
-                if not 200 <= response.status_code < 300:
-                    raise APIError(
-                        "Inference returned a non-success response.",
-                        code=HTTP_ERROR_CODE_MAP.get(response.status_code, "api_error"),
-                        details={"status_code": response.status_code},
-                    )
+                resp = await self.http.send(req, **_H_SEND)
+                sc = resp.status_code
+                ex["http_status"], ex["response_cleanup"] = sc, "pending"
+                ex["request_rejected"] = 300 <= sc < 500 and sc != 408
+                if not 200 <= sc < 300:
+                    cd = HTTP_ERROR_CODE_MAP.get(sc, "api_error")
+                    m = "Inference returned a non-success response."
+                    raise _api(m, cd, status_code=sc)
                 if self._stopped():
                     raise self._cancel_error()
-                return await self._read(
-                    response,
-                    stream=bool(payload.get("stream")),
-                    started=started,
-                    execution=execution,
-                )
+                st = bool(payload.get("stream"))
+                return await self._read(resp, stream=st, started=started, execution=ex)
         except TimeoutError:
-            failure = APIError(
-                "Inference request deadline exceeded.",
-                code="remote_unavailable",
-                details={"reason": "request_deadline_exceeded"},
-            )
-            raise failure from None
+            cu, rsn = "remote_unavailable", "request_deadline_exceeded"
+            fail = _api("Inference request deadline exceeded.", cu, reason=rsn)
+            raise fail from None
         except httpx.HTTPError:
-            # Exception strings and response bodies can echo credentials.
-            failure = APIError("Inference transport failed.", code="remote_unavailable")
-            raise failure from None
-        except BaseException as error:
-            failure = error
+            fail = _api("Inference transport failed.", "remote_unavailable")
+            raise fail from None
+        except BaseException as err:
+            fail = err
             raise
         finally:
-            if response is not None:
+            if resp is not None:
                 try:
-                    async with asyncio.timeout(
-                        max(0.001, min(0.25, self.deadline - monotonic()))
-                    ):
-                        await response.aclose()
-                    if execution["response_cleanup"] == "pending":
-                        execution["response_cleanup"] = "completed"
-                except (Exception, asyncio.CancelledError) as error:
-                    execution["response_cleanup"] = "failed"
-                    if failure is None:
-                        raise APIError(
-                            "Inference response cleanup failed.",
-                            code="inference_cleanup_failed",
-                            details={"exception_type": type(error).__name__},
-                        ) from None
+                    async with asyncio.timeout(self._rem(cap=0.25, lo=0.001)):
+                        await resp.aclose()
+                    if ex["response_cleanup"] == "pending":
+                        ex["response_cleanup"] = "completed"
+                except (Exception, asyncio.CancelledError) as err:
+                    ex["response_cleanup"] = "failed"
+                    if fail is None:
+                        m = "Inference response cleanup failed."
+                        raise _api(m, _CF, exception_type=type(err).__name__) from None
 
-    async def _read(
-        self,
-        response: httpx.Response,
-        *,
-        stream: bool,
-        started: float,
-        execution: dict[str, Any],
-    ) -> dict[str, Any]:
-        # Request identity encoding so the limit applies before HTTPX decoding
-        # can inflate a compressed chunk. Reject servers ignoring this contract.
-        if response.headers.get("content-encoding", "identity").lower() not in {
-            "",
-            "identity",
-        }:
-            raise APIError(
-                "Bounded inference requires identity content encoding.",
-                code="inference_content_encoding_unsupported",
-            )
-        parser = StreamResponseParser(
-            status=response.status_code,
-            started=started,
-            max_bytes=self.max_bytes,
-            max_line_bytes=self.max_line_bytes,
-            allow_reasoning_only=self.allow_reasoning_only,
-        )
-        body = bytearray()
-        total = 0
-        # MockTransport may return an already buffered response; production
-        # streaming responses are always read incrementally as raw bytes.
-        if response.is_stream_consumed:
-            chunks = _buffered_bytes(response.content)
-        else:
-            # Keep EOF separate from HTTPX's automatic response cleanup.
-            chunks = response.stream
-        async for chunk in chunks:
+    async def _read(self, response, *, stream, started, execution):
+        ce = response.headers.get("content-encoding", "identity").lower()
+        if ce not in ("", "identity"):
+            m = "Bounded inference requires identity content encoding."
+            raise _api(m, "inference_content_encoding_unsupported")
+        kw = {"status": response.status_code, "started": started}
+        kw |= {"max_bytes": self.max_bytes, "max_line_bytes": self.max_line_bytes}
+        kw["allow_reasoning_only"] = self.allow_reasoning_only
+        parser = StreamResponseParser(**kw)
+        body, total = bytearray(), 0
+
+        async def _buf():
+            yield response.content
+
+        src = _buf() if response.is_stream_consumed else response.stream
+        async for chunk in src:
             if self._stopped():
                 raise self._cancel_error()
-            total += len(chunk)
-            if total > self.max_bytes:
-                raise APIError(
-                    "Inference response exceeded the client response limit.",
-                    code="inference_response_too_large",
-                    details={
-                        "max_bytes": self.max_bytes,
-                        "max_line_bytes": self.max_line_bytes,
-                        "limit_kind": "response_bytes",
-                    },
-                )
+            if (total := total + len(chunk)) > self.max_bytes:
+                raise _limit_err(self.max_bytes, self.max_line_bytes, "response_bytes")
             if stream:
                 parser.feed(chunk)
                 if parser.done:
                     break
             else:
                 body.extend(chunk)
-        if stream:
-            try:
-                result = parser.finish()
-            except APIError as error:
-                if error.details.get("validation_reason") not in {
-                    None,
-                    "incomplete_stream",
-                    "invalid_json",
-                    "invalid_stream_event",
-                }:
-                    execution["response_complete"] = True
-                raise
-            execution["response_complete"] = True
-            return result
         try:
-            result = parse_response(
-                httpx.Response(response.status_code, content=bytes(body)),
-                stream=False,
-                protocol=self.protocol,
-            )
-        except APIError as error:
-            if error.details.get("validation_reason") is not None:
+            if stream:
+                res = parser.finish()
+            else:
+                r0 = httpx.Response(response.status_code, content=bytes(body))
+                res = parse_response(r0, stream=False, protocol=self.protocol)
+        except errors.APIError as err:
+            rsn = err.details.get("validation_reason")
+            if rsn is not None and (not stream or rsn not in _STREAM_INCOMP):
                 execution["response_complete"] = True
             raise
         execution["response_complete"] = True
-        return result
-
-
-async def _buffered_bytes(content: bytes):
-    yield content
+        return res

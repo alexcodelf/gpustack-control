@@ -9,322 +9,127 @@ from typing import Any
 
 from ..core.errors import ArgumentError
 
-
-def iter_parsers(
-    parser: argparse.ArgumentParser, path: tuple[str, ...] = ()
-) -> Iterator[tuple[argparse.ArgumentParser, tuple[str, ...]]]:
-    """Yield every registered parser with its command path, independent of help."""
-
-    yield parser, path
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            for name, child in action.choices.items():
-                yield from iter_parsers(child, (*path, name))
+_PPATHS = frozenset({("config", "use"), ("config", "clear-key"), ("config", "delete")})
 
 
-def _split_options(parser: argparse.ArgumentParser) -> tuple[list[str], list[str]]:
-    options: list[str] = []
-    positionals: list[str] = []
-    for action in parser._actions:
-        if action.dest in {"help", "print_help"}:
-            continue
-        spellings = [name for name in action.option_strings if name.startswith("--")]
-        if spellings:
-            options.extend(spellings)
-        elif isinstance(action, argparse._SubParsersAction):
-            positionals.extend(action.choices)
-        elif not action.option_strings and action.nargs != 0:
-            # A free-form positional has no useful candidate list.
-            continue
-    return sorted(options), sorted(positionals)
+def iter_parsers(p, path=()) -> Iterator[tuple[argparse.ArgumentParser, tuple]]:
+    """Yield every registered parser with its command path."""
+    yield p, path
+    for a in p._actions:
+        if isinstance(a, argparse._SubParsersAction):
+            for n, ch in a.choices.items():
+                yield from iter_parsers(ch, (*path, n))
 
 
-_PROFILE_POSITIONAL_PATHS = frozenset(
-    {
-        ("config", "use"),
-        ("config", "clear-key"),
-        ("config", "delete"),
-    }
-)
-
-
-def _local_profile_names() -> list[str]:
-    """Return configured local profile names offline without touching the network."""
+def _profiles() -> list[str]:
     from ..core.config import load_config
 
     try:
-        document = load_config()
+        return sorted(load_config().profiles)
     except Exception:
         return []
-    return sorted(document.profiles)
 
 
-def _option_value_candidates(
-    action: argparse.Action, path: tuple[str, ...]
-) -> list[str]:
-    if action.dest == "profile":
-        return _local_profile_names()
-    if path == ("completion",) and action.dest == "shell":
+def _cands(act: argparse.Action, path: tuple[str, ...]) -> list[str]:
+    if act.dest == "profile":
+        return _profiles()
+    if path == ("completion",) and act.dest == "shell":
         return sorted(SCRIPTS)
-    return [str(value) for value in (action.choices or ())]
+    return [str(v) for v in (act.choices or ())]
 
 
-def completion_words(
-    parser: argparse.ArgumentParser, words: Sequence[str]
-) -> list[str]:
-    """Return candidates for the last word of ``words``.
-
-    ``words`` is the command line without the program name, and its last element
-    is the fragment being completed. Only registered names and local profile
-    names are returned, so the list never reaches the network.
-    """
-
-    current = words[-1] if words else ""
-    consumed = list(words[:-1])
-    node = parser
-    path: tuple[str, ...] = ()
-    positional_consumed = False
-    while consumed:
-        name = consumed.pop(0)
-        if name == "--":
+def completion_words(p: argparse.ArgumentParser, words: Sequence[str]) -> list[str]:
+    """Return offline completion candidates for the last word of words."""
+    cur, rest = (words[-1] if words else ""), list(words[:-1])
+    node, path, pos_done = p, (), False
+    while rest:
+        nm = rest.pop(0)
+        if nm == "--":
             return []
-        flag, equals, _value = name.partition("=")
-        action = node._option_string_actions.get(flag)
-        if action is not None:
-            if action.nargs != 0 and not equals:
-                if not consumed:
-                    return sorted(
-                        dict.fromkeys(
-                            value
-                            for value in _option_value_candidates(action, path)
-                            if value.startswith(current)
-                        )
-                    )
-                consumed.pop(0)
+        flg, eq, _ = nm.partition("=")
+        if (act := node._option_string_actions.get(flg)) is not None:
+            if act.nargs != 0 and not eq:
+                if not rest:
+                    return sorted({v for v in _cands(act, path) if v.startswith(cur)})
+                rest.pop(0)
             continue
-        subparsers = next(
-            (
-                item
-                for item in node._actions
-                if isinstance(item, argparse._SubParsersAction)
-            ),
-            None,
-        )
-        if subparsers is not None and name in subparsers.choices:
-            node = subparsers.choices[name]
-            path = (*path, name)
-            positional_consumed = False
-        elif name.startswith("-") or subparsers is not None:
+        sp_a = argparse._SubParsersAction
+        subs = next((a for a in node._actions if isinstance(a, sp_a)), None)
+        if subs is not None and nm in subs.choices:
+            node, path, pos_done = subs.choices[nm], (*path, nm), False
+        elif nm.startswith("-") or subs is not None:
             return []
         else:
-            positional_consumed = True
-
-    if current.startswith("-") and "=" in current:
-        flag, _, prefix = current.partition("=")
-        action = node._option_string_actions.get(flag)
-        if action is None or action.nargs == 0:
+            pos_done = True
+    if cur.startswith("-") and "=" in cur:
+        flg, _, pfx = cur.partition("=")
+        if (act := node._option_string_actions.get(flg)) is None or act.nargs == 0:
             return []
-        return sorted(
-            dict.fromkeys(
-                f"{flag}={value}"
-                for value in _option_value_candidates(action, path)
-                if value.startswith(prefix)
-            )
-        )
-
-    options, children = _split_options(node)
-    # Subcommands and options are separate namespaces in a command line: an
-    # empty fragment after ``models`` offers its subcommands, not every flag.
-    if current.startswith("-"):
-        namespace = options
-    elif children:
-        namespace = children
-    elif path in _PROFILE_POSITIONAL_PATHS and not positional_consumed:
-        namespace = _local_profile_names()
-    elif path == ("completion",) and not positional_consumed:
-        namespace = sorted(SCRIPTS)
-    else:
-        namespace = []
-    candidates = [item for item in namespace if item.startswith(current)]
-    return sorted(dict.fromkeys(candidates))
+        return sorted({f"{flg}={v}" for v in _cands(act, path) if v.startswith(pfx)})
+    opts, pos = [], []
+    for a in node._actions:
+        if a.dest in {"help", "print_help"}:
+            continue
+        if sp := [n for n in a.option_strings if n.startswith("--")]:
+            opts.extend(sp)
+        elif isinstance(a, argparse._SubParsersAction):
+            pos.extend(a.choices)
+    ns: Any = ()
+    if cur.startswith("-"):
+        ns = opts
+    elif pos:
+        ns = pos
+    elif path in _PPATHS and not pos_done:
+        ns = _profiles()
+    elif path == ("completion",) and not pos_done:
+        ns = SCRIPTS
+    return sorted({i for i in ns if i.startswith(cur)})
 
 
-_BASH = """\
-# gpustackctl bash completion. Load with:
-#   eval "$(gpustackctl completion --shell bash)"
-_gpustackctl_complete() {
-    if (( COMP_CWORD < 1 )); then
-        COMPREPLY=()
+_BASH = '# gpustackctl bash completion. Load with:\n#   eval "$(gpustackctl completion --shell bash)"\n_gpustackctl_complete() {\n    if (( COMP_CWORD < 1 )); then\n        COMPREPLY=()\n        return\n    fi\n    local -a words=()\n    local i=1 word cur_word="" strip_prefix="" candidates line\n    while (( i <= COMP_CWORD )); do\n        word="${COMP_WORDS[i]}"\n        if (( i + 1 <= COMP_CWORD )) && [[ "$word" == -* && "${COMP_WORDS[i+1]}" == "=" ]]; then\n            if (( i + 2 < COMP_CWORD )) || { (( i + 2 == COMP_CWORD )) && [[ -n "${COMP_WORDS[i+2]}" ]]; }; then\n                words+=("${word}=${COMP_WORDS[i+2]}")\n                i=$((i + 3))\n            else\n                words+=("${word}=")\n                i=$((i + 2))\n            fi\n        else\n            words+=("$word")\n            i=$((i + 1))\n        fi\n    done\n    if (( ${#words[@]} > 0 )); then\n        cur_word="${words[${#words[@]}-1]}"\n    fi\n    if [[ "$cur_word" == -*=* && "$COMP_WORDBREAKS" == *"="* ]]; then\n        strip_prefix="${cur_word%%=*}="\n    fi\n    candidates=$(gpustackctl completion --shell words -- "${words[@]}" 2>/dev/null)\n    COMPREPLY=()\n    while IFS= read -r line; do\n        [[ -n "$line" ]] || continue\n        if [[ -n "$strip_prefix" ]]; then\n            line="${line#"$strip_prefix"}"\n        fi\n        COMPREPLY+=("$line")\n    done <<< "$candidates"\n}\ncomplete -o default -F _gpustackctl_complete gpustackctl\n'
+_ZSH = '#compdef gpustackctl\n# gpustackctl zsh completion. Load with:\n#   eval "$(gpustackctl completion --shell zsh)"\n_gpustackctl() {\n  local -a candidates\n  local -a words_to_complete\n  words_to_complete=("${(@)words[2,CURRENT-1]}")\n  words_to_complete+=("${words[CURRENT]}")\n  candidates=(${(f)"$(gpustackctl completion --shell words -- "${words_to_complete[@]}" 2>/dev/null)"})\n  if (( ${#candidates} )); then\n    compadd -a candidates\n  else\n    [[ "${words[CURRENT]}" == -*=* ]] && compset -P \'*=\'\n    _files\n  fi\n}\ncompdef _gpustackctl gpustackctl\n'
+_FISH = '# gpustackctl fish completion. Load with:\n#   gpustackctl completion --shell fish | source\nfunction __gpustackctl_complete\n    set -l tokens (commandline -opc)\n    set -l current (commandline -ct)\n    gpustackctl completion --shell words -- $tokens[2..-1] "$current" 2>/dev/null\nend\nfunction __gpustackctl_needs_file\n    set -l tokens (commandline -opc)\n    set -l current (commandline -ct)\n    set -l prev ""\n    if test (count $tokens) -ge 2\n        set prev $tokens[-1]\n    end\n    if string match -qr -- \'^--(file|(plan|spec|api-key|prompts|snapshot|apply-result|rollout|receipt|runtime-plan|runtime-receipt|patch|body|change|result|output)-file|baseline-snapshot|benchmark-result|save-to|download-to|local-path)=\' "$current"\n        return 0\n    end\n    if test "$prev" = "-f"\n        if not contains -- logs $tokens\n            return 0\n        end\n        return 1\n    end\n    contains -- "$prev" --file --plan-file --spec-file --api-key-file --prompts-file --snapshot-file --baseline-snapshot --benchmark-result --apply-result-file --rollout-file --receipt-file --runtime-plan-file --runtime-receipt-file --patch-file --body-file --change-file --result-file --output-file --save-to --download-to --local-path\nend\ncomplete -c gpustackctl -n \'not __gpustackctl_needs_file\' -f -a \'(__gpustackctl_complete)\'\ncomplete -c gpustackctl -n \'__gpustackctl_needs_file\' -F\n'
+_POWERSHELL = "# gpustackctl PowerShell completion. Load with:\n#   gpustackctl completion --shell powershell | Out-String | Invoke-Expression\nRegister-ArgumentCompleter -Native -CommandName gpustackctl -ScriptBlock {\n    param($wordToComplete, $commandAst, $cursorPosition)\n    $words = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.ToString() })\n    if ($wordToComplete -eq '' -or $words.Count -eq 0) { $words += $wordToComplete }\n    gpustackctl completion --shell words -- @words |\n        Where-Object { $_ } |\n        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}\n"
+
+SCRIPTS = {"bash": _BASH, "zsh": _ZSH, "fish": _FISH, "powershell": _POWERSHELL}
+
+
+def register(sp: Any, *, parents: tuple[argparse.ArgumentParser, ...]) -> None:
+    mv, ch = "{" + ",".join(SCRIPTS) + "}", (*SCRIPTS, "words")
+    u = f"%(prog)s [SHELL] [--shell {mv}] [OPTIONS]"
+    h = "Print shell completion for a supported shell."
+    p = sp.add_parser("completion", usage=u, help=h, parents=list(parents))
+    sh = "Shell to generate a completion script for; positional SHELL accepts the same value."
+    p.add_argument("--shell", default=None, choices=ch, metavar=mv, help=sh)
+    p.add_argument("words", nargs="*", help=argparse.SUPPRESS)
+    p.set_defaults(handler=handle, requires_settings=False, writes_plain_text=True)
+
+
+def validate_arguments(a: argparse.Namespace) -> None:
+    if a.shell == "words":
         return
-    fi
-    local -a words=()
-    local i=1 word cur_word="" strip_prefix="" candidates line
-    while (( i <= COMP_CWORD )); do
-        word="${COMP_WORDS[i]}"
-        if (( i + 1 <= COMP_CWORD )) && [[ "$word" == -* && "${COMP_WORDS[i+1]}" == "=" ]]; then
-            if (( i + 2 < COMP_CWORD )) || { (( i + 2 == COMP_CWORD )) && [[ -n "${COMP_WORDS[i+2]}" ]]; }; then
-                words+=("${word}=${COMP_WORDS[i+2]}")
-                i=$((i + 3))
-            else
-                words+=("${word}=")
-                i=$((i + 2))
-            fi
-        else
-            words+=("$word")
-            i=$((i + 1))
-        fi
-    done
-    if (( ${#words[@]} > 0 )); then
-        cur_word="${words[${#words[@]}-1]}"
-    fi
-    if [[ "$cur_word" == -*=* && "$COMP_WORDBREAKS" == *"="* ]]; then
-        strip_prefix="${cur_word%%=*}="
-    fi
-    # Keep the default IFS while expanding the words: bash 3.2 joins an array
-    # slice into one argument once IFS is newline.
-    candidates=$(gpustackctl completion --shell words -- "${words[@]}" 2>/dev/null)
-    COMPREPLY=()
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        if [[ -n "$strip_prefix" ]]; then
-            line="${line#"$strip_prefix"}"
-        fi
-        COMPREPLY+=("$line")
-    done <<< "$candidates"
-}
-complete -o default -F _gpustackctl_complete gpustackctl
-"""
-
-_ZSH = """\
-#compdef gpustackctl
-# gpustackctl zsh completion. Load with:
-#   eval "$(gpustackctl completion --shell zsh)"
-_gpustackctl() {
-  local -a candidates
-  local -a words_to_complete
-  words_to_complete=("${(@)words[2,CURRENT-1]}")
-  words_to_complete+=("${words[CURRENT]}")
-  candidates=(${(f)"$(gpustackctl completion --shell words -- "${words_to_complete[@]}" 2>/dev/null)"})
-  if (( ${#candidates} )); then
-    compadd -a candidates
-  else
-    [[ "${words[CURRENT]}" == -*=* ]] && compset -P '*='
-    _files
-  fi
-}
-compdef _gpustackctl gpustackctl
-"""
-
-_FISH = """\
-# gpustackctl fish completion. Load with:
-#   gpustackctl completion --shell fish | source
-function __gpustackctl_complete
-    set -l tokens (commandline -opc)
-    set -l current (commandline -ct)
-    gpustackctl completion --shell words -- $tokens[2..-1] "$current" 2>/dev/null
-end
-function __gpustackctl_needs_file
-    set -l tokens (commandline -opc)
-    set -l current (commandline -ct)
-    set -l prev ""
-    if test (count $tokens) -ge 2
-        set prev $tokens[-1]
-    end
-    if string match -qr -- '^--(file|(plan|spec|api-key|prompts|snapshot|apply-result|rollout|receipt|runtime-plan|runtime-receipt|patch|body|change|result|output)-file|baseline-snapshot|benchmark-result|save-to|download-to|local-path)=' "$current"
-        return 0
-    end
-    if test "$prev" = "-f"
-        if not contains -- logs $tokens
-            return 0
-        end
-        return 1
-    end
-    contains -- "$prev" --file --plan-file --spec-file --api-key-file --prompts-file --snapshot-file --baseline-snapshot --benchmark-result --apply-result-file --rollout-file --receipt-file --runtime-plan-file --runtime-receipt-file --patch-file --body-file --change-file --result-file --output-file --save-to --download-to --local-path
-end
-complete -c gpustackctl -n 'not __gpustackctl_needs_file' -f -a '(__gpustackctl_complete)'
-complete -c gpustackctl -n '__gpustackctl_needs_file' -F
-"""
-
-_POWERSHELL = """\
-# gpustackctl PowerShell completion. Load with:
-#   gpustackctl completion --shell powershell | Out-String | Invoke-Expression
-Register-ArgumentCompleter -Native -CommandName gpustackctl -ScriptBlock {
-    param($wordToComplete, $commandAst, $cursorPosition)
-    $words = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.ToString() })
-    if ($wordToComplete -eq '' -or $words.Count -eq 0) { $words += $wordToComplete }
-    gpustackctl completion --shell words -- @words |
-        Where-Object { $_ } |
-        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
-}
-"""
-
-SCRIPTS = {
-    "bash": _BASH,
-    "zsh": _ZSH,
-    "fish": _FISH,
-    "powershell": _POWERSHELL,
-}
-
-
-def register(subparsers: Any, *, parents: tuple[argparse.ArgumentParser, ...]) -> None:
-    parser = subparsers.add_parser(
-        "completion",
-        usage="%(prog)s [SHELL] [--shell {" + ",".join(SCRIPTS) + "}] [OPTIONS]",
-        help="Print shell completion for a supported shell.",
-        parents=list(parents),
-    )
-    parser.add_argument(
-        "--shell",
-        default=None,
-        choices=(*SCRIPTS, "words"),
-        metavar="{" + ",".join(SCRIPTS) + "}",
-        help="Shell to generate a completion script for; positional SHELL accepts the same value.",
-    )
-    parser.add_argument(
-        "words",
-        nargs="*",
-        help=argparse.SUPPRESS,
-    )
-    parser.set_defaults(handler=handle, requires_settings=False, writes_plain_text=True)
-
-
-def validate_arguments(args: argparse.Namespace) -> None:
-    if args.shell == "words":
-        return
-    words = list(args.words or ())
-    if len(words) > 1:
+    if len(ws := list(a.words or ())) > 1:
         raise ArgumentError("Specify at most one shell name.")
-    positional_shell = words[0] if words else None
-    if positional_shell is not None and positional_shell not in SCRIPTS:
-        raise ArgumentError(
-            f"Unsupported shell '{positional_shell}'; choose from {', '.join(SCRIPTS)}."
-        )
-    if (
-        args.shell is not None
-        and positional_shell is not None
-        and args.shell != positional_shell
-    ):
-        raise ArgumentError(
-            "Conflicting shell values; specify either SHELL or --shell."
-        )
-    resolved = args.shell or positional_shell
-    if resolved is None:
+    pos = ws[0] if ws else None
+    if pos is not None and pos not in SCRIPTS:
+        m = f"Unsupported shell '{pos}'; choose from {', '.join(SCRIPTS)}."
+        raise ArgumentError(m)
+    if a.shell is not None and pos is not None and a.shell != pos:
+        m = "Conflicting shell values; specify either SHELL or --shell."
+        raise ArgumentError(m)
+    if not (resolved := a.shell or pos):
         raise ArgumentError(f"Specify a shell ({', '.join(SCRIPTS)}) or --shell.")
-    args.shell = resolved
+    a.shell = resolved
 
 
-def handle(args: argparse.Namespace, _context: Any) -> None:
+def handle(a: argparse.Namespace, _ctx: Any) -> None:
     from ..cli import build_parser
 
-    validate_arguments(args)
-    if args.shell != "words":
-        print(SCRIPTS[args.shell], end="")
+    validate_arguments(a)
+    if a.shell != "words":
+        print(SCRIPTS[a.shell], end="")
         return
-    words = list(args.words)
-    if words[:1] == ["--"]:
-        words = words[1:]
-    parser = getattr(args, "_completion_parser", None) or build_parser(
-        prog="gpustackctl"
-    )
-    for candidate in completion_words(parser, words):
-        print(shlex.quote(candidate) if " " in candidate else candidate)
+    ws = list(a.words)
+    p = getattr(a, "_completion_parser", None) or build_parser(prog="gpustackctl")
+    for c in completion_words(p, ws[1:] if ws[:1] == ["--"] else ws):
+        print(shlex.quote(c) if " " in c else c)

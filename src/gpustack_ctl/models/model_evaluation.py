@@ -5,728 +5,337 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from math import isfinite
-from typing import Any
 
 from ..clients.gpustack_adapter import adapt_client
-from ..core.errors import APIError, CLIError, ValidationError
-from ..core.file_input import object_contains_secrets
-from ..core.read_deadline import ReadDeadlineExpired, read_timeout
-from ..core.redaction import (
-    has_credential_arguments,
-    has_credential_url,
-    redact_sensitive_fields,
-    redact_url_credentials,
-    scrub_inline_secrets,
-)
-from ..core.urls import derive_public_server_base
-from .configuration_policy import environment_issue
-from .model_update_payload import (
-    MODEL_UPDATE_SCHEMA,
-    validate_model_update_request,
-)
-from .reviewed_compatibility import NEUTRAL_FIELDS
+from ..core import errors as _er
+from ..core import file_input as _fi
+from ..core import read_deadline as _rd_dl
+from ..core import redaction as _rd
+from ..core.value_utils import derive_public_server_base
+from . import configuration_identity as _ci
+from .model_update_payload import field_schema, validate_patch_value
 
 MAX_EVALUATION_SPECS = 20
-
-
-def evaluate_model(
-    client: Any,
-    *,
-    request: dict[str, Any],
-    server_url: str,
-    timeout_seconds: float = 60.0,
-    preserve_locations: bool = False,
-    allow_multiple_specs: bool = False,
-) -> dict[str, Any]:
-    """Return the selected Server's result without applying its proposed defaults."""
-    if not isfinite(timeout_seconds) or not 0.01 <= timeout_seconds <= 3600:
-        raise ValidationError(
-            "Evaluation timeout must be between 0.01 and 3600 seconds."
-        )
-    validate_evaluation_request(request, allow_multiple_specs=allow_multiple_specs)
-    adapter = adapt_client(client)
-    report = {
-        "evaluation_version": 1,
-        "schema_baseline": "GPUStack v2.3.1",
-        "status": "unknown",
-        "request": scrub_inline_secrets(
-            redact_url_credentials(
-                redact_sensitive_fields(request), preserve_locations=preserve_locations
-            ),
-            preserve_url_locations=True,
-        ),
-        "request_outcome": "not_sent",
-        "phase": "preflight",
-        "evaluation_requests": 0,
-        "deployment_mutation": False,
-        "inference_requests": 0,
-        "remote_execution_unknown": False,
-        "context": {
-            "server_url": derive_public_server_base(server_url),
-            "requested_organization_id": adapter.requested_organization_id(),
-            "effective_tenant": "unknown",
-        },
-        "freshness": {
-            "requested_at": datetime.now(UTC).isoformat(),
-            "received_at": None,
-            "server_computed_at": None,
-            "cache_age_seconds": None,
-        },
-        "result": None,
-        "result_redacted": None,
-    }
-    specs = request["model_specs"]
-    spec_count = len(specs)
-    try:
-        with read_timeout(timeout_seconds):
-            if any(spec.get("roles") for spec in specs):
-                validate_group_server_schema(adapter.get_openapi_json(), request)
-                report["schema_baseline"] = "observed group request schema"
-            report["evaluation_requests"] = 1
-            report.update(phase="request", request_outcome="unknown")
-            response = adapter.evaluate_model_json(
-                request, timeout_seconds=timeout_seconds
-            )
-        report["request_outcome"] = "succeeded"
-        report["phase"] = "response_validation"
-        report["freshness"]["received_at"] = datetime.now(UTC).isoformat()
-        results = response.get("results") if isinstance(response, dict) else None
-        if (
-            not isinstance(results, list)
-            or len(results) != spec_count
-            or any(not isinstance(item, dict) for item in results)
-        ):
-            raise APIError(
-                "GPUStack returned an uncorrelatable model evaluation.",
-                code="evaluation_response_invalid",
-            )
-        if spec_count == 1:
-            result = results[0]
-            report["result"] = public_evaluation_result(
-                result, preserve_locations=preserve_locations
-            )
-            report["result_redacted"] = report["result"] != result
-            validate_evaluation_result(result, request["cluster_id"])
-            if result.get("error") is True:
-                report["status"] = "failed"
-                raise APIError(
-                    "GPUStack could not complete the model assessment.",
-                    code="evaluation_failed",
-                )
-            report["status"] = "compatible" if result["compatible"] else "incompatible"
-            report["phase"] = "complete"
-        else:
-            public_results = [
-                public_evaluation_result(item, preserve_locations=preserve_locations)
-                for item in results
-            ]
-            report["results"] = public_results
-            report["result"] = public_results[0]
-            report["result_redacted"] = public_results != results
-            for item in results:
-                validate_evaluation_result(item, request["cluster_id"])
-            error_count = sum(1 for item in results if item.get("error") is True)
-            compatible_count = sum(
-                1
-                for item in results
-                if item.get("error") is not True and item.get("compatible") is True
-            )
-            incompatible_count = sum(
-                1
-                for item in results
-                if item.get("error") is not True and item.get("compatible") is not True
-            )
-            report["spec_count"] = spec_count
-            report["compatible_count"] = compatible_count
-            report["incompatible_count"] = incompatible_count
-            report["error_count"] = error_count
-            report["independent_evaluation"] = True
-            if error_count == spec_count:
-                report["status"] = "failed"
-                raise APIError(
-                    "GPUStack could not complete any model assessment.",
-                    code="evaluation_failed",
-                )
-            if compatible_count == spec_count:
-                report["status"] = "compatible"
-            elif incompatible_count == spec_count:
-                report["status"] = "incompatible"
-            else:
-                report["status"] = "partial"
-            report["phase"] = "complete"
-    except (ReadDeadlineExpired, KeyboardInterrupt) as cause:
-        report["remote_execution_unknown"] = True
-        error = APIError(
-            "Evaluation was interrupted; Server computation may continue. Do not infer compatibility or retry automatically.",
-            code="evaluation_timeout"
-            if isinstance(cause, ReadDeadlineExpired)
-            else "evaluation_interrupted",
-        )
-        error.data = report
-        raise error from None
-    except RecursionError:
-        report["result"] = None
-        if "results" in report:
-            report["results"] = None
-        error = APIError(
-            "Evaluation response is too deeply nested to inspect safely.",
-            code="evaluation_response_invalid",
-        )
-        error.data = report
-        raise error from None
-    except CLIError as error:
-        if report["request_outcome"] != "succeeded":
-            report["evaluation_requests"] = error.details.get(
-                "evaluation_requests", report["evaluation_requests"]
-            )
-            report["request_outcome"] = error.details.get(
-                "request_outcome",
-                "unknown" if report["evaluation_requests"] else "not_sent",
-            )
-            report["remote_execution_unknown"] = error.details.get(
-                "remote_execution_unknown", report["request_outcome"] == "unknown"
-            )
-            if report["request_outcome"] == "succeeded":
-                report["phase"] = "response_validation"
-            elif not report["evaluation_requests"]:
-                report["phase"] = "preflight"
-        error.data = report
-        raise
-    return report
-
-
-# Future ModelUpdate fields do not implicitly expand the reviewed ModelSpec input.
-_SPEC_FIELDS = frozenset(
-    {
-        "source",
-        "huggingface_repo_id",
-        "huggingface_filename",
-        "model_scope_model_id",
-        "model_scope_file_path",
-        "local_path",
-        "name",
-        "description",
-        "meta",
-        "replicas",
-        "categories",
-        "placement_strategy",
-        "cpu_offloading",
-        "distributed_inference_across_workers",
-        "worker_selector",
-        "gpu_selector",
-        "gpu_type_selector",
-        "backend",
-        "backend_version",
-        "backend_parameters",
-        "image_name",
-        "run_command",
-        "env",
-        "restart_on_error",
-        "scaling_schedule",
-        "distributable",
-        "extended_kv_cache",
-        "speculative_config",
-        "generic_proxy",
-        "native_anthropic_api",
-        "lora_list",
-        "quantization",
-        "mode",
-        "gpu_filters",
-    }
-)
-_SOURCE_FIELDS = {
-    "huggingface": "huggingface_repo_id",
-    "model_scope": "model_scope_model_id",
-    "local_path": "local_path",
-}
-_REQUIRED_RESULT_FIELDS = frozenset(
-    {
-        "compatible",
-        "compatibility_messages",
-        "scheduling_messages",
-        "default_spec",
-        "resource_claim",
-        "resource_claim_by_cluster_id",
-        "error",
-        "error_message",
-    }
-)
-_OPTIONAL_RESULT_FIELDS = frozenset(
-    {
-        "role_resource_claims",
-        "role_resource_claims_by_cluster_id",
-        "role_resource_demands_by_cluster_id",
-    }
-)
+_MU, _NF, _w, _t = _ci.MODEL_UPDATE_SCHEMA, _ci.NEUTRAL_FIELDS, _ci._w, _ci._t
+_SF_S = "huggingface=huggingface_repo_id;model_scope=model_scope_model_id;local_path=local_path"
+_SOURCE_FIELDS = dict(p.split("=") for p in _SF_S.split(";"))
+_G_S = "source huggingface_repo_id huggingface_filename model_scope_model_id model_scope_file_path local_path name description meta replicas categories placement_strategy cpu_offloading distributed_inference_across_workers worker_selector gpu_selector gpu_type_selector backend backend_version backend_parameters image_name run_command env restart_on_error scaling_schedule distributable extended_kv_cache speculative_config generic_proxy native_anthropic_api lora_list quantization mode gpu_filters;;compatible compatibility_messages scheduling_messages default_spec resource_claim resource_claim_by_cluster_id error error_message;;role_resource_claims role_resource_claims_by_cluster_id role_resource_demands_by_cluster_id;;name replicas backend backend_version image_name run_command backend_parameters env gpu_selector worker_selector gpu_type_selector extended_kv_cache speculative_config lora_list dependencies resources"
+_G0, _G1, _G2, _G3 = _G_S.split(";;")
+_SPEC_FIELDS, _REQUIRED_RESULT_FIELDS = _w(_G0), _w(_G1)
+_OPTIONAL_RESULT_FIELDS, _ROLE_FIELDS = _w(_G2), _w(_G3)
 _RESULT_FIELDS = _REQUIRED_RESULT_FIELDS | _OPTIONAL_RESULT_FIELDS
+_GROUP_EXCLUDED = _w("name description roles disaggregation gather")
+_CHK_F = (set(_MU) | _NF.keys()) - _GROUP_EXCLUDED
+_RK_S = "evaluation_version schema_baseline status request request_outcome context phase evaluation_requests deployment_mutation inference_requests remote_execution_unknown freshness result result_redacted"
+_REP_K = _t(_RK_S)
+_E_S = "int=Evaluation was interrupted; Server computation may continue. Do not infer compatibility or retry automatically.;;env=Environment settings are outside this reviewable input contract; use supported non-secret process settings.;;sens=This evaluation input cannot safely represent credential-bearing configuration.;;one=Evaluation requires exactly one non-empty model specification.;;fin=Evaluation input must contain finite JSON values.;;uncorr=GPUStack returned an uncorrelatable model evaluation.;;fail1=GPUStack could not complete the model assessment.;;failn=GPUStack could not complete any model assessment.;;role_sens=Credential-bearing or opaque role configuration cannot be evaluated.;;role_env=Role environment must map usable names to single-line strings.;;to=Evaluation timeout must be between 0.01 and 3600 seconds.;;bad_src=Use a concrete native model source, not a Catalog set or an inferred source.;;no_ref=The selected source requires its exact model reference.;;mix_src=Evaluation cannot mix model source identities.;;abs_lp=Evaluation requires an absolute Worker model path.;;lbl_s=Evaluation label fields must be strings or null.;;req_obj=Evaluation requires one positive cluster_id and model_specs.;;min_1=Evaluation requires at least one non-empty model specification.;;non_emp=Evaluation requires non-empty model specification objects.;;size=Evaluation input exceeds 1000000 bytes.;;role_miss=Role placement requires explicit roles.;;role_cnt=Declare one to three explicit deployment roles.;;role_sup=Role fields or name are not supported.;;role_rep=Role replicas must be positive integers.;;role_uniq=Roles must be unique and model replicas must be 0 or 1.;;gpu_u=gpu_filters contains unreviewed fields.;;gpu_bad=Invalid GPU filter input.;;grp_unsup=Server does not support the requested group field.;;grp_bad=Group request shape is not declared by Server.;;grp_abs=Group input contains fields absent from Server schema.;;ev_inc=GPUStack returned incomplete or inconsistent evaluation fields.;;unrev=Evaluation includes server-owned or unreviewed fields.;;grp_sch=Server does not declare a supported group assessment request.;;deep=Evaluation response is too deeply nested to inspect safely.;;max_sp=Evaluation accepts at most 20 model specifications per request."
+_E = dict(p.split("=", 1) for p in _E_S.split(";;"))
+_err, _req = _ci._errs(_E, dflt=_er.ValidationError, none_if_empty=True, neg=True)
 
 
-def _contains_credential_url(value: Any) -> bool:
-    if isinstance(value, str):
-        return has_credential_url(value)
-    if isinstance(value, dict):
-        return any(
-            _contains_credential_url(key) or _contains_credential_url(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, list):
-        return any(_contains_credential_url(item) for item in value)
-    return False
+def _ae(k, code):
+    return _err(k, cls=_er.APIError, code=code)
 
 
-def _validate_evaluation_spec(spec: dict[str, Any]) -> None:
-    """Validate one model specification entry against the reviewable evaluation contract."""
-    unknown = set(spec) - _SPEC_FIELDS - NEUTRAL_FIELDS.keys()
-    if unknown:
-        raise ValidationError(
-            "Evaluation includes server-owned or unreviewed fields.",
-            details={"fields": sorted(unknown)},
-        )
-    source = spec.get("source")
-    if not isinstance(source, str) or source not in _SOURCE_FIELDS:
-        raise ValidationError(
-            "Use a concrete native model source, not a Catalog set or an inferred source."
-        )
-    reference = spec.get(_SOURCE_FIELDS[source])
-    if not isinstance(reference, str) or not reference.strip():
-        raise ValidationError("The selected source requires its exact model reference.")
-    if any(
-        spec.get(field) is not None
-        for other, field in _SOURCE_FIELDS.items()
-        if other != source
-    ):
-        raise ValidationError("Evaluation cannot mix model source identities.")
-    if source == "local_path" and not reference.startswith("/"):
-        raise ValidationError("Evaluation requires an absolute Worker model path.")
-    for field in ("name", "description", "quantization", "mode"):
-        if spec.get(field) is not None and not isinstance(spec[field], str):
-            raise ValidationError(
-                "Evaluation label fields must be strings or null.",
-                details={"field": field},
-            )
-    environment = spec.get("env")
-    if environment_issue(environment) is not None:
-        raise ValidationError(
-            "Environment settings are outside this reviewable input contract; use supported non-secret process settings.",
-            details={"reason": "evaluation_environment_unsupported"},
-        )
-    # Reuse structural field validation; its normalized return must never replace
-    # the exact specification sent by the caller. Server chooses all defaults.
-    validate_model_update_request(
-        {
-            key: value
-            for key, value in spec.items()
-            if (key in MODEL_UPDATE_SCHEMA or key in NEUTRAL_FIELDS)
-            and key not in {"name", "description", "roles", "disaggregation", "gather"}
-        }
-    )
-    _validate_group_spec(spec)
-    filters = spec.get("gpu_filters")
-    if filters is not None:
-        if not isinstance(filters, dict) or set(filters) - {
-            "vendor",
-            "vendor_variant",
-            "compute_capability",
-        }:
-            raise ValidationError("gpu_filters contains unreviewed fields.")
-        for key, value in filters.items():
-            if (
-                value is not None
-                and not isinstance(value, str)
-                and not (
-                    key != "compute_capability"
-                    and isinstance(value, list)
-                    and all(isinstance(item, str) for item in value)
-                )
-            ):
-                raise ValidationError(
-                    "Invalid GPU filter input.", details={"field": key}
-                )
+def evaluate_model(client, *, request, server_url, **kw):
+    """Return the selected Server's result without applying its proposed defaults."""
+    to = kw.get("timeout_seconds", 60.0)
+    ploc = kw.get("preserve_locations", False)
+    ams = kw.get("allow_multiple_specs", False)
+    _req(isfinite(to) and 0.01 <= to <= 3600, "to")
+    validate_evaluation_request(request, allow_multiple_specs=ams)
+    ad, sb = adapt_client(client), derive_public_server_base(server_url)
+    now = datetime.now(UTC).isoformat()
+    ctx = {"server_url": sb, "effective_tenant": "unknown"}
+    ctx["requested_organization_id"] = ad.requested_organization_id()
+    fr = {"requested_at": now, "received_at": None, "server_computed_at": None}
+    fr["cache_age_seconds"] = None
+    pr = _ci.scrub_public(_rd.redact_sensitive_fields(request), preserve_locations=ploc)
+    v1 = (1, "GPUStack v2.3.1", "unknown", pr, "not_sent", ctx, "preflight")
+    rep = dict(zip(_REP_K, (*v1, 0, False, 0, False, fr, None, None), strict=True))
+    specs, n = request["model_specs"], len(request["model_specs"])
     try:
-        sensitive = (
-            spec.get("run_command")
-            or redact_sensitive_fields(spec) != spec
-            or object_contains_secrets(spec)
-            or _contains_credential_url(spec)
-            or has_credential_arguments(spec.get("backend_parameters"))
-        )
+        with _rd_dl.read_timeout(to):
+            if rs := [s for s in specs if s.get("roles")]:
+                doc = ad.get_openapi_json()
+                try:
+                    post = doc["paths"]["/v2/model-evaluations"]["post"]
+                    sch = post["requestBody"]["content"]["application/json"]["schema"]
+                    arr = field_schema(sch, doc)["properties"]["model_specs"]
+                    props = arr.get("anyOf", [arr])[0]["items"]["properties"]
+                except (KeyError, TypeError):
+                    raise _err("grp_sch", "group_schema_unavailable") from None
+                for sp in rs:
+                    validate_group_properties(doc, sp, props)
+                rep["schema_baseline"] = "observed group request schema"
+            rep["evaluation_requests"], rep["phase"] = 1, "request"
+            rep["request_outcome"] = "unknown"
+            resp = ad.evaluate_model_json(request, timeout_seconds=to)
+        rep["request_outcome"], rep["phase"] = "succeeded", "response_validation"
+        fr["received_at"] = datetime.now(UTC).isoformat()
+        rs = resp.get("results") if isinstance(resp, dict) else None
+        bad_rs = not isinstance(rs, list) or len(rs) != n
+        if bad_rs or any(not isinstance(x, dict) for x in rs):
+            raise _ae("uncorr", "evaluation_response_invalid")
+        pub = [public_evaluation_result(x, preserve_locations=ploc) for x in rs]
+        for item in rs:
+            validate_evaluation_result(item, request["cluster_id"])
+        if n == 1:
+            rep["result"], rep["result_redacted"] = pub[0], pub[0] != rs[0]
+            if rs[0].get("error") is True:
+                rep["status"] = "failed"
+                raise _ae("fail1", "evaluation_failed")
+            rep["status"] = "compatible" if rs[0]["compatible"] else "incompatible"
+        else:
+            err_n = sum(1 for x in rs if x.get("error") is True)
+            ok_n = sum(not x.get("error") and x.get("compatible") is True for x in rs)
+            bad_n = n - err_n - ok_n
+            rep |= {"results": pub, "result": pub[0], "result_redacted": pub != rs}
+            rep |= {"spec_count": n, "compatible_count": ok_n, "error_count": err_n}
+            rep["incompatible_count"], rep["independent_evaluation"] = bad_n, True
+            if err_n == n:
+                rep["status"] = "failed"
+                raise _ae("failn", "evaluation_failed")
+            st = "compatible" if ok_n == n else "partial"
+            rep["status"] = "incompatible" if bad_n == n else st
+        rep["phase"] = "complete"
+    except (_rd_dl.ReadDeadlineExpired, KeyboardInterrupt, RecursionError) as cause:
+        if isinstance(cause, RecursionError):
+            rep["result"] = None
+            if "results" in rep:
+                rep["results"] = None
+            err = _ae("deep", "evaluation_response_invalid")
+        else:
+            rep["remote_execution_unknown"] = True
+            t_exp = isinstance(cause, _rd_dl.ReadDeadlineExpired)
+            rc = "evaluation_timeout" if t_exp else "evaluation_interrupted"
+            err = _ae("int", rc)
+        err.data = rep
+        raise err from None
+    except _er.CLIError as err:
+        if rep["request_outcome"] != "succeeded":
+            ev = err.details.get("evaluation_requests", rep["evaluation_requests"])
+            out = err.details.get("request_outcome", "unknown" if ev else "not_sent")
+            unk = err.details.get("remote_execution_unknown", out == "unknown")
+            rep |= {"evaluation_requests": ev, "request_outcome": out}
+            rep["remote_execution_unknown"] = unk
+            ph = "preflight" if not ev else rep["phase"]
+            rep["phase"] = "response_validation" if out == "succeeded" else ph
+        err.data = rep
+        raise
+    return rep
+
+
+def _has_cred_url(value):
+    if isinstance(value, str):
+        return _rd.has_credential_url(value)
+    if isinstance(value, dict):
+        return any(_has_cred_url(k) or _has_cred_url(v) for k, v in value.items())
+    return isinstance(value, list) and any(_has_cred_url(item) for item in value)
+
+
+def _validate_evaluation_spec(spec):
+    if unknown := set(spec) - _SPEC_FIELDS - _NF.keys():
+        raise _err("unrev", fields=sorted(unknown))
+    src = spec.get("source")
+    _req(isinstance(src, str) and src in _SOURCE_FIELDS, "bad_src")
+    ref = spec.get(_SOURCE_FIELDS[src])
+    _req(isinstance(ref, str) and bool(ref.strip()), "no_ref")
+    mix = any(spec.get(f) is not None for o, f in _SOURCE_FIELDS.items() if o != src)
+    _req(not mix, "mix_src")
+    _req(src != "local_path" or ref.startswith("/"), "abs_lp")
+    for f in ("name", "description", "quantization", "mode"):
+        _req(spec.get(f) is None or isinstance(spec[f], str), "lbl_s", field=f)
+    r_env = "evaluation_environment_unsupported"
+    _req(_ci.environment_issue(spec.get("env")) is None, "env", r_env)
+    # Reuse structural checks only; never let normalized defaults alter caller input.
+    _ci.validate_model_update_request({k: v for k, v in spec.items() if k in _CHK_F})
+    if (roles := spec.get("roles")) is None:
+        ok_dg = spec.get("disaggregation") is None and spec.get("gather") is None
+        _req(ok_dg, "role_miss")
+    else:
+        _req(isinstance(roles, list) and 1 <= len(roles) <= 3, "role_cnt")
+        names = []
+        for role in roles:
+            bad_r = not isinstance(role, dict) or set(role) - _ROLE_FIELDS
+            ok_n = not bad_r and role.get("name") in {"prefill", "decode", "router"}
+            _req(ok_n, "role_sup")
+            names.append(role["name"])
+            rep = role.get("replicas", 1)
+            _req(type(rep) is int and rep >= 1, "role_rep")
+            bps = role.get("backend_parameters")
+            sens_r = role.get("run_command") or _rd.has_credential_arguments(bps)
+            _req(not sens_r, "role_sens", "evaluation_sensitive_input")
+            _req(_ci.environment_issue(role.get("env")) is None, "role_env", r_env)
+            if local := {k: v for k, v in role.items() if k in _MU and k != "name"}:
+                _ci.validate_model_update_request(local)
+        ok_u = len(set(names)) == len(names) and spec.get("replicas", 1) in (0, 1)
+        _req(ok_u, "role_uniq")
+    if (filters := spec.get("gpu_filters")) is not None:
+        alw = {"vendor", "vendor_variant", "compute_capability"}
+        _req(isinstance(filters, dict) and not (set(filters) - alw), "gpu_u")
+        for key, val in filters.items():
+            ok_s = isinstance(val, list) and all(isinstance(x, str) for x in val)
+            ok = val is None or isinstance(val, str)
+            _req(ok or (key != "compute_capability" and ok_s), "gpu_bad", field=key)
+    try:
+        s1 = bool(spec.get("run_command")) or _rd.redact_sensitive_fields(spec) != spec
+        s2 = _fi.object_contains_secrets(spec) or _has_cred_url(spec)
+        sens = s1 or s2 or _rd.has_credential_arguments(spec.get("backend_parameters"))
     except (ValueError, TypeError, RecursionError):
-        raise ValidationError(
-            "Evaluation input must contain finite JSON values."
-        ) from None
-    if sensitive:
-        raise ValidationError(
-            "This evaluation input cannot safely represent credential-bearing configuration.",
-            details={"reason": "evaluation_sensitive_input"},
-        )
+        raise _err("fin") from None
+    _req(not sens, "sens", "evaluation_sensitive_input")
 
 
-def validate_evaluation_request(
-    request: Any, *, allow_multiple_specs: bool = False
-) -> None:
+def validate_evaluation_request(request, *, allow_multiple_specs=False):
     """Validate representable input, not compatibility, placement or backend choice."""
-    if (
-        not isinstance(request, dict)
-        or set(request) != {"cluster_id", "model_specs"}
-        or type(request["cluster_id"]) is not int
-        or request["cluster_id"] <= 0
-    ):
-        raise ValidationError(
-            "Evaluation requires one positive cluster_id and model_specs.",
-            details={"reason": "evaluation_spec_invalid"},
-        )
-    specs = request["model_specs"]
-    if not isinstance(specs, list) or not specs:
-        raise ValidationError(
-            "Evaluation requires at least one non-empty model specification."
-            if allow_multiple_specs
-            else "Evaluation requires exactly one non-empty model specification.",
-            details={"reason": "evaluation_spec_invalid"},
-        )
-    if not allow_multiple_specs and len(specs) != 1:
-        raise ValidationError(
-            "Evaluation requires exactly one non-empty model specification.",
-            details={"reason": "evaluation_spec_invalid"},
-        )
+    ok_r = isinstance(request, dict) and set(request) == {"cluster_id", "model_specs"}
+    ok_r = ok_r and _ci._pint(request["cluster_id"])
+    _req(ok_r, "req_obj", "evaluation_spec_invalid")
+    specs, k1 = request["model_specs"], "min_1" if allow_multiple_specs else "one"
+    _req(isinstance(specs, list) and bool(specs), k1, "evaluation_spec_invalid")
+    _req(allow_multiple_specs or len(specs) == 1, "one", "evaluation_spec_invalid")
     if allow_multiple_specs and len(specs) > MAX_EVALUATION_SPECS:
-        raise ValidationError(
-            f"Evaluation accepts at most {MAX_EVALUATION_SPECS} model specifications per request.",
-            details={
-                "reason": "evaluation_spec_count_exceeded",
-                "spec_count": len(specs),
-                "max_specs": MAX_EVALUATION_SPECS,
-            },
-        )
-    if any(not isinstance(spec, dict) or not spec for spec in specs):
-        raise ValidationError(
-            "Evaluation requires non-empty model specification objects."
-            if allow_multiple_specs
-            else "Evaluation requires exactly one non-empty model specification.",
-            details={"reason": "evaluation_spec_invalid"},
-        )
+        kw = {"spec_count": len(specs), "max_specs": MAX_EVALUATION_SPECS}
+        raise _err("max_sp", "evaluation_spec_count_exceeded", **kw)
+    bad_sp = any(not isinstance(s, dict) or not s for s in specs)
+    rk = "non_emp" if allow_multiple_specs else "one"
+    _req(not bad_sp, rk, "evaluation_spec_invalid")
     for spec in specs:
         _validate_evaluation_spec(spec)
     try:
         size = len(json.dumps(request, allow_nan=False).encode("utf-8"))
     except (ValueError, TypeError, RecursionError):
-        raise ValidationError(
-            "Evaluation input must contain finite JSON values."
-        ) from None
-    if size > 1_000_000:
-        raise ValidationError("Evaluation input exceeds 1000000 bytes.")
+        raise _err("fin") from None
+    _req(size <= 1_000_000, "size")
 
 
-def _validate_group_spec(spec: dict[str, Any]) -> None:
-    roles = spec.get("roles")
-    if roles is None:
-        if spec.get("disaggregation") is not None or spec.get("gather") is not None:
-            raise ValidationError("Role placement requires explicit roles.")
-        return
-    if not isinstance(roles, list) or not 1 <= len(roles) <= 3:
-        raise ValidationError("Declare one to three explicit deployment roles.")
-    fields = {
-        "name",
-        "replicas",
-        "backend",
-        "backend_version",
-        "image_name",
-        "run_command",
-        "backend_parameters",
-        "env",
-        "gpu_selector",
-        "worker_selector",
-        "gpu_type_selector",
-        "extended_kv_cache",
-        "speculative_config",
-        "lora_list",
-        "dependencies",
-        "resources",
-    }
-    names = []
-    for role in roles:
-        if (
-            not isinstance(role, dict)
-            or set(role) - fields
-            or not isinstance(role.get("name"), str)
-            or role.get("name") not in {"prefill", "decode", "router"}
-        ):
-            raise ValidationError("Role fields or name are not supported.")
-        names.append(role["name"])
-        if type(role.get("replicas", 1)) is not int or role.get("replicas", 1) < 1:
-            raise ValidationError("Role replicas must be positive integers.")
-        if role.get("run_command") or has_credential_arguments(
-            role.get("backend_parameters")
-        ):
-            raise ValidationError(
-                "Credential-bearing or opaque role configuration cannot be evaluated.",
-                details={"reason": "evaluation_sensitive_input"},
-            )
-        if environment_issue(role.get("env")) is not None:
-            raise ValidationError(
-                "Role environment must map usable names to single-line strings.",
-                details={"reason": "evaluation_environment_unsupported"},
-            )
-        local = {
-            key: value
-            for key, value in role.items()
-            if key in MODEL_UPDATE_SCHEMA and key != "name"
-        }
-        if local:
-            validate_model_update_request(local)
-    if len(set(names)) != len(names) or spec.get("replicas", 1) not in (0, 1):
-        raise ValidationError("Roles must be unique and model replicas must be 0 or 1.")
-
-
-def validate_group_server_schema(document: dict, request: dict) -> None:
-    """Check group fields against the actual request schema before assessment."""
-    from .model_update_schema import field_schema
-
-    role_specs = [spec for spec in request["model_specs"] if spec.get("roles")]
-    if not role_specs:
-        return
-    try:
-        schema = document["paths"]["/v2/model-evaluations"]["post"]["requestBody"][
-            "content"
-        ]["application/json"]["schema"]
-        normalized = field_schema(schema, document)
-        array = normalized["properties"]["model_specs"]
-        array = array.get("anyOf", [array])[0]
-        properties = array["items"]["properties"]
-    except (KeyError, TypeError):
-        raise ValidationError(
-            "Server does not declare a supported group assessment request.",
-            details={"reason": "group_schema_unavailable"},
-        ) from None
-    for spec in role_specs:
-        validate_group_properties(document, spec, properties)
-
-
-def validate_group_properties(document: dict, spec: dict, properties: dict) -> None:
+def validate_group_properties(document, spec, properties):
     """Require declared group fields and reject fields Server would silently ignore."""
-    from .model_update_schema import field_schema, validate_patch_value
-
     for field in ("roles", "disaggregation", "gather"):
         if field not in spec:
             continue
-        if field not in properties:
-            raise ValidationError(
-                "Server does not support the requested group field.",
-                details={"field": field},
-            )
-        schema = field_schema(properties[field], document)
-        validate_patch_value(field, spec[field], schema)
-        member = next(
-            (
-                part
-                for part in schema.get("anyOf", [schema])
-                if isinstance(part, dict) and part.get("type") in {"array", "object"}
-            ),
-            None,
-        )
+        _req(field in properties, "grp_unsup", field=field)
+        sch = field_schema(properties[field], document)
+        validate_patch_value(field, spec[field], sch)
         if spec[field] is None:
             continue
-        if member is None:
-            raise ValidationError("Group request shape is not declared by Server.")
+        ao, ts = sch.get("anyOf", [sch]), {"array", "object"}
+        cands = [p for p in ao if isinstance(p, dict) and p.get("type") in ts]
+        member = cands[0] if cands else None
+        _req(member is not None, "grp_bad")
         if field == "roles":
-            declared = member.get("items", {}).get("properties", {})
-            members = spec[field]
-            unknown = set().union(*(set(role) - set(declared) for role in members))
+            dec = member.get("items", {}).get("properties", {})
+            unknown = set().union(*(set(r) - set(dec) for r in spec[field]))
         else:
             unknown = set(spec[field]) - set(member.get("properties", {}))
-        if unknown:
-            raise ValidationError(
-                "Group input contains fields absent from Server schema.",
-                details={"field": field, "fields": sorted(unknown)},
-            )
+        _req(not unknown, "grp_abs", field=field, fields=sorted(unknown))
 
 
-def _public_environment(environment: Any) -> dict[str, str]:
-    """Keep valid process settings and omit credential-bearing entries."""
-    if not isinstance(environment, dict):
-        return {}
-    public = {}
-    for key, value in environment.items():
-        entry = {key: value}
-        if environment_issue(entry) is not None:
-            continue
-        if redact_sensitive_fields(entry) != entry:
-            continue
-        if redact_url_credentials(entry, preserve_locations=True) != entry:
-            continue
-        public[key] = value
-    return public
-
-
-def _project_process_fields(
-    public: dict, original: dict, *, preserve_locations: bool
-) -> None:
+def _project_process_fields(public, original, *, preserve_locations):
     for field in ("env", "run_command"):
         if field in original and original[field] in (None, "", {}):
             public[field] = original[field]
-    source_environment = original.get("env")
-    environment = _public_environment(source_environment)
-    if environment:
-        public["env"] = scrub_inline_secrets(
-            redact_url_credentials(environment, preserve_locations=preserve_locations),
-            preserve_url_locations=True,
-        )
-    if isinstance(source_environment, dict) and len(environment) != len(
-        source_environment
-    ):
-        public["env_omitted_fields"] = scrub_inline_secrets(
-            redact_url_credentials(sorted(set(source_environment) - set(environment))),
-            preserve_url_locations=True,
-        )
+    src_env = original.get("env")
+    env = {}
+    if isinstance(src_env, dict):
+        for k, v in src_env.items():
+            e = {k: v}
+            ok = _ci.environment_issue(e) is None
+            ok = ok and _rd.redact_sensitive_fields(e) == e
+            if ok and _rd.redact_url_credentials(e, preserve_locations=True) == e:
+                env[k] = v
+    if env:
+        public["env"] = _ci.scrub_public(env, preserve_locations=preserve_locations)
+    if isinstance(src_env, dict) and len(env) != len(src_env):
+        om = sorted(set(src_env) - set(env))
+        public["env_omitted_fields"] = _ci.scrub_public(om, preserve_locations=False)
 
 
-def public_evaluation_result(result: dict, *, preserve_locations: bool = False) -> dict:
+def public_evaluation_result(result, *, preserve_locations=False):
     """Remove opaque inputs and project locations for the selected consumer."""
-    public = scrub_inline_secrets(
-        redact_url_credentials(
-            redact_sensitive_fields(result, drop_fields={"env", "run_command"}),
-            preserve_locations=preserve_locations,
-        ),
-        preserve_url_locations=True,
-    )
-    original_roles = (
-        (result.get("default_spec") or {}).get("roles")
-        if isinstance(result.get("default_spec"), dict)
-        else None
-    )
-    public_roles = (
-        (public.get("default_spec") or {}).get("roles")
-        if isinstance(public.get("default_spec"), dict)
-        else None
-    )
-    if isinstance(original_roles, list) and isinstance(public_roles, list):
-        for original, cleaned in zip(original_roles, public_roles, strict=False):
-            if isinstance(original, dict) and isinstance(cleaned, dict):
-                _project_process_fields(
-                    cleaned, original, preserve_locations=preserve_locations
-                )
-    default = public.get("default_spec")
-    original_default = result.get("default_spec")
-    if isinstance(default, dict) and isinstance(original_default, dict):
-        _project_process_fields(
-            default, original_default, preserve_locations=preserve_locations
-        )
-    if isinstance(default, dict) and has_credential_arguments(
-        default.get("backend_parameters")
-    ):
-        default.pop("backend_parameters", None)
-    return public
+    kw = {"preserve_locations": preserve_locations}
+    pub = _ci.scrub_public(result, **kw, drop_fields={"env", "run_command"})
+    ods, pds = result.get("default_spec"), pub.get("default_spec")
+    if isinstance(ods, dict) and isinstance(pds, dict):
+        ors, prs = ods.get("roles"), pds.get("roles")
+        if isinstance(ors, list) and isinstance(prs, list):
+            for o, c in zip(ors, prs, strict=False):
+                if isinstance(o, dict) and isinstance(c, dict):
+                    _project_process_fields(c, o, preserve_locations=preserve_locations)
+        _project_process_fields(pds, ods, preserve_locations=preserve_locations)
+    bp = pds.get("backend_parameters") if isinstance(pds, dict) else None
+    if _rd.has_credential_arguments(bp):
+        pds.pop("backend_parameters", None)
+    return pub
 
 
-def validate_evaluation_result(result: dict, cluster_id: int) -> None:
+def _ints(obj, keys):
+    if not isinstance(obj, dict):
+        return False
+    return all(type(obj.get(f)) is int and obj[f] >= 0 for f in keys)
+
+
+def _role_ok(item, demand=False):
+    if not _ints(item, ("replicas", "ram", "vram")):
+        return False
+    role, pr = item.get("role"), item.get("per_replica")
+    ok_d = not demand or (type(item.get("placeable")) is int and item["placeable"] >= 0)
+    ok_p = pr is None or _ints(pr, ("ram", "vram"))
+    return isinstance(role, str) and bool(role.strip()) and ok_p and ok_d
+
+
+def validate_evaluation_result(result, cluster_id):
     """Validate returned facts without filling Server defaults or deriving feasibility."""
     invalid = set(_REQUIRED_RESULT_FIELDS) - set(result)
     if type(result.get("compatible")) is not bool:
         invalid.add("compatible")
     if result.get("error") is not None and type(result["error"]) is not bool:
         invalid.add("error")
-    if result.get("error_message") is not None and not isinstance(
-        result["error_message"], str
-    ):
+    em = result.get("error_message")
+    bad_em = em is not None and not isinstance(em, str)
+    if bad_em or (result.get("error") is not True and em):
         invalid.add("error_message")
     for field in ("compatibility_messages", "scheduling_messages"):
-        value = result.get(field)
-        if value is not None and (
-            not isinstance(value, list)
-            or any(not isinstance(item, str) for item in value)
-        ):
+        val = result.get(field)
+        if val is not None and not _ci._strs(val):
             invalid.add(field)
-    default = result.get("default_spec")
-    if default is not None:
+    if (default := result.get("default_spec")) is not None:
         source = default.get("source") if isinstance(default, dict) else None
         if not isinstance(source, str) or source not in _SOURCE_FIELDS:
             invalid.add("default_spec.source")
         else:
-            reference = default.get(_SOURCE_FIELDS[source])
-            if not isinstance(reference, str) or not reference.strip():
+            ref = default.get(_SOURCE_FIELDS[source])
+            if not isinstance(ref, str) or not ref.strip():
                 invalid.add("default_spec.reference")
             try:
-                validate_model_update_request(
-                    {
-                        key: value
-                        for key, value in default.items()
-                        if key in MODEL_UPDATE_SCHEMA
-                        and key not in {"name", "description"}
-                    }
-                )
-            except ValidationError:
+                ex = {"name", "description"}
+                d = {k: v for k, v in default.items() if k in _MU and k not in ex}
+                _ci.validate_model_update_request(d)
+            except _er.ValidationError:
                 invalid.add("default_spec")
-
-    def claim_valid(claim: Any) -> bool:
-        return isinstance(claim, dict) and all(
-            type(claim.get(field)) is int and claim[field] >= 0
-            for field in ("ram", "vram")
-        )
-
-    def role_claim_valid(item: Any) -> bool:
-        if not isinstance(item, dict):
-            return False
-        role = item.get("role")
-        per_replica = item.get("per_replica")
-        return (
-            isinstance(role, str)
-            and bool(role.strip())
-            and all(
-                type(item.get(field)) is int and item[field] >= 0
-                for field in ("replicas", "ram", "vram")
-            )
-            and (per_replica is None or claim_valid(per_replica))
-        )
-
-    def role_demand_valid(item: Any) -> bool:
-        return (
-            role_claim_valid(item)
-            and type(item.get("placeable")) is int
-            and item["placeable"] >= 0
-        )
-
-    claim = result.get("resource_claim")
-    if claim is not None and not claim_valid(claim):
+    cid, cl = str(cluster_id), result.get("resource_claim")
+    if cl is not None and not _ints(cl, ("ram", "vram")):
         invalid.add("resource_claim")
-    claims = result.get("resource_claim_by_cluster_id")
-    if claims is not None and (
-        not isinstance(claims, dict)
-        or set(claims) - {str(cluster_id)}
-        or any(not claim_valid(value) for value in claims.values())
-    ):
-        invalid.add("resource_claim_by_cluster_id")
-    role_claims = result.get("role_resource_claims")
-    if role_claims is not None and (
-        not isinstance(role_claims, list)
-        or any(not role_claim_valid(item) for item in role_claims)
-    ):
+    rc = result.get("role_resource_claims")
+    bad_rc = not isinstance(rc, list) or any(not _role_ok(x) for x in rc)
+    if rc is not None and bad_rc:
         invalid.add("role_resource_claims")
-    role_claims_by_cluster = result.get("role_resource_claims_by_cluster_id")
-    if role_claims_by_cluster is not None and (
-        not isinstance(role_claims_by_cluster, dict)
-        or set(role_claims_by_cluster) - {str(cluster_id)}
-        or any(
-            not isinstance(items, list)
-            or any(not role_claim_valid(item) for item in items)
-            for items in role_claims_by_cluster.values()
-        )
+    for k, dm in (
+        ("resource_claim_by_cluster_id", "claim"),
+        ("role_resource_claims_by_cluster_id", False),
+        ("role_resource_demands_by_cluster_id", True),
     ):
-        invalid.add("role_resource_claims_by_cluster_id")
-    role_demands_by_cluster = result.get("role_resource_demands_by_cluster_id")
-    if role_demands_by_cluster is not None and (
-        not isinstance(role_demands_by_cluster, dict)
-        or set(role_demands_by_cluster) - {str(cluster_id)}
-        or any(
-            not isinstance(items, list)
-            or any(not role_demand_valid(item) for item in items)
-            for items in role_demands_by_cluster.values()
-        )
-    ):
-        invalid.add("role_resource_demands_by_cluster_id")
-    if result.get("error") is not True and result.get("error_message"):
-        invalid.add("error_message")
+        if (val := result.get(k)) is None:
+            continue
+        ok = isinstance(val, dict) and not (set(val) - {cid})
+        if ok and dm == "claim":
+            ok = all(_ints(v, ("ram", "vram")) for v in val.values())
+        elif ok:
+            vs, rf = val.values(), _role_ok
+            ok = all(isinstance(v, list) and all(rf(i, dm) for i in v) for v in vs)
+        if not ok:
+            invalid.add(k)
     if invalid:
-        raise APIError(
-            "GPUStack returned incomplete or inconsistent evaluation fields.",
-            code="evaluation_response_invalid",
-            details={"fields": sorted(invalid)},
-        )
+        d = {"fields": sorted(invalid)}
+        raise _err("ev_inc", cls=_er.APIError, code="evaluation_response_invalid", **d)

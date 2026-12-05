@@ -1,428 +1,126 @@
-"""Thin CLI boundary for explicit rollout and runtime verification."""
+"""Rollout journal and runtime verification subcommands."""
 
 from __future__ import annotations
 
+import shlex
+import time
 from argparse import ArgumentParser, Namespace
-from typing import TYPE_CHECKING, Any
+from math import isfinite
+from pathlib import Path
+from typing import Any
 
-from ..core.control_input import (
-    register_apply_evidence,
-    register_dry_run_option,
-    register_output_path_flag,
-)
-from ._helpers import register_progress_option, resolve_symbol
+from . import _helpers as _h
 
-if TYPE_CHECKING:
-    from ..core.context import CLIContext
+_RG = "WaitProgress execute_rollout load_plan_and_receipt load_rollout_record verify_restoration"
+for _gn in _RG.split():
+    globals().setdefault(_gn, None)
 
-# Lazy-loaded module attributes preserved as patch targets for unit tests.
-WaitProgress: Any = None
-execute_rollout: Any = None
-load_plan_and_receipt: Any = None
-load_rollout_record: Any = None
-verify_restoration: Any = None
+_TREE = "+ runtime ;; Observe runtime evidence or verify it with authorized inference. ;; ;; req=N ;; sub=runtime_action:1 || ++ observe ;; Read current runtime evidence for a snapshot; sends no inference or mutation. ;; handle_observe_runtime || --snapshot-file -f ;; req=1 ;; Private 0600 configuration snapshot JSON file. || --timeout ;; t=float def=30.0 || @out --result-file ;; --output-file ;; result_file ;; Privately save this fresh instance-bound observation, including failures; existing files are never overwritten. || ++ verify ;; Verify effective runtime settings using effect-scoped generation evidence and one restricted smoke request. ;; handle_verify || @evid || @out --result-file ;; --output-file ;; result_file ;; Reserve a private JSON verification receipt; preserve failures too. || --rollout-file ;; ;; Completed replacement evidence; optional only for no-op or proven provenance-only effects. || --wait-timeout ;; t=float def=300.0 || --wait-interval ;; t=float def=2.0 || --smoke-timeout ;; t=float def=30.0 || --smoke-max-tokens ;; t=int def=32 || @mx || --api-key-file || --api-key-stdin ;; act=bool || @mx0 || @prog\n+ rollout ;; Plan, apply or observe a fixed-instance replacement journal. ;; ;; req=N ;; sub=rollout_action:1 || ++ plan ;; Review and save the fixed old instance set; performs no deletion. ;; handle_plan || @evid || @out --save-to ;; --output-file ;; save_to ;; Private rollout journal path; omitted writes a timestamped file under the state directory. || --plan-ttl ;; t=int def=1800 || --purpose ;; ch=update,recovery def=update ;; Recovery requires a restore receipt and baseline; it does not require healthy old instances. || --snapshot-file ;; dest=snapshot ;; Complete private source baseline file for --purpose recovery. || ++ status ;; Read the existing rollout journal and current state; no inference or deletion. ;; handle_status || --rollout-file -f ;; req=1 ;; Private 0600 rollout journal JSON file. || ++ apply ;; Replace only reviewed old instances; may interrupt service. Resume using the same file. ;; handle_apply ;; req=_apply_req || --rollout-file -f ;; req=1 ;; Private 0600 rollout journal JSON file. || --confirm --yes ;; dest=confirm act=bool ;; Confirm replacing the reviewed old instances (--yes is accepted as an alias). || @dry || --allow-downtime ;; act=bool || --observation-only ;; act=bool ;; Continue the journal only if no deletion remains pending; never send inference or a new deletion. || --wait-timeout ;; t=float def=600.0 || --wait-interval ;; t=float def=2.0 || --smoke-timeout ;; t=float def=30.0 ;; Maximum preflight inference time in seconds, also limited by --wait-timeout. || @mx || --api-key-file || --api-key-stdin ;; act=bool || @mx0 || @prog"
 
 
-def _key_options(parser: ArgumentParser) -> None:
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--api-key-file")
-    group.add_argument("--api-key-stdin", action="store_true")
+def _apply_req(a: Namespace) -> bool:
+    return not getattr(a, "dry_run", False)
 
 
-def _key(args: Namespace) -> str:
-    from ..inference.inference_smoke import load_inference_key
+def _key(a: Namespace) -> str:
+    fn = _h.imp("inference.inference_smoke").load_inference_key
+    return fn(use_stdin=a.api_key_stdin, key_file=a.api_key_file)[0]
 
-    return load_inference_key(
-        use_stdin=args.api_key_stdin,
-        key_file=args.api_key_file,
-    )[0]
+
+def _sym(name: str, mod: str) -> Any:
+    return _h.resolve_symbol(globals()[name], f"..{mod}", name)
 
 
 def register(children: Any, *, parents: tuple[ArgumentParser, ...]) -> None:
-    runtime = children.add_parser(
-        "runtime",
-        help="Observe runtime evidence or verify it with authorized inference.",
-        parents=list(parents),
-    ).add_subparsers(dest="runtime_action", required=True)
-    rollout = children.add_parser(
-        "rollout",
-        help="Plan, apply or observe a fixed-instance replacement journal.",
-        parents=list(parents),
-    ).add_subparsers(dest="rollout_action", required=True)
-    observe = runtime.add_parser(
-        "observe",
-        parents=list(parents),
-        help="Read current runtime evidence for a snapshot; sends no inference or mutation.",
-    )
-    observe.add_argument(
-        "--snapshot-file",
-        "-f",
-        required=True,
-        help="Private 0600 configuration snapshot JSON file.",
-    )
-    observe.add_argument("--timeout", type=float, default=30.0)
-    register_output_path_flag(
-        observe,
-        primary="--result-file",
-        aliases=("--output-file",),
-        dest="result_file",
-        help="Privately save this fresh instance-bound observation, including failures; existing files are never overwritten.",
-    )
-    observe.set_defaults(
-        handler=handle_observe_runtime,
-        requires_settings=True,
-    )
-    plan = rollout.add_parser(
-        "plan",
-        parents=list(parents),
-        help="Review and save the fixed old instance set; performs no deletion.",
-    )
-    register_apply_evidence(plan)
-    register_output_path_flag(
-        plan,
-        primary="--save-to",
-        aliases=("--output-file",),
-        dest="save_to",
-        help="Private rollout journal path; omitted writes a timestamped file under the state directory.",
-    )
-    plan.add_argument("--plan-ttl", type=int, default=1800)
-    plan.add_argument(
-        "--purpose",
-        choices=("update", "recovery"),
-        default="update",
-        help="Recovery requires a restore receipt and baseline; it does not require healthy old instances.",
-    )
-    plan.add_argument(
-        "--snapshot-file",
-        dest="snapshot",
-        help="Complete private source baseline file for --purpose recovery.",
-    )
-    plan.set_defaults(handler=handle_plan, requires_settings=True)
-    status = rollout.add_parser(
-        "status",
-        help="Read the existing rollout journal and current state; no inference or deletion.",
-        parents=list(parents),
-    )
-    status.add_argument(
-        "--rollout-file",
-        "-f",
-        required=True,
-        help="Private 0600 rollout journal JSON file.",
-    )
-    status.set_defaults(handler=handle_status, requires_settings=True)
-    apply = rollout.add_parser(
-        "apply",
-        parents=list(parents),
-        help="Replace only reviewed old instances; may interrupt service. Resume using the same file.",
-    )
-    apply.add_argument(
-        "--rollout-file",
-        "-f",
-        required=True,
-        help="Private 0600 rollout journal JSON file.",
-    )
-    apply.add_argument(
-        "--confirm",
-        "--yes",
-        dest="confirm",
-        action="store_true",
-        help="Confirm replacing the reviewed old instances (--yes is accepted as an alias).",
-    )
-    register_dry_run_option(apply)
-    apply.add_argument("--allow-downtime", action="store_true")
-    apply.add_argument(
-        "--observation-only",
-        action="store_true",
-        help="Continue the journal only if no deletion remains pending; never send inference or a new deletion.",
-    )
-    apply.add_argument("--wait-timeout", type=float, default=600.0)
-    apply.add_argument("--wait-interval", type=float, default=2.0)
-    apply.add_argument(
-        "--smoke-timeout",
-        type=float,
-        default=30.0,
-        help="Maximum preflight inference time in seconds, also limited by --wait-timeout.",
-    )
-    _key_options(apply)
-    register_progress_option(apply)
-    apply.set_defaults(
-        handler=handle_apply,
-        requires_settings=lambda a: not getattr(a, "dry_run", False),
-    )
-    verify = runtime.add_parser(
-        "verify",
-        parents=list(parents),
-        help="Verify effective runtime settings using effect-scoped generation evidence and one restricted smoke request.",
-    )
-    register_apply_evidence(verify)
-    register_output_path_flag(
-        verify,
-        primary="--result-file",
-        aliases=("--output-file",),
-        dest="result_file",
-        help="Reserve a private JSON verification receipt; preserve failures too.",
-    )
-    verify.add_argument(
-        "--rollout-file",
-        help="Completed replacement evidence; optional only for no-op or proven provenance-only effects.",
-    )
-    verify.add_argument("--wait-timeout", type=float, default=300.0)
-    verify.add_argument("--wait-interval", type=float, default=2.0)
-    verify.add_argument("--smoke-timeout", type=float, default=30.0)
-    verify.add_argument("--smoke-max-tokens", type=int, default=32)
-    _key_options(verify)
-    register_progress_option(verify)
-    verify.set_defaults(
-        handler=handle_verify,
-        requires_settings=True,
-    )
+    _h.reg_tree(children, _TREE, globals(), parents=parents)
 
 
-def handle_observe_runtime(args: Namespace, context: CLIContext) -> dict:
-    import time
-    from math import isfinite
+def handle_observe_runtime(a: Namespace, ctx: Any) -> dict[str, Any]:
+    if not isfinite(a.timeout) or not 0.01 <= a.timeout <= 3600:
+        m = "Runtime observation timeout must be finite and between 0.01 and 3600 seconds."
+        _h.fail("V", m)
+    rec = _h.imp("runtime.operation_records")
+    snap = rec.load_verification_record(a.snapshot_file, require_private=True)
+    _h.imp("models.configuration_snapshot").validate_snapshot(snap)
 
-    from ..core.errors import ValidationError
-    from ..models.configuration_snapshot import validate_snapshot
-    from ..output import render_success
-    from ..runtime.operation_records import (
-        load_verification_record,
-        private_result_file,
-        write_operation_result,
-    )
-    from ..runtime.runtime_observation import observe_current_runtime
+    def _run() -> dict[str, Any]:
+        re = _h.imp("runtime.runtime_evidence")
+        rev, ident = snap["configuration_revision"], snap["identity"]
+        dl = time.monotonic() + a.timeout
+        kw = {"identity": ident, "revision": rev, "deadline": dl}
+        ev = re.observe_current_runtime(_h.client_of(ctx), **kw)
+        d = {"runtime_configuration": ev, "identity": ident, "remote_write": False}
+        d["configuration_revision"], d["inference_request_count"] = rev, 0
+        m = "Current runtime observed; no inference or deployment mutation performed."
+        return _h.ok(m, d)
 
-    if not isfinite(args.timeout) or not 0.01 <= args.timeout <= 3600:
-        raise ValidationError(
-            "Runtime observation timeout must be finite and between 0.01 and 3600 seconds."
-        )
-    snapshot = load_verification_record(args.snapshot_file, require_private=True)
-    validate_snapshot(snapshot)
-    with private_result_file(getattr(args, "result_file", None)) as stream:
-        evidence = observe_current_runtime(
-            context.client_builder(context.settings),
-            identity=snapshot["identity"],
-            revision=snapshot["configuration_revision"],
-            deadline=time.monotonic() + args.timeout,
-        )
-        result = render_success(
-            summary="Current runtime observed; no inference or deployment mutation performed.",
-            data={
-                "runtime_configuration": evidence,
-                "identity": snapshot["identity"],
-                "configuration_revision": snapshot["configuration_revision"],
-                "remote_write": False,
-                "inference_request_count": 0,
-            },
-        )
-        write_operation_result(stream, result)
-        return result
+    return _h.with_res(getattr(a, "result_file", None), _run)
 
 
-def handle_plan(args: Namespace, context: CLIContext) -> dict:
-    import shlex
-    from pathlib import Path
-
-    from ..core.config import resolve_state_path
-    from ..output import render_success
-    from ..runtime.instance_rollout import prepare_rollout
-
-    load_pair = resolve_symbol(
-        load_plan_and_receipt,
-        "..runtime.operation_records",
-        "load_plan_and_receipt",
-    )
-    plan, receipt = load_pair(
-        args.plan_file,
-        args.apply_result_file,
-        linked_receipt_file=args.receipt_file,
-    )
-    saved = resolve_state_path(args.save_to, category="plans", stem="rollout-plan")
-    snapshot_path = args.snapshot
-    if (
-        args.purpose == "recovery"
-        and snapshot_path is None
-        and args.receipt_file is not None
-    ):
-        restoration = plan.get("restore")
-        recorded = (
-            restoration.get("snapshot_file") if isinstance(restoration, dict) else None
-        )
-        if isinstance(recorded, str) and Path(recorded).is_absolute():
-            snapshot_path = recorded
-    result = prepare_rollout(
-        context.client_builder(context.settings),
-        plan=plan,
-        applied_result=receipt,
-        path=saved,
-        ttl_seconds=args.plan_ttl,
-        purpose=args.purpose,
-        snapshot_path=snapshot_path,
-    )
-    saved_journal = str(result["rollout_file"])
-    return render_success(
-        summary="Rollout planned; inspect old instances and all affected routes before confirmation.",
-        data=result,
-        meta={
-            "suggested_commands": [
-                f"gpustackctl models rollout apply -f {shlex.quote(saved_journal)} --confirm"
-            ]
-        },
-    )
+def handle_plan(a: Namespace, ctx: Any) -> dict[str, Any]:
+    lp = _sym("load_plan_and_receipt", "runtime.operation_records")
+    rf = a.receipt_file
+    plan, rcpt = lp(a.plan_file, a.apply_result_file, linked_receipt_file=rf)
+    saved, sp = _h.state_path(a.save_to, "plans", "rollout-plan"), a.snapshot
+    need = a.purpose == "recovery" and sp is None and rf is not None
+    rest = plan.get("restore") if need else None
+    if isinstance(rest, dict) and isinstance(rec := rest.get("snapshot_file"), str):
+        sp = rec if Path(rec).is_absolute() else sp
+    kw = {"plan": plan, "applied_result": rcpt, "path": saved}
+    kw |= {"ttl_seconds": a.plan_ttl, "purpose": a.purpose, "snapshot_path": sp}
+    res = _h.imp("runtime.instance_rollout").prepare_rollout(_h.client_of(ctx), **kw)
+    cmd = f"gpustackctl models rollout apply -f {shlex.quote(str(res['rollout_file']))} --confirm"
+    m = "Rollout planned; inspect old instances and all affected routes before confirmation."
+    return _h.ok(m, res, meta={"suggested_commands": [cmd]})
 
 
-def handle_status(args: Namespace, context: CLIContext) -> dict:
-    from ..output import render_success
-    from ..runtime.instance_rollout import inspect_rollout
-
-    result = inspect_rollout(
-        context.client_builder(context.settings), args.rollout_file
-    )
-    return render_success(
-        summary="Rollout state observed; no inference or deletion performed.",
-        data=result,
-    )
+def handle_status(a: Namespace, ctx: Any) -> dict[str, Any]:
+    ir = _h.imp("runtime.instance_rollout").inspect_rollout
+    res = ir(_h.client_of(ctx), a.rollout_file)
+    return _h.ok("Rollout state observed; no inference or deletion performed.", res)
 
 
-def handle_apply(args: Namespace, context: CLIContext) -> dict:
-    from ..core.context import environment_identity
-    from ..core.control_input import build_dry_run_preview
-    from ..core.errors import UserActionRequiredError, ValidationError
-    from ..output import render_success
-    from ..runtime.rollout_store import observation_only
-
-    load_rollout = resolve_symbol(
-        load_rollout_record, "..runtime.rollout_store", "load_rollout_record"
-    )
-    if getattr(args, "dry_run", False):
-        record = load_rollout(args.rollout_file)
-        pending_ids = [
-            int(item_id)
-            for item_id, status in (record.get("deletions") or {}).items()
-            if status == "pending"
-        ]
-        return render_success(
-            summary="Dry-run preview for models rollout apply; no instances were deleted.",
-            data=build_dry_run_preview(
-                operation="models rollout apply",
-                method="DELETE",
-                path="/v2/model-instances/{id}",
-                payload={
-                    "rollout_file": args.rollout_file,
-                    "deletions": pending_ids,
-                    "allow_downtime": bool(getattr(args, "allow_downtime", False)),
-                    "observation_only": bool(getattr(args, "observation_only", False)),
-                },
-                details={
-                    "rollout_file": args.rollout_file,
-                    "phase": record.get("phase"),
-                    "planned_deletions": pending_ids,
-                },
-            ),
-        )
-    if not args.confirm:
-        raise UserActionRequiredError(
-            "Rollout apply requires --confirm (or --yes); inspect models rollout status first."
-        )
-    execute_fn = resolve_symbol(
-        execute_rollout, "..runtime.instance_rollout", "execute_rollout"
-    )
-    wait_progress_cls = resolve_symbol(
-        WaitProgress, "..models.observation_output", "WaitProgress"
-    )
-    record = load_rollout(args.rollout_file)
-    recovery = record["spec"].get("purpose", "update") == "recovery"
-    if recovery and (args.api_key_file or args.api_key_stdin):
-        raise ValidationError(
-            "Recovery uses management credentials. Supply the inference key to restore-verify after repair."
-        )
-    key = "" if recovery or observation_only(record) else _key(args)
-    with wait_progress_cls(
-        args.progress,
-        pretty=context.pretty,
-        identity=environment_identity(context.settings),
-        label="rollout",
-    ) as progress:
-        result = execute_fn(
-            context.client_builder(context.settings),
-            path=args.rollout_file,
-            confirmed=args.confirm,
-            allow_downtime=args.allow_downtime,
-            inference_api_key=key,
-            require_observation_only=args.observation_only,
-            timeout_seconds=args.wait_timeout,
-            interval_seconds=args.wait_interval,
-            smoke_timeout_seconds=args.smoke_timeout,
-            progress_callback=progress,
-        )
-    return render_success(
-        summary="Rollout state observed; instance replacement is separate from runtime verification.",
-        data=result,
-    )
+def handle_apply(a: Namespace, ctx: Any) -> dict[str, Any]:
+    rec_m = _h.imp("runtime.operation_records")
+    lro = _sym("load_rollout_record", "runtime.operation_records")
+    if getattr(a, "dry_run", False):
+        rec = lro(a.rollout_file)
+        ds = (rec.get("deletions") or {}).items()
+        pids = [int(k) for k, v in ds if v == "pending"]
+        pl = {"rollout_file": a.rollout_file, "deletions": pids}
+        pl["allow_downtime"] = bool(getattr(a, "allow_downtime", False))
+        pl["observation_only"] = bool(getattr(a, "observation_only", False))
+        det = {"rollout_file": a.rollout_file, "phase": rec.get("phase")}
+        det["planned_deletions"] = pids
+        m = "Dry-run preview for models rollout apply; no instances were deleted."
+        path = "/v2/model-instances/{id}"
+        return _h.dry_ok(m, "models rollout apply", "DELETE", path, pl, det)
+    if not a.confirm:
+        m = "Rollout apply requires --confirm (or --yes); inspect models rollout status first."
+        _h.fail("U", m)
+    ex = _sym("execute_rollout", "runtime.instance_rollout")
+    wp, rec = _sym("WaitProgress", "models.model_observation"), lro(a.rollout_file)
+    recov = rec["spec"].get("purpose", "update") == "recovery"
+    if recov and (a.api_key_file or a.api_key_stdin):
+        m = "Recovery uses management credentials. Supply the inference key to restore-verify after repair."
+        _h.fail("V", m)
+    key = "" if recov or rec_m.observation_only(rec) else _key(a)
+    ident = _h.imp("core.context").environment_identity(ctx.settings)
+    with wp(a.progress, pretty=ctx.pretty, identity=ident, label="rollout") as prog:
+        fs = "allow_downtime observation_only:require_observation_only wait_timeout:timeout_seconds wait_interval:interval_seconds smoke_timeout:smoke_timeout_seconds"
+        kw = {"path": a.rollout_file, "confirmed": a.confirm}
+        kw |= {"inference_api_key": key, "progress_callback": prog} | _h.pick(a, fs)
+        res = ex(_h.client_of(ctx), **kw)
+    m = "Rollout state observed; instance replacement is separate from runtime verification."
+    return _h.ok(m, res)
 
 
-def handle_verify(args: Namespace, context: CLIContext) -> dict:
-    from ..core.context import environment_identity
-    from ..core.errors import CLIError, UserActionRequiredError
-    from ..output import render_success
-    from ..runtime.operation_records import private_result_file, write_operation_result
-
-    load_pair = resolve_symbol(
-        load_plan_and_receipt,
-        "..runtime.operation_records",
-        "load_plan_and_receipt",
-    )
-    verify_fn = resolve_symbol(
-        verify_restoration,
-        "..models.restoration_verification",
-        "verify_restoration",
-    )
-    wait_progress_cls = resolve_symbol(
-        WaitProgress, "..models.observation_output", "WaitProgress"
-    )
-    with private_result_file(args.result_file) as stream:
-        plan, receipt = load_pair(
-            args.plan_file,
-            args.apply_result_file,
-            linked_receipt_file=args.receipt_file,
-        )
-        key = _key(args)
-        try:
-            with wait_progress_cls(
-                args.progress,
-                pretty=context.pretty,
-                identity=environment_identity(context.settings),
-                label="verify",
-            ) as progress:
-                result, warnings = verify_fn(
-                    context.client_builder(context.settings),
-                    plan=plan,
-                    applied_result=receipt,
-                    management_base_url=context.settings.gpustack_url or "",
-                    inference_api_key=key,
-                    rollout_file=args.rollout_file,
-                    allow_model_change=True,
-                    wait_timeout_seconds=args.wait_timeout,
-                    wait_interval_seconds=args.wait_interval,
-                    smoke_timeout_seconds=args.smoke_timeout,
-                    smoke_max_tokens=args.smoke_max_tokens,
-                    progress_callback=progress,
-                )
-        except KeyboardInterrupt:
-            raise UserActionRequiredError(
-                "Runtime verification interrupted; no deployment write performed.",
-                details={
-                    "reason": "runtime_verification_interrupted",
-                    "remote_write": False,
-                },
-            ) from None
-        except CLIError as exc:
-            exc.details.setdefault("remote_write", False)
-            raise
-        payload = render_success(
-            summary="Runtime verification passed for the supported configuration effects and fresh inference.",
-            data=result,
-            warnings=warnings,
-        )
-        write_operation_result(stream, payload)
-        return payload
+def handle_verify(a: Namespace, ctx: Any) -> dict[str, Any]:
+    lp = _sym("load_plan_and_receipt", "runtime.operation_records")
+    vf = _sym("verify_restoration", "models.restoration_verification")
+    wp = _sym("WaitProgress", "models.model_observation")
+    im = "Runtime verification interrupted; no deployment write performed."
+    m = "Runtime verification passed for the supported configuration effects and fresh inference."
+    kw = {"lp": lp, "vf": vf, "wp": wp, "key": lambda: _key(a), "lbl": "verify"}
+    kw |= {"irq": ("runtime_verification_interrupted", im), "allow_chg": True}
+    return _h.run_verify(a, ctx, **kw, ok_msg=m)

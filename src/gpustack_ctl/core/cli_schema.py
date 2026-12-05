@@ -5,146 +5,83 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+from contextlib import suppress
 from typing import Any
 
 from .api_surface import CLI_WRITE_RESTRICTIONS
 from .control_input import positive_id, positive_int
 
 SCHEMA_DRAFT_URL = "https://json-schema.org/draft/2020-12/schema"
-
-GLOBAL_OPTION_DESTS: frozenset[str] = frozenset(
-    {
-        "output",
-        "pretty",
-        "wide",
-        "compact",
-        "no_input",
-        "debug",
-        "jq",
-        "profile",
-        "organization_id",
-    }
-)
-
-_LOCAL_READ_COMMANDS: frozenset[str] = frozenset(
-    {"completion", "config get", "config list", "models snapshot show"}
-)
-_LOCAL_WRITE_COMMANDS: frozenset[str] = frozenset(
-    {"configure", "config use", "config clear-key", "config delete"}
-)
-_EVALUATION_COMMANDS: frozenset[str] = frozenset({"deploy evaluate"})
-_INFERENCE_COMMANDS: frozenset[str] = frozenset(
-    {
-        "models smoke",
-        "models benchmark",
-        "models runtime verify",
-        "models restore-verify",
-    }
-)
-_MIXED_COMMANDS: frozenset[str] = frozenset(
-    {"deploy", "deploy plan", "models rollout apply"}
-)
-
+_GD = "output pretty wide compact no_input debug jq profile organization_id"
+GLOBAL_OPTION_DESTS = frozenset(_GD.split())
+_EF_RAW = "local=completion|config get|config list|models snapshot show;local_write=configure|config use|config clear-key|config delete;evaluation=deploy evaluate;inference=models smoke|models benchmark|models runtime verify|models restore-verify;mixed=deploy|deploy plan|models rollout apply"
+_EFFECTS = {
+    k: frozenset(v.split("|")) for it in _EF_RAW.split(";") for k, v in (it.split("="),)
+}
 _OMIT = object()
 
 
-def _safe_json_default(value: Any) -> Any:
-    if value is argparse.SUPPRESS:
+def _safe_default(val: Any) -> Any:
+    if val is argparse.SUPPRESS:
         return _OMIT
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, (list, dict)):
-        try:
-            json.dumps(value)
-        except (TypeError, ValueError):
-            return _OMIT
-        return value
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, (list, dict)):
+        with suppress(TypeError, ValueError):
+            json.dumps(val)
+            return val
     return _OMIT
 
 
-def _scalar_type_schema(action: argparse.Action) -> dict[str, Any]:
-    if action.type in (positive_id, positive_int):
+def _scalar_schema(act: argparse.Action) -> dict[str, Any]:
+    t = act.type
+    if t in (positive_id, positive_int):
         return {"type": "integer", "minimum": 1}
-    if action.type is int:
-        return {"type": "integer"}
-    if action.type is float:
-        return {"type": "number"}
-    if getattr(action.type, "__name__", "") == "_positive_seconds":
+    if t in (int, float):
+        return {"type": "integer" if t is int else "number"}
+    if getattr(t, "__name__", "") == "_positive_seconds":
         return {"type": "number", "exclusiveMinimum": 0}
     return {"type": "string"}
 
 
-def _schema_for_action_group(
-    actions: list[argparse.Action],
-    *,
-    help_text: str | None,
-    default_value: Any,
-) -> tuple[str, dict[str, Any], list[Any] | None]:
-    primary = next((a for a in actions if a.option_strings), actions[0])
-    choices: list[Any] | None = None
-    for candidate in actions:
-        if candidate.choices:
-            choices = [
+def _group_schema(acts: list[Any], htxt: str | None, dval: Any) -> Any:
+    pri = next((a for a in acts if a.option_strings), acts[0])
+    ch = None
+    for a in acts:
+        if a.choices:
+            ch = [
                 c if isinstance(c, (bool, int, float, str)) else str(c)
-                for c in candidate.choices
+                for c in a.choices
             ]
             break
-
-    is_bool = any(
-        isinstance(a, (argparse._StoreTrueAction, argparse._StoreFalseAction))
-        for a in actions
-    )
-    if is_bool:
-        arg_type = "boolean"
-        prop: dict[str, Any] = {"type": "boolean"}
-    elif any(isinstance(a, argparse._CountAction) for a in actions):
-        arg_type = "integer"
-        prop = {"type": "integer", "minimum": 0}
+    ba = (argparse._StoreTrueAction, argparse._StoreFalseAction)
+    if any(isinstance(a, ba) for a in acts):
+        at, pr = "boolean", {"type": "boolean"}
+    elif any(isinstance(a, argparse._CountAction) for a in acts):
+        at, pr = "integer", {"type": "integer", "minimum": 0}
     else:
-        item_action = next(
-            (a for a in actions if a.type is not None),
-            primary,
-        )
-        scalar = _scalar_type_schema(item_action)
-        if choices is not None:
-            scalar["enum"] = choices
-        nargs = primary.nargs
-        is_array = any(isinstance(a, argparse._AppendAction) for a in actions) or (
-            nargs in {"+", "*"} or (isinstance(nargs, int) and nargs > 1)
-        )
-        if is_array:
-            arg_type = "array"
-            prop = {"type": "array", "items": scalar}
-            if nargs == "+":
-                prop["minItems"] = 1
-            elif isinstance(nargs, int) and nargs > 1:
-                prop["minItems"] = nargs
-                prop["maxItems"] = nargs
+        sc = _scalar_schema(next((a for a in acts if a.type is not None), pri))
+        if ch is not None:
+            sc["enum"] = ch
+        na = pri.nargs
+        app = any(isinstance(a, argparse._AppendAction) for a in acts)
+        if app or na in {"+", "*"} or (isinstance(na, int) and na > 1):
+            at, pr = "array", {"type": "array", "items": sc}
+            if na == "+":
+                pr["minItems"] = 1
+            elif isinstance(na, int) and na > 1:
+                pr["minItems"] = pr["maxItems"] = na
         else:
-            arg_type = str(scalar["type"])
-            prop = scalar
-
-    if help_text:
-        prop["description"] = help_text
-    if default_value is not _OMIT and default_value is not None:
-        prop["default"] = default_value
-    return arg_type, prop, choices
-
-
-def _group_index_map(
-    parser: argparse.ArgumentParser,
-) -> tuple[dict[int, int], dict[int, bool]]:
-    action_to_group: dict[int, int] = {}
-    group_required: dict[int, bool] = {}
-    for index, group in enumerate(parser._mutually_exclusive_groups):
-        group_required[index] = bool(group.required)
-        for member in group._group_actions:
-            action_to_group[id(member)] = index
-    return action_to_group, group_required
+            at, pr = str(sc["type"]), sc
+    if htxt:
+        pr["description"] = htxt
+    if dval is not _OMIT and dval is not None:
+        pr["default"] = dval
+    return at, pr, ch
 
 
 def extract_parser_schema(
-    parser: argparse.ArgumentParser,
+    parser: Any,
     *,
     include_dests: frozenset[str] | None = None,
     exclude_dests: frozenset[str] = frozenset(),
@@ -152,196 +89,100 @@ def extract_parser_schema(
     include_schema_url: bool = True,
 ) -> dict[str, Any]:
     """Extract a Draft 2020-12 JSON Schema and structured option metadata."""
+    mgs = parser._mutually_exclusive_groups
+    a2g = {id(m): i for i, g in enumerate(mgs) for m in g._group_actions}
+    greq = {i: bool(g.required) for i, g in enumerate(mgs)}
+    grp: dict[str, list[argparse.Action]] = {}
+    dbg: dict[int, set[str]] = {}
+    skip = (argparse._HelpAction, argparse._VersionAction, argparse._SubParsersAction)
+    for a in parser._actions:
+        inc = include_dests is None or a.dest in include_dests
+        ok = not isinstance(a, skip) and a.help is not argparse.SUPPRESS
+        if ok and inc and a.dest not in exclude_dests:
+            grp.setdefault(a.dest, []).append(a)
+            if (gid := a2g.get(id(a))) is not None:
+                dbg.setdefault(gid, set()).add(a.dest)
 
-    grouped_actions: dict[str, list[argparse.Action]] = {}
-    for action in parser._actions:
-        if isinstance(
-            action,
-            (argparse._HelpAction, argparse._VersionAction, argparse._SubParsersAction),
-        ):
-            continue
-        if action.help is argparse.SUPPRESS:
-            continue
-        if include_dests is not None and action.dest not in include_dests:
-            continue
-        if action.dest in exclude_dests:
-            continue
-        grouped_actions.setdefault(action.dest, []).append(action)
-
-    action_to_group, group_required = _group_index_map(parser)
-    dests_by_group: dict[int, set[str]] = {}
-    for dest, actions in grouped_actions.items():
-        for action in actions:
-            group_idx = action_to_group.get(id(action))
-            if group_idx is not None:
-                dests_by_group.setdefault(group_idx, set()).add(dest)
-
-    properties: dict[str, dict[str, Any]] = {}
-    required: list[str] = []
-    options: list[dict[str, Any]] = []
-    compact_flags: dict[str, list[str]] = {}
-    mx_groups: dict[int, list[str]] = {}
-
-    for dest, actions in grouped_actions.items():
-        flags = [flag for action in actions for flag in action.option_strings]
-        positional = any(not action.option_strings for action in actions)
-        help_text = next(
-            (
-                " ".join(action.help.split())
-                for action in actions
-                if isinstance(action.help, str) and action.help.strip()
-            ),
-            None,
+    props: dict[str, dict[str, Any]] = {}
+    req, opts, cflags, mxg = [], [], {}, {}
+    for d, acts in grp.items():
+        fl = [f for a in acts for f in a.option_strings]
+        pos = any(not a.option_strings for a in acts)
+        ht = None
+        for a in acts:
+            if isinstance(a.help, str) and a.help.strip():
+                ht = " ".join(a.help.split())
+                break
+        cands = [c for a in acts if (c := _safe_default(a.default)) is not _OMIT]
+        dv = next((c for c in cands if c is not None), cands[0] if cands else _OMIT)
+        gids = sorted({a2g[id(a)] for a in acts if id(a) in a2g})
+        gid = gids[0] if len(gids) == 1 else None
+        is_r = any(bool(a.required) for a in acts) or (
+            gid is not None and greq.get(gid, False) and len(dbg.get(gid, set())) == 1
         )
-        default_value: Any = _OMIT
-        for action in actions:
-            candidate = _safe_json_default(action.default)
-            if candidate is not _OMIT:
-                default_value = candidate
-                if candidate is not None:
-                    break
+        if gid is not None:
+            mxg.setdefault(gid, []).append(d)
+        at, pr, ch = _group_schema(acts, None if compact else ht, dv)
+        props[d] = pr
+        if is_r:
+            req.append(d)
+        if not compact:
+            na = next((a.nargs for a in acts if a.nargs is not None), None)
+            opt: dict[str, Any] = {"name": d, "flags": fl, "positional": pos}
+            opt["required"], opt["type"] = is_r, at
+            ex = (("choices", ch), ("nargs", na), ("mutually_exclusive_group", gid))
+            opt.update((k, v) for k, v in ex if v is not None)
+            if dv is not _OMIT:
+                opt["default"] = dv
+            if ht:
+                opt["help"] = ht
+            opts.append(opt)
+        elif pos:
+            cflags[d] = ["<positional>", *fl]
+        elif fl != [f"--{d.replace('_', '-')}"]:
+            cflags[d] = fl
 
-        group_ids = sorted(
-            {
-                action_to_group[id(action)]
-                for action in actions
-                if id(action) in action_to_group
-            }
-        )
-        group_id = group_ids[0] if len(group_ids) == 1 else None
-        is_required = any(bool(action.required) for action in actions) or (
-            group_id is not None
-            and group_required.get(group_id, False)
-            and len(dests_by_group.get(group_id, set())) == 1
-        )
-        if group_id is not None:
-            mx_groups.setdefault(group_id, []).append(dest)
-
-        arg_type, prop, choices = _schema_for_action_group(
-            actions,
-            help_text=None if compact else help_text,
-            default_value=default_value,
-        )
-        properties[dest] = prop
-        if is_required:
-            required.append(dest)
-
-        if compact:
-            default_flag = f"--{dest.replace('_', '-')}"
-            if positional:
-                compact_flags[dest] = ["<positional>", *flags]
-            elif flags != [default_flag]:
-                compact_flags[dest] = flags
-        else:
-            nargs = next(
-                (action.nargs for action in actions if action.nargs is not None),
-                None,
-            )
-            option_entry: dict[str, Any] = {
-                "name": dest,
-                "flags": flags,
-                "positional": positional,
-                "required": is_required,
-                "type": arg_type,
-            }
-            if choices is not None:
-                option_entry["choices"] = choices
-            if default_value is not _OMIT:
-                option_entry["default"] = default_value
-            if nargs is not None:
-                option_entry["nargs"] = nargs
-            if group_id is not None:
-                option_entry["mutually_exclusive_group"] = group_id
-            if help_text:
-                option_entry["help"] = help_text
-            options.append(option_entry)
-
-    arguments_schema: dict[str, Any] = {}
-    if include_schema_url:
-        arguments_schema["$schema"] = SCHEMA_DRAFT_URL
-    arguments_schema["type"] = "object"
-    arguments_schema["properties"] = properties
-    if required or not compact:
-        arguments_schema["required"] = required
-    arguments_schema["additionalProperties"] = False
-
-    result: dict[str, Any] = {"arguments_schema": arguments_schema}
-    if compact:
-        if compact_flags:
-            result["flags"] = compact_flags
-    else:
-        result["options"] = options
-    multi_dest_groups = [
-        {
-            "group": group_id,
-            "required": group_required.get(group_id, False),
-            "arguments": dests,
-        }
-        for group_id, dests in sorted(mx_groups.items())
-        if len(dests) > 1
-    ]
-    if multi_dest_groups:
-        result["mutually_exclusive_groups"] = multi_dest_groups
-    return result
+    sch: dict[str, Any] = {"$schema": SCHEMA_DRAFT_URL} if include_schema_url else {}
+    sch.update({"type": "object", "properties": props})
+    if req or not compact:
+        sch["required"] = req
+    sch["additionalProperties"] = False
+    res: dict[str, Any] = {"arguments_schema": sch}
+    if compact and cflags:
+        res["flags"] = cflags
+    elif not compact:
+        res["options"] = opts
+    if multi := [
+        {"group": g, "required": greq.get(g, False), "arguments": ds}
+        for g, ds in sorted(mxg.items())
+        if len(ds) > 1
+    ]:
+        res["mutually_exclusive_groups"] = multi
+    return res
 
 
-def classify_side_effect(
-    command: str, parser: argparse.ArgumentParser
-) -> dict[str, Any]:
+def classify_side_effect(command: str, parser: Any) -> dict[str, Any]:
     """Return side-effect, confirmation, and settings metadata for one leaf parser."""
-
-    has_yes = parser.get_default("confirmation") == "yes" or command == "deploy"
-    has_confirm = "--confirm" in parser._option_string_actions
-    if has_yes:
-        confirmation = "yes"
-    elif has_confirm:
-        confirmation = "confirm"
+    if parser.get_default("confirmation") == "yes" or command == "deploy":
+        conf = "yes"
     else:
-        confirmation = "none"
-
-    if command in _LOCAL_READ_COMMANDS:
-        effect = "local"
-    elif command in _LOCAL_WRITE_COMMANDS:
-        effect = "local_write"
-    elif command in _EVALUATION_COMMANDS:
-        effect = "evaluation"
-    elif command in _INFERENCE_COMMANDS:
-        effect = "inference"
-    elif command in _MIXED_COMMANDS:
-        effect = "mixed"
-    elif confirmation in {"yes", "confirm"}:
-        effect = "write"
-    else:
-        effect = "read"
-
-    requires_setting_default = parser.get_default("requires_settings")
-    if callable(requires_setting_default):
-        requires_settings: bool | str = "conditional"
-    else:
-        requires_settings = bool(requires_setting_default)
-
-    return {
-        "effect": effect,
-        "confirmation": confirmation,
-        "requires_settings": requires_settings,
-    }
+        conf = "confirm" if "--confirm" in parser._option_string_actions else "none"
+    dflt = "write" if conf in {"yes", "confirm"} else "read"
+    eff = next((n for n, cmds in _EFFECTS.items() if command in cmds), dflt)
+    rd = parser.get_default("requires_settings")
+    rs = "conditional" if callable(rd) else bool(rd)
+    return {"effect": eff, "confirmation": conf, "requires_settings": rs}
 
 
 def suggest_commands(unknown: str, registered: list[str]) -> list[str]:
-    """Suggest close or matching registered commands without guessing execution."""
+    """Suggest matching registered commands without guessing execution."""
+    pfx = "gpustackctl capabilities --local --schema --command "
     matches = difflib.get_close_matches(unknown, registered, n=3, cutoff=0.5)
-    return [
-        f"gpustackctl capabilities --local --schema --command {json.dumps(m)}"
-        for m in matches
-    ]
-
-
-def _matches_command_filter(command: str, command_filter: str) -> bool:
-    return command == command_filter or command.startswith(f"{command_filter} ")
+    return [f"{pfx}{json.dumps(m)}" for m in matches]
 
 
 def build_local_command_entries(
-    root_parser: argparse.ArgumentParser,
+    root_parser: Any,
     *,
     iter_parsers_fn: Any,
     include_schema: bool = False,
@@ -349,61 +190,35 @@ def build_local_command_entries(
     full_schema: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[str]]:
     """Build local command capability entries and optional global options schema."""
-
-    registered_paths: list[tuple[str, argparse.ArgumentParser]] = []
-    for parser, path in iter_parsers_fn(root_parser):
-        if parser.get_default("handler") is None or not path:
-            continue
-        registered_paths.append((" ".join(path), parser))
-
-    all_commands = [cmd for cmd, _ in registered_paths]
-    matched_paths = (
-        [
-            (cmd, parser)
-            for cmd, parser in registered_paths
-            if _matches_command_filter(cmd, command_filter)
-        ]
-        if command_filter is not None
-        else registered_paths
-    )
-    if command_filter is not None and not matched_paths:
-        return [], None, all_commands
-
-    compact_schema = include_schema and not full_schema
-    entries: list[dict[str, Any]] = []
-    for command, parser in matched_paths:
-        description = (parser.description or "").split("\n", 1)[0]
-        entry: dict[str, Any] = {
-            "command": command,
-            "description": description,
-        }
-        if not compact_schema:
-            entry["help_command"] = f"gpustackctl {command} --help"
-        if command in CLI_WRITE_RESTRICTIONS:
-            entry["execution_restriction"] = {
-                "status": "blocked",
-                "reason": CLI_WRITE_RESTRICTIONS[command],
-            }
-        if include_schema or command_filter is not None:
-            entry["side_effect"] = classify_side_effect(command, parser)
+    reg = [
+        (" ".join(pa), p)
+        for p, pa in iter_parsers_fn(root_parser)
+        if pa and p.get_default("handler") is not None
+    ]
+    cmds = [c for c, _ in reg]
+    cf = command_filter
+    if cf is not None:
+        reg = [(c, p) for c, p in reg if c == cf or c.startswith(f"{cf} ")]
+        if not reg:
+            return [], None, cmds
+    cmp_ = include_schema and not full_schema
+    ents: list[dict[str, Any]] = []
+    for cmd, p in reg:
+        desc = (p.description or "").split("\n", 1)[0]
+        ent: dict[str, Any] = {"command": cmd, "description": desc}
+        if not cmp_:
+            ent["help_command"] = f"gpustackctl {cmd} --help"
+        if cmd in CLI_WRITE_RESTRICTIONS:
+            rsn = CLI_WRITE_RESTRICTIONS[cmd]
+            ent["execution_restriction"] = {"status": "blocked", "reason": rsn}
+        if include_schema or cf is not None:
+            ent["side_effect"] = classify_side_effect(cmd, p)
         if include_schema:
-            schema_info = extract_parser_schema(
-                parser,
-                exclude_dests=GLOBAL_OPTION_DESTS,
-                compact=compact_schema,
-                include_schema_url=not compact_schema,
-            )
-            entry.update(schema_info)
-        entries.append(entry)
-
-    global_options = (
-        extract_parser_schema(
-            root_parser,
-            include_dests=GLOBAL_OPTION_DESTS,
-            compact=compact_schema,
-            include_schema_url=True,
-        )
-        if include_schema
-        else None
-    )
-    return entries, global_options, all_commands
+            kw = {"exclude_dests": GLOBAL_OPTION_DESTS, "compact": cmp_}
+            ent.update(extract_parser_schema(p, **kw, include_schema_url=not cmp_))
+        ents.append(ent)
+    gopts = None
+    if include_schema:
+        kw = {"include_dests": GLOBAL_OPTION_DESTS, "compact": cmp_}
+        gopts = extract_parser_schema(root_parser, **kw, include_schema_url=True)
+    return ents, gopts, cmds

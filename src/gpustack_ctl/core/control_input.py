@@ -1,346 +1,237 @@
+"""Shared argparse registration and validation helpers for control commands."""
+
 from __future__ import annotations
 
 import argparse
 import re
-from collections.abc import Sequence
+from contextlib import suppress
 from typing import Any
 
+from . import redaction as _red
 from .errors import ArgumentError, UserActionRequiredError, ValidationError
-from .redaction import (
-    redact_sensitive_fields,
-    redact_url_credentials,
-    scrub_inline_secrets,
-)
 from .value_utils import strict_json_loads
 
 ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
+_SORT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+_DRY_H = "Preview observed before/after changes and preflight checks without sending a write; --yes/--confirm is not required."
+_CNF_H = "Confirm this explicit write (--confirm is accepted as an alias), including on a TTY; never bypasses authorization or safety checks."
+_CNF_E = "Writes require explicit --yes (or --confirm), including on a TTY; review the target and changes first."
+_RCPT_H = "Successful apply receipt with a source_plan_file reference; reads the original private plan."
+_ARCPT_H = (
+    "Successful apply receipt paired with --plan-file; cannot accompany --receipt-file."
+)
+
+
+def _pos(val: str, lbl: str) -> int:
+    n = 0
+    with suppress(ValueError):
+        n = int(val)
+    if n <= 0:
+        raise argparse.ArgumentTypeError(f"{lbl} must be a positive integer")
+    return n
 
 
 def positive_int(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("value must be a positive integer") from exc
-    if number <= 0:
-        raise argparse.ArgumentTypeError("value must be a positive integer")
-    return number
+    """Parse a positive integer CLI argument."""
+    return _pos(value, "value")
 
 
 def positive_id(value: str) -> int:
-    try:
-        return positive_int(value)
-    except argparse.ArgumentTypeError as exc:
-        raise argparse.ArgumentTypeError("id must be a positive integer") from exc
+    """Parse a positive integer resource ID argument."""
+    return _pos(value, "id")
+
+
+def _pos_or_flag(
+    p: Any, pos: str, fl: str, req: bool, meta: str, h: str, vt: Any = None
+) -> None:
+    sel = p.add_mutually_exclusive_group(required=req)
+    kw: dict[str, Any] = {"type": vt} if vt is not None else {}
+    sel.add_argument(
+        pos, nargs="?", default=argparse.SUPPRESS, metavar=meta, help=h, **kw
+    )
+    sel.add_argument(fl, **({"dest": pos, **kw} if vt is not None else {}))
 
 
 def register_resource_id(
-    parser: argparse.ArgumentParser, *, dest: str = "id", value_type: Any = positive_id
+    parser: Any, *, dest: str = "id", value_type: Any = positive_id
 ) -> None:
-    """Accept one exact ID, positionally or through the explicit flag."""
-    selector = parser.add_mutually_exclusive_group(required=True)
-    selector.add_argument(
-        dest,
-        nargs="?",
-        default=argparse.SUPPRESS,
-        type=value_type,
-        metavar="ID",
-        help="Exact resource ID; --id accepts the same value.",
-    )
-    selector.add_argument("--id", dest=dest, type=value_type)
+    """Accept one exact ID, positionally or through --id."""
+    h = "Exact resource ID; --id accepts the same value."
+    _pos_or_flag(parser, dest, "--id", True, "ID", h, value_type)
 
 
 def make_positional_selector_action(id_dest: str) -> type[argparse.Action]:
     """Route numeric positional selectors to id_dest and reject non-positive ints."""
 
     class _PositionalSelectorAction(argparse.Action):
-        def __call__(
-            self,
-            parser: argparse.ArgumentParser,
-            namespace: argparse.Namespace,
-            values: Any,
-            option_string: str | None = None,
-        ) -> None:
-            if values is None:
-                return
-            raw = str(values).strip()
-            if ASCII_INT_RE.fullmatch(raw):
-                number = int(raw)
-                if number <= 0:
-                    raise argparse.ArgumentError(self, "id must be a positive integer")
-                setattr(namespace, id_dest, number)
-                return
-            setattr(namespace, self.dest, values)
+        def __call__(self, p: Any, ns: Any, vals: Any, opt: str | None = None) -> None:
+            if vals is not None:
+                if ASCII_INT_RE.fullmatch(raw := str(vals).strip()):
+                    if (n := int(raw)) <= 0:
+                        raise argparse.ArgumentError(
+                            self, "id must be a positive integer"
+                        )
+                    setattr(ns, id_dest, n)
+                else:
+                    setattr(ns, self.dest, vals)
 
     return _PositionalSelectorAction
 
 
 def register_resource_selector(
-    parser: argparse.ArgumentParser,
-    *,
-    id_dest: str = "id",
-    allow_name_flag: bool = True,
+    parser: Any, *, id_dest: str = "id", allow_name_flag: bool = True
 ) -> None:
-    """Accept one numeric ID or exact name, positionally or via explicit flags."""
-    selector = parser.add_mutually_exclusive_group(required=True)
-    selector.add_argument(
-        "resource_selector",
-        nargs="?",
-        default=argparse.SUPPRESS,
-        action=make_positional_selector_action(id_dest),
-        metavar="ID_OR_NAME",
-        help="Numeric resource ID or exact resource name.",
-    )
-    selector.add_argument(
-        "--id",
-        dest=id_dest,
-        type=positive_id,
-        help="Exact numeric resource ID.",
-    )
+    """Accept one numeric ID or exact name, positionally or via flags."""
+    sel = parser.add_mutually_exclusive_group(required=True)
+    kw: dict[str, Any] = {
+        "nargs": "?",
+        "default": argparse.SUPPRESS,
+        "action": make_positional_selector_action(id_dest),
+    }
+    h = "Numeric resource ID or exact resource name."
+    sel.add_argument("resource_selector", metavar="ID_OR_NAME", help=h, **kw)
+    h = "Exact numeric resource ID."
+    sel.add_argument("--id", dest=id_dest, type=positive_id, help=h)
     if allow_name_flag:
-        selector.add_argument(
-            "--name",
-            dest="selector_name",
-            help="Exact resource name.",
-        )
+        sel.add_argument("--name", dest="selector_name", help="Exact resource name.")
 
 
-def register_dry_run_option(parser: argparse.ArgumentParser) -> None:
-    """Register --dry-run to preview observed update diffs without writing."""
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help=(
-            "Preview observed before/after changes and preflight checks without "
-            "sending a write; --yes/--confirm is not required."
-        ),
-    )
+def register_dry_run_option(parser: Any) -> None:
+    """Register --dry-run to preview update diffs without sending a write."""
+    parser.add_argument("--dry-run", action="store_true", help=_DRY_H)
 
 
 def register_output_path_flag(
     parser: Any,
     *,
     primary: str,
-    aliases: Sequence[str],
+    aliases: Any,
     dest: str,
     required: bool = False,
     metavar: str = "PATH",
     help: str | None = None,
 ) -> None:
-    """Register one output-path flag and mutually exclusive aliases sharing `dest`."""
-    group = parser.add_mutually_exclusive_group(required=required)
-    primary_kwargs: dict[str, Any] = {
-        "dest": dest,
-        "metavar": metavar,
-    }
+    """Register one output-path flag and mutually exclusive aliases sharing dest."""
+    grp = parser.add_mutually_exclusive_group(required=required)
+    kw: dict[str, Any] = {"dest": dest, "metavar": metavar}
     if help is not None:
-        primary_kwargs["help"] = help
-    group.add_argument(primary, **primary_kwargs)
-    for alias in aliases:
-        group.add_argument(
-            alias,
-            dest=dest,
-            metavar=metavar,
-            help=f"Alias for {primary}.",
-        )
+        kw["help"] = help
+    grp.add_argument(primary, **kw)
+    for a in aliases:
+        grp.add_argument(a, dest=dest, metavar=metavar, help=f"Alias for {primary}.")
+
+
+def _scrub(val: Any) -> Any:
+    s = _red.redact_sensitive_fields(val)
+    u = _red.redact_url_credentials(s, preserve_locations=True)
+    return _red.scrub_inline_secrets(u)
 
 
 def build_dry_run_preview(
-    *,
-    operation: str,
-    method: str,
-    path: str,
-    payload: Any = None,
-    details: dict[str, Any] | None = None,
+    *, operation: str, method: str, path: str, payload: Any = None, details: Any = None
 ) -> dict[str, Any]:
-    """Construct a uniform, redacted dry-run preview payload without mutating state."""
-    redacted_payload = (
-        scrub_inline_secrets(
-            redact_url_credentials(
-                redact_sensitive_fields(payload), preserve_locations=True
-            )
-        )
-        if payload is not None
-        else None
-    )
-    return {
-        "operation": operation,
-        "dry_run": True,
-        "remote_write": False,
-        "phase": "dry_run",
-        "request_outcome": "not_sent",
-        "planned_request": {
-            "method": method.upper(),
-            "path": path,
-            "payload": redacted_payload,
-        },
-        **(details or {}),
-    }
+    """Construct a redacted dry-run preview payload without mutating state."""
+    pl = {"method": method.upper(), "path": path}
+    pl["payload"] = None if payload is None else _scrub(payload)
+    base = {"operation": operation, "dry_run": True, "remote_write": False}
+    req = {"phase": "dry_run", "request_outcome": "not_sent", "planned_request": pl}
+    return {**base, **req, **(details or {})}
 
 
-def register_route_argument(
-    parser: argparse.ArgumentParser, *, required: bool = True
-) -> None:
-    """Accept one exact route name without inferring a deployment name or ID."""
-    selector = parser.add_mutually_exclusive_group(required=required)
-    selector.add_argument(
-        "route",
-        nargs="?",
-        default=argparse.SUPPRESS,
-        metavar="ROUTE",
-        help="Exact route name; --route accepts the same value.",
-    )
-    selector.add_argument("--route")
+def register_route_argument(parser: Any, *, required: bool = True) -> None:
+    """Accept one exact route name positionally or through --route."""
+    h = "Exact route name; --route accepts the same value."
+    _pos_or_flag(parser, "route", "--route", required, "ROUTE", h)
 
 
-def register_apply_evidence(parser: argparse.ArgumentParser) -> None:
+def register_apply_evidence(parser: Any) -> None:
+    """Register plan and apply-receipt flags for verification commands."""
     parser.set_defaults(apply_evidence_input=True)
-    inputs = parser.add_mutually_exclusive_group(required=True)
-    inputs.add_argument(
-        "--receipt-file",
-        "-f",
-        help="Successful apply receipt with a source_plan_file reference; reads the original private plan.",
-    )
-    inputs.add_argument(
-        "--plan-file", help="Explicit private plan for the two-file input."
-    )
-    parser.add_argument(
-        "--apply-result-file",
-        help="Successful apply receipt paired with --plan-file; cannot accompany --receipt-file.",
-    )
+    inp = parser.add_mutually_exclusive_group(required=True)
+    inp.add_argument("--receipt-file", "-f", help=_RCPT_H)
+    h = "Explicit private plan for the two-file input."
+    inp.add_argument("--plan-file", help=h)
+    parser.add_argument("--apply-result-file", help=_ARCPT_H)
 
 
 def validate_apply_evidence(
-    plan_file: str | None,
-    receipt_file: str | None,
-    linked_receipt_file: str | None,
+    plan_file: Any, receipt_file: Any, linked_receipt_file: Any
 ) -> None:
+    """Verify mutually exclusive plan/receipt verification inputs."""
     if linked_receipt_file is not None:
         if plan_file is not None or receipt_file is not None:
-            raise ArgumentError(
-                "Choose --receipt-file or --plan-file with --apply-result-file.",
-                details={"reason": "apply_evidence_conflict"},
-            )
+            m = "Choose --receipt-file or --plan-file with --apply-result-file."
+            raise ArgumentError(m, details={"reason": "apply_evidence_conflict"})
     elif plan_file is None or receipt_file is None:
-        raise ArgumentError(
-            "--plan-file requires --apply-result-file; alternatively use --receipt-file.",
-            details={"reason": "apply_evidence_incomplete"},
-        )
+        m = "--plan-file requires --apply-result-file; alternatively use --receipt-file."
+        raise ArgumentError(m, details={"reason": "apply_evidence_incomplete"})
 
 
 def parse_json_argument(value: str | bytes, *, option: str) -> Any:
-    """Reject ambiguous JSON consistently without echoing potentially secret input."""
+    """Parse strict JSON CLI input without echoing secret values on failure."""
     try:
         return strict_json_loads(value)
     except (ValueError, UnicodeError, RecursionError):
-        raise ValidationError(
-            f"{option} must contain valid JSON without duplicate keys or non-finite numbers.",
-            details={"option": option},
-        ) from None
+        m = f"{option} must contain valid JSON without duplicate keys or non-finite numbers."
+        raise ValidationError(m, details={"option": option}) from None
 
 
-def register_write_confirmation(
-    parser: argparse.ArgumentParser, *, help_text: str | None = None
-) -> None:
-    """Declare an ordinary remote write and its explicit confirmation together."""
+def register_write_confirmation(parser: Any, *, help_text: str | None = None) -> None:
+    """Register --yes/--confirm and mark a parser as a remote write."""
     parser.set_defaults(confirmation="yes")
-    parser.add_argument(
-        "--yes",
-        "--confirm",
-        dest="yes",
-        action="store_true",
-        help=help_text
-        or "Confirm this explicit write (--confirm is accepted as an alias), including on a TTY; never bypasses authorization or safety checks.",
-    )
+    h = help_text or _CNF_H
+    parser.add_argument("--yes", "--confirm", dest="yes", action="store_true", help=h)
 
 
-def confirm_change(
-    *, yes: bool, url: str, operation: str, changes: dict[str, Any]
-) -> None:
-    if yes:
-        return
-    raise UserActionRequiredError(
-        "Writes require explicit --yes (or --confirm), including on a TTY; review the target and changes first.",
-        details={
-            "reason": "confirmation_required",
-            "url": url,
-            "operation": operation,
-            "changes": scrub_inline_secrets(
-                redact_url_credentials(
-                    redact_sensitive_fields(changes), preserve_locations=True
-                )
-            ),
-        },
-    )
-
-
-_DEFAULT_SORT_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+def confirm_change(*, yes: bool, url: str, operation: str, changes: Any) -> None:
+    """Require explicit --yes/--confirm before performing a write."""
+    if not yes:
+        det = {"reason": "confirmation_required", "url": url, "operation": operation}
+        det["changes"] = _scrub(changes)
+        raise UserActionRequiredError(_CNF_E, details=det)
 
 
 def validate_sort_by(
     sort_by: Any,
     *,
-    allowed_fields: Sequence[str] | None = None,
+    allowed_fields: Any = None,
     resource_label: str = "resource",
-    field_pattern: re.Pattern[str] | None = None,
+    field_pattern: Any = None,
 ) -> str | None:
-    """Validate comma-separated ``--sort-by`` field names against optional rules."""
+    """Validate comma-separated --sort-by field names against optional rules."""
     if sort_by is None:
         return None
-    effective_pattern = (
-        _DEFAULT_SORT_FIELD_RE if field_pattern is None else field_pattern
-    )
-    allowed_list = list(allowed_fields) if allowed_fields is not None else None
-    allowed_set = frozenset(allowed_list) if allowed_list is not None else None
+    pat = _SORT_RE if field_pattern is None else field_pattern
+    al = list(allowed_fields) if allowed_fields is not None else None
+    aset = frozenset(al) if al is not None else None
 
-    def _details(**extra: Any) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "reason": "invalid_sort_by",
-            "sort_by": sort_by,
-            "request_outcome": "not_sent",
-            **extra,
-        }
-        if allowed_list is not None:
-            payload["allowed_fields"] = allowed_list
-        return payload
+    def _fail(msg: str, field: Any = None) -> ValidationError:
+        d: dict[str, Any] = {"reason": "invalid_sort_by", "sort_by": sort_by}
+        d["request_outcome"] = "not_sent"
+        if al is not None:
+            d["allowed_fields"] = al
+        if field is not None:
+            d["field"] = field
+        return ValidationError(msg, details=d)
 
     if not isinstance(sort_by, str) or not sort_by.strip():
-        raise ValidationError(
-            "--sort-by must be a non-empty comma-separated list of sortable fields.",
-            details=_details(),
-        )
-    normalized_parts: list[str] = []
-    for raw_part in sort_by.split(","):
-        if not raw_part:
-            raise ValidationError(
-                "--sort-by must not contain empty field entries.",
-                details=_details(),
-            )
-        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_part):
-            raise ValidationError(
-                f"Invalid sort field {raw_part!r} on {resource_label}.",
-                details=_details(field=raw_part),
-            )
-        part = raw_part
-        field_name = part[1:] if part.startswith("-") else part
-        if not field_name or not effective_pattern.fullmatch(field_name):
-            raise ValidationError(
-                f"Invalid sort field {part!r} on {resource_label}.",
-                details=_details(field=field_name),
-            )
-        if allowed_set is not None and field_name not in allowed_set:
-            raise ValidationError(
-                f"Field {field_name!r} is not sortable on {resource_label}.",
-                details=_details(field=field_name),
-            )
-        normalized_parts.append(part)
-    return ",".join(normalized_parts)
+        m = "--sort-by must be a non-empty comma-separated list of sortable fields."
+        raise _fail(m)
+    for raw in sort_by.split(","):
+        if not raw:
+            raise _fail("--sort-by must not contain empty field entries.")
+        f = raw[1:] if raw.startswith("-") else raw
+        bad_c = any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw)
+        if bad_c or not f or not pat.fullmatch(f):
+            m = f"Invalid sort field {raw!r} on {resource_label}."
+            raise _fail(m, raw if bad_c else f)
+        if aset is not None and f not in aset:
+            raise _fail(f"Field {f!r} is not sortable on {resource_label}.", f)
+    return sort_by
 
 
 def validate_log_tail(tail: int) -> None:
-    """-1 reads the whole log, as the Server does; 0 and other negatives do not."""
-
+    """Validate log --tail (-1 reads the full log; 0 and other negatives fail)."""
     if type(tail) is not int or (tail <= 0 and tail != -1):
-        raise ValidationError(
-            "Log tail must be a positive integer or -1 for the whole log.",
-            details={"tail": tail},
-        )
+        m = "Log tail must be a positive integer or -1 for the whole log."
+        raise ValidationError(m, details={"tail": tail})

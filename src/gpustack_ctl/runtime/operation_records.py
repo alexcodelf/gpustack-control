@@ -1,53 +1,83 @@
-"""Private CLI result files and the plan/receipt handoff shared by consumers."""
+"""Private CLI result files, plan/receipt handoff, and locked rollout records."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from collections.abc import Iterator
+import re
+import stat
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
-from ..core.control_input import validate_apply_evidence
-from ..core.errors import CLIError, ValidationError
-from ..core.file_input import (
-    MAX_RECORD_BYTES,
-    PrivateFileReservation,
-    overwrite_private_file_atomic,
-    read_record_bytes,
-    read_record_or_stdin_bytes,
-    reserve_private_file,
-)
+from ..core import control_input as _ci
+from ..core import errors as _er
+from ..core import file_input as _fi
+from ..core.file_input import MAX_RECORD_BYTES, read_record_bytes
 from ..core.value_utils import strict_json_loads
 from ..deploy.planner.contracts import compute_plan_hash, extract_plan_document
 from ..output import render_error
 from ..output.follow_up import attach_follow_up
 
+D, S, B, P = dict[str, Any], str | None, bool, str | Path
+_G1 = "identity configuration_revision source_plan_id source_plan_hash changed_fields replicas old_instances affected_targets strategy max_unavailable downtime_possible downtime_ack_required created_at expires_at"
+_G2 = "version spec spec_hash record_hash phase deletions replacements last_error"
+_G3 = "pending intent accepted gone rejected"
+_G4 = "exists_reason unavailable_reason unsafe_reason invalid_path_reason"
+_SP_K, _REC_K = frozenset(_G1.split()), frozenset(_G2.split())
+_DEL_S, _PV_K = frozenset(_G3.split()), tuple(_G4.split())
+_HEX64, _SNAP = re.compile(r"[0-9a-f]{64}"), re.compile(r"snapshot-[0-9a-f]{32}")
+_M_SV = "The command result could not be saved; preserve the returned evidence before any further operation."
+_RF_KW = dict.fromkeys(_PV_K, "result_file_unavailable")
+_RF_KW |= {"mode": "w", "encoding": "utf-8", "label": "private result"}
+_RF_KW |= {"reject_stdio": True, "unlink_dest_on_abort": False}
+_ERR = "Rollout record is invalid or unavailable."
+_REC_EX = (KeyError, TypeError, ValueError, AttributeError, _er.UserActionRequiredError)
+
+
+def _ve(msg: str, rsn: S = None) -> _er.ValidationError:
+    return _er.ValidationError(msg, details={"reason": rsn} if rsn else None)
+
+
+def _re(rsn: str) -> _er.ValidationError:
+    return _ve(_ERR, rsn)
+
+
+def _req(ok: bool) -> None:
+    if not ok:
+        raise ValueError
+
+
+def _ints(d: Any, *ks: str) -> bool:
+    return isinstance(d, dict) and all(type(d.get(k)) is int for k in ks)
+
+
+def _hex(d: dict, k: str, p: re.Pattern[str]) -> bool:
+    return isinstance(v := d.get(k), str) and p.fullmatch(v) is not None
+
+
+def _abs(p: P) -> Path:
+    return Path(p).expanduser().absolute()
+
 
 @dataclass
 class _ResultFile:
-    stream: TextIO
+    stream: Any
     path: str
-    temp_path: str | None = None
-    replaced: bool = False
+    temp_path: S = None
+    replaced: B = False
     evidence: dict = field(default_factory=dict)
     warnings: list[dict] = field(default_factory=list)
-    _reservation: PrivateFileReservation | None = field(default=None, repr=False)
+    _reservation: _fi.PrivateFileReservation | None = field(default=None, repr=False)
 
-    def failure(self, reason: str) -> CLIError:
-        return CLIError(
-            code="result_file_write_failed",
-            message="The command result could not be saved; preserve the returned evidence before any further operation.",
-            details={
-                "reason": reason,
-                "report_available": bool(self.evidence),
-                "result_file": self.path,
-            },
-            data=self.evidence,
-            warnings=self.warnings,
-        )
+    def failure(self, reason: str) -> _er.CLIError:
+        d = {"reason": reason, "report_available": bool(self.evidence)}
+        d["result_file"] = self.path
+        kw = dict(details=d, data=self.evidence, warnings=self.warnings)
+        return _er.CLIError(code="result_file_write_failed", message=_M_SV, **kw)
 
     def close(self) -> None:
         try:
@@ -60,267 +90,323 @@ class _ResultFile:
                     os.unlink(self.temp_path)
 
 
-def _parse_json_object_bytes(
-    raw: bytes,
-    *,
-    error_message: str,
-    reason: str,
-    non_object_message: str,
-    non_object_reason: str | None = None,
-) -> dict[str, Any]:
+def _read_json_dict(fn, path, msg, rsn, nmsg, nrsn, **kw):
     try:
-        value = strict_json_loads(raw)
-    except (UnicodeError, ValueError, RecursionError, TypeError):
-        raise ValidationError(
-            error_message,
-            details={"reason": reason},
-        ) from None
-    if not isinstance(value, dict):
-        details = (
-            {"reason": non_object_reason} if non_object_reason is not None else None
-        )
-        raise ValidationError(non_object_message, details=details)
-    return value
+        val = strict_json_loads(fn(path, **kw))
+    except (OSError, UnicodeError, ValueError, RecursionError, TypeError):
+        raise _ve(msg, rsn) from None
+    if not isinstance(val, dict):
+        raise _ve(nmsg, nrsn)
+    return val
 
 
 def load_verification_record(
-    path: str,
-    *,
-    require_private: bool = False,
-    max_bytes: int = MAX_RECORD_BYTES,
-) -> dict[str, Any]:
+    path, *, require_private=False, max_bytes=MAX_RECORD_BYTES
+):
     """Read one bounded local artifact; stdin is reserved for restricted keys."""
     if path == "-":
-        raise ValidationError(
-            "Use a saved plan and receipt file; stdin is reserved for the inference key."
-        )
-    try:
-        raw = read_record_bytes(
-            path, require_private=require_private, max_bytes=max_bytes
-        )
-    except (OSError, ValueError):
-        raise ValidationError(
-            "Unable to read the verification record.",
-            details={"reason": "restore_record_invalid"},
-        ) from None
-    return _parse_json_object_bytes(
-        raw,
-        error_message="Unable to read the verification record.",
-        reason="restore_record_invalid",
-        non_object_message="Verification records must be JSON objects.",
-        non_object_reason=None,
-    )
+        m = "Use a saved plan and receipt file; stdin is reserved for the inference key."
+        raise _er.ValidationError(m)
+    kw = {"require_private": require_private, "max_bytes": max_bytes}
+    args = (read_record_bytes, path, "Unable to read the verification record.")
+    em = "Verification records must be JSON objects."
+    return _read_json_dict(*args, "restore_record_invalid", em, None, **kw)
 
 
-def load_user_json_record(
-    path: str,
-    *,
-    allow_stdin: bool = True,
-    require_private: bool = True,
-    max_bytes: int = MAX_RECORD_BYTES,
-    reason: str = "restore_record_invalid",
-    message: str = "Unable to read the JSON record.",
-) -> dict[str, Any]:
-    """Read one bounded JSON object from a local file or piped stdin when '-' is passed."""
-    if path == "-" and not allow_stdin:
-        raise ValidationError(
-            "Standard input '-' is not supported for this input; use a saved file path.",
-            details={"reason": reason},
-        )
-    try:
-        raw = read_record_or_stdin_bytes(
-            path,
-            allow_stdin=allow_stdin,
-            require_private=require_private,
-            max_bytes=max_bytes,
-        )
-    except (OSError, ValueError):
-        raise ValidationError(
-            message,
-            details={"reason": reason},
-        ) from None
-    return _parse_json_object_bytes(
-        raw,
-        error_message=message,
-        reason=reason,
-        non_object_message="JSON input must be a JSON object.",
-        non_object_reason=reason,
-    )
+def load_user_json_record(path: str, **o) -> D:
+    """Read one bounded JSON object from a local file or piped stdin ('-')."""
+    as_, rp = o.get("allow_stdin", True), o.get("require_private", True)
+    rsn = o.get("reason", "restore_record_invalid")
+    msg = o.get("message", "Unable to read the JSON record.")
+    if path == "-" and not as_:
+        s0 = "Standard input '-' is not supported for this input;"
+        raise _ve(f"{s0} use a saved file path.", rsn)
+    kw = {"allow_stdin": as_, "require_private": rp}
+    kw["max_bytes"] = o.get("max_bytes", MAX_RECORD_BYTES)
+    args = (_fi.read_record_or_stdin_bytes, path, msg, rsn)
+    return _read_json_dict(*args, "JSON input must be a JSON object.", rsn, **kw)
 
 
-def load_plan_and_receipt(
-    plan_file: str | None,
-    receipt_file: str | None,
-    *,
-    linked_receipt_file: str | None = None,
-) -> tuple[dict, dict]:
-    """Read private inputs in order; consumers still verify their association."""
-    validate_apply_evidence(plan_file, receipt_file, linked_receipt_file)
-    receipt = None
-    if linked_receipt_file is not None:
-        receipt = extract_apply_receipt(
-            load_verification_record(linked_receipt_file, require_private=True)
-        )
-        if receipt.get("request_outcome") != "succeeded":
-            raise ValidationError(
-                "An unknown or failed write cannot supply follow-up evidence.",
-                details={"reason": "apply_receipt_not_succeeded"},
-            )
-        plan_file = receipt.get("source_plan_file")
-        if not isinstance(plan_file, str) or not Path(plan_file).is_absolute():
-            raise ValidationError(
-                "This receipt has no absolute source plan reference; use --plan-file with --apply-result-file.",
-                details={"reason": "receipt_plan_reference_missing"},
-            )
-    plan = extract_plan_document(
-        load_verification_record(plan_file, require_private=True)
-    )
-    if receipt is None:
-        receipt = extract_apply_receipt(
-            load_verification_record(receipt_file, require_private=True)
-        )
-    elif (
-        plan.get("plan_hash") != compute_plan_hash(plan)
-        or plan.get("plan_hash") != receipt.get("plan_hash")
-        or plan.get("plan_id") != receipt.get("plan_id")
-    ):
-        raise ValidationError(
-            "The source plan no longer matches this apply receipt.",
-            details={"reason": "receipt_plan_mismatch"},
-        )
-    return plan, receipt
+def extract_apply_receipt(record: dict) -> dict:
+    """Unwrap an apply receipt envelope or return a bare receipt object."""
+    if "ok" not in record:
+        return record
+    if record.get("ok") is not True or not isinstance(record.get("data"), dict):
+        m = "A successful apply receipt is required."
+        raise _ve(m, "restore_receipt_incomplete")
+    return record["data"]
+
+
+def load_plan_and_receipt(plan_file, receipt_file, *, linked_receipt_file=None):
+    """Read private inputs in order; callers still verify their association."""
+    _ci.validate_apply_evidence(plan_file, receipt_file, linked_receipt_file)
+    rcpt = None
+    if linked_receipt_file:
+        doc = load_verification_record(linked_receipt_file, require_private=True)
+        rcpt = extract_apply_receipt(doc)
+        if rcpt.get("request_outcome") != "succeeded":
+            m = "An unknown or failed write cannot supply follow-up evidence."
+            raise _ve(m, "apply_receipt_not_succeeded")
+        pf = rcpt.get("source_plan_file")
+        if not isinstance(pf, str) or not Path(pf).is_absolute():
+            m = "This receipt has no absolute source plan reference; use --plan-file with --apply-result-file."
+            raise _ve(m, "receipt_plan_reference_missing")
+        plan_file = pf
+    plan_raw = load_verification_record(plan_file, require_private=True)
+    plan = extract_plan_document(plan_raw)
+    if rcpt is None:
+        doc = load_verification_record(receipt_file, require_private=True)
+        return plan, extract_apply_receipt(doc)
+    h = plan.get("plan_hash")
+    bad = h != compute_plan_hash(plan) or h != rcpt.get("plan_hash")
+    if bad or plan.get("plan_id") != rcpt.get("plan_id"):
+        m = "The source plan no longer matches this apply receipt."
+        raise _ve(m, "receipt_plan_mismatch")
+    return plan, rcpt
 
 
 @contextmanager
-def reserve_result_file(
-    path: str | None, *, create_parents: bool = False
-) -> Iterator[_ResultFile | None]:
-    """Reserve a private new file before effects; callers choose the stored document format."""
+def reserve_result_file(path: S, *, create_parents: B = False):
+    """Reserve a private new file before effects; callers choose document format."""
     if path is None:
         yield None
         return
-    with reserve_private_file(
-        path,
-        mode="w",
-        encoding="utf-8",
-        create_parents=create_parents,
-        label="private result",
-        exists_reason="result_file_unavailable",
-        unavailable_reason="result_file_unavailable",
-        unsafe_reason="result_file_unavailable",
-        invalid_path_reason="result_file_unavailable",
-        reject_stdio=True,
-        unlink_dest_on_abort=False,
-    ) as reservation:
-        result_file = _ResultFile(
-            stream=reservation.stream,
-            path=str(reservation.dest.absolute()),
-            temp_path=reservation.temp_path,
-            _reservation=reservation,
-        )
+    with _fi.reserve_private_file(path, create_parents=create_parents, **_RF_KW) as res:
+        dest = str(res.dest.absolute())
+        rf = _ResultFile(res.stream, dest, res.temp_path, _reservation=res)
         try:
-            yield result_file
+            yield rf
         except BaseException as exc:
             try:
-                result_file.close()
-            except CLIError as save_error:
-                # Storage cleanup cannot replace an operation failure or interruption.
-                if isinstance(exc, CLIError):
-                    exc.details.setdefault("result_file_error", save_error.details)
+                rf.close()
+            except _er.CLIError as se:
+                if isinstance(exc, _er.CLIError):
+                    exc.details.setdefault("result_file_error", se.details)
             raise
-        else:
-            result_file.close()
+        rf.close()
 
 
 @contextmanager
-def private_result_file(path: str | None) -> Iterator[_ResultFile | None]:
-    """Reserve the destination before effects and retain the operation's error envelope."""
-    with reserve_result_file(path) as result_file:
+def private_result_file(path: S):
+    """Reserve destination before effects and retain the operation's error envelope."""
+    with reserve_result_file(path) as rf:
         try:
-            yield result_file
-        except CLIError as exc:
+            yield rf
+        except _er.CLIError as exc:
             try:
-                write_operation_result(result_file, render_error(exc))
-            except CLIError as save_error:
-                exc.details["result_file_error"] = save_error.details
+                write_operation_result(rf, render_error(exc))
+            except _er.CLIError as se:
+                exc.details["result_file_error"] = se.details
             raise
 
 
 def write_operation_result(result_file: _ResultFile | None, payload: dict) -> None:
+    """Write a command envelope to a reserved private result file."""
     if result_file is not None:
         payload.setdefault("meta", {}).setdefault("result_file", result_file.path)
         payload["meta"] = attach_follow_up(payload)["meta"]
-    write_result_document(
-        result_file,
-        payload,
-        evidence=payload.get("data", {}),
-        warnings=payload.get("warnings", []),
-    )
+    ev, wn = payload.get("data", {}), payload.get("warnings", [])
+    write_result_document(result_file, payload, evidence=ev, warnings=wn)
 
 
-def write_result_document(
-    result_file: _ResultFile | None,
-    document: dict,
-    *,
-    evidence: dict,
-    warnings: list[dict] | None = None,
-) -> None:
-    """Persist an envelope or native report atomically, retaining its evidence on any write failure."""
+def write_result_document(result_file, document, *, evidence, warnings=None):
+    """Persist an envelope or report atomically, retaining evidence on failure."""
     if result_file is None:
         return
-    result_file.evidence = evidence
-    result_file.warnings = warnings or []
+    result_file.evidence, result_file.warnings = evidence, warnings or []
+    r = "result_file_write_failed"
     try:
-        serialized = (
-            json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
-        )
-    except (ValueError, TypeError) as exc:
-        raise result_file.failure("result_file_write_failed") from exc
-
-    if result_file._reservation is not None and not result_file.replaced:
-        stream = result_file.stream
-        try:
-            stream.seek(0)
-            stream.write(serialized)
-            stream.truncate()
-            result_file._reservation.commit(close_stream=False)
+        txt = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        has_tmp = result_file._reservation or result_file.temp_path
+        if not result_file.replaced and has_tmp:
+            st = result_file.stream
+            st.seek(0)
+            st.write(txt)
+            st.truncate()
+            if result_file._reservation is not None:
+                result_file._reservation.commit(close_stream=False)
+            else:
+                st.flush()
+                os.fsync(st.fileno())
+                os.replace(result_file.temp_path, result_file.path)
             result_file.replaced = True
-        except OSError as exc:
-            raise result_file.failure("result_file_write_failed") from exc
-        return
+        else:
+            kw = dict(label="private result", unavailable_reason=r, unsafe_reason=r)
+            _fi.overwrite_private_file_atomic(result_file.path, txt, **kw)
+    except (OSError, ValueError, TypeError, _er.ValidationError) as exc:
+        raise result_file.failure(r) from exc
 
-    if result_file.temp_path and not result_file.replaced:
-        stream = result_file.stream
-        try:
-            stream.seek(0)
-            stream.write(serialized)
-            stream.truncate()
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(result_file.temp_path, result_file.path)
-            result_file.replaced = True
-        except OSError as exc:
-            raise result_file.failure("result_file_write_failed") from exc
-        return
 
+def _digest(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _gen(i, mid):
+    ts = datetime.fromisoformat(i["created_at"].replace("Z", "+00:00"))
+    _req(_ints(i, "id", "model_id", "worker_id", "restart_count"))
+    _req(i["model_id"] == mid and min(i["id"], i["worker_id"]) > 0)
+    _req(i["restart_count"] >= 0 and ts.tzinfo is not None)
+    return i["id"]
+
+
+def validate_record(record: Any) -> None:
+    """Validate structure, digests, and generation invariants of a rollout journal."""
     try:
-        overwrite_private_file_atomic(
-            result_file.path,
-            serialized,
-            label="private result",
-            unavailable_reason="result_file_write_failed",
-            unsafe_reason="result_file_write_failed",
-        )
-    except (OSError, ValidationError) as exc:
-        raise result_file.failure("result_file_write_failed") from exc
+        r = record
+        _req(isinstance(r, dict) and set(r) == _REC_K)
+        ver, err, p = r["version"], r["last_error"], r["spec"]
+        _req(type(ver) is int and ver in {1, 2} and isinstance(p, dict))
+        _req(err is None or (isinstance(err, str) and len(err) <= 1024))
+        _req(set(p) == (_SP_K | ({"purpose", "recovery"} if ver == 2 else set())))
+        sph, ident = p["source_plan_hash"], p["identity"]
+        dels, reps, rc = r["deletions"], r["replacements"], p.get("recovery")
+        t0 = datetime.fromisoformat(p["created_at"])
+        t1 = datetime.fromisoformat(p["expires_at"])
+        tgts, old, cf = p["affected_targets"], p["old_instances"], p["changed_fields"]
+        hx = _hex
+        if ver == 2:
+            _req((purp := p["purpose"]) in {"update", "recovery"})
+            if purp == "update":
+                _req(rc is None)
+            else:
+                ss = {"snapshot_id", "snapshot_hash"}
+                _req(isinstance(rc, dict) and set(rc) == ss)
+                _req(hx(rc, "snapshot_id", _SNAP) and hx(rc, "snapshot_hash", _HEX64))
+                _req(p["downtime_ack_required"] is True)
+        _req(hx(p, "source_plan_hash", _HEX64) and p["strategy"] == "serial")
+        spid_ok = p["source_plan_id"] == f"plan-{sph[:12]}"
+        _req(spid_ok and _ints(p, "max_unavailable", "replicas"))
+        dack = p["downtime_ack_required"]
+        _req(p["max_unavailable"] == 1 and p["downtime_possible"] is True)
+        _req(type(dack) is bool and t0.tzinfo is not None and t1.tzinfo is not None)
+        _req(0 < (t1 - t0).total_seconds() <= 3600)
+        cr = p["configuration_revision"]
+        _req(_ints(cr, "version") and cr["version"] in {1, 2, 3})
+        cfg, mf = cr.get("configuration"), cr.get("missing_fields")
+        mfr = cr.get("missing_field_reasons")
+        _req(isinstance(cfg, dict) and isinstance(mf, list) and isinstance(mfr, dict))
+        _req(all(isinstance(f, str) for f in [*mf, *cfg]))
+        _req(cr.get("hash") == _digest(cfg))
+        _req(all(mfr.get(f) == "preserved_current" for f in mf))
+        mid = ident["model_id"]
+        ids, rids = [_gen(i, mid) for i in old], [_gen(i, mid) for i in reps]
+        _req(_ints(ident, "model_id", "route_id", "cluster_id"))
+        _req(isinstance(cf, list) and all(isinstance(k, str) for k in cf))
+        _req(isinstance(tgts, list) and bool(tgts))
+        for t in tgts:
+            _req(_ints(t, "id", "model_id", "route_id") and t["model_id"] == mid)
+        _req(isinstance(dels, dict) and isinstance(reps, list))
+        _req(isinstance(old, list) and 1 <= len(old) <= 32)
+        wo_h = {k: v for k, v in r.items() if k != "record_hash"}
+        _req(r["spec_hash"] == _digest(p) and r["record_hash"] == _digest(wo_h))
+        _req(len(set(ids)) == len(ids) and p["replicas"] == len(ids))
+        _req(set(dels) == {str(i) for i in ids})
+        ph, dv = r["phase"], dels.values()
+        _req(all(v in _DEL_S for v in dv) and ph in {"planned", "running", "complete"})
+        _req(len(rids) == sum(v == "gone" for v in dv))
+        _req(sum(v in {"intent", "accepted", "rejected"} for v in dv) <= 1)
+        _req(ph != "planned" or set(dv) == {"pending"})
+        _req(len(set(rids)) == len(rids) and not any(x in ids for x in rids))
+        _req(ph != "complete" or (set(dv) == {"gone"} and len(rids) == p["replicas"]))
+    except _REC_EX:
+        raise _re("rollout_record_invalid") from None
 
 
-def extract_apply_receipt(record: dict) -> dict:
-    if "ok" not in record:
-        return record
-    if record.get("ok") is not True or not isinstance(record.get("data"), dict):
-        raise ValidationError(
-            "A successful apply receipt is required.",
-            details={"reason": "restore_receipt_incomplete"},
-        )
-    return record["data"]
+def observation_only(record: D) -> bool:
+    """Return True when a validated journal has no pending deletions."""
+    return "pending" not in record["deletions"].values()
+
+
+def _write_rollout(path: P, rec: D, *, create: B) -> D:
+    rec["record_hash"] = _digest({k: v for k, v in rec.items() if k != "record_hash"})
+    validate_record(rec)
+    r = "rollout_record_create_failed" if create else "rollout_record_write_failed"
+    try:
+        wp, ow = _fi.write_private_file_atomic, _fi.overwrite_private_file_atomic
+        ow_kw = {"unavailable_reason": r, "unsafe_reason": r, "sync_parent": True}
+        kw = dict.fromkeys(_PV_K, r) if create else ow_kw
+        txt = json.dumps(rec, sort_keys=True, allow_nan=False)
+        (wp if create else ow)(_abs(path), txt, label="rollout record", **kw)
+    except (OSError, _er.ValidationError, ValueError, TypeError):
+        raise _re(r) from None
+    return rec
+
+
+def create_rollout_record(path: str, spec: D) -> D:
+    """Create and atomically write a new private rollout journal."""
+    dels = {str(i["id"]): "pending" for i in spec["old_instances"]}
+    ver = 2 if "purpose" in spec else 1
+    rec = {"version": ver, "spec": spec, "spec_hash": _digest(spec), "phase": "planned"}
+    rec |= {"deletions": dels, "replacements": [], "last_error": None}
+    return _write_rollout(path, rec, create=True)
+
+
+def _priv(m):
+    reg = stat.S_ISREG(m.st_mode) and (m.st_mode & 0o077) == 0
+    return reg and m.st_uid == os.getuid() and m.st_nlink == 1
+
+
+def _read_rollout(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as st:
+            if not _priv(os.fstat(st.fileno())):
+                raise _re("rollout_record_not_private")
+            raw = st.read(2_000_001)
+        _req(len(raw) <= 2_000_000)
+        rec = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        raise _re("rollout_record_read_failed") from None
+    validate_record(rec)
+    return rec
+
+
+def load_rollout_record(path: str) -> D:
+    """Inspect validated local rollout state; execution rereads it under the lock."""
+    return _read_rollout(_abs(path))
+
+
+def save_rollout_record(path: P, record: D) -> D:
+    """Seal, validate, and atomically overwrite a private rollout journal."""
+    return _write_rollout(path, record, create=False)
+
+
+class RolloutStore:
+    """Locked rollout journal wrapper supporting atomic saves."""
+
+    def __init__(self, path: Path, record: D):
+        self.path, self.record = path, record
+
+    def save(self) -> None:
+        save_rollout_record(self.path, self.record)
+
+
+@contextmanager
+def locked_rollout(path: str):
+    """Acquire an exclusive non-blocking lock on the rollout journal."""
+    dest, fd = _abs(path), None
+    try:
+        try:
+            import fcntl
+
+            flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(f"{dest}.lock", flags, 0o600)
+            if not _priv(os.fstat(fd)):
+                raise _re("rollout_lock_not_private")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            store = RolloutStore(dest, _read_rollout(dest))
+        except ImportError:
+            raise _re("rollout_lock_unsupported") from None
+        except BlockingIOError:
+            m, d = "Another process owns this rollout.", {"reason": "rollout_busy"}
+            raise _er.UserActionRequiredError(m, details=d) from None
+        except OSError:
+            raise _re("rollout_record_io_failed") from None
+        yield store
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)

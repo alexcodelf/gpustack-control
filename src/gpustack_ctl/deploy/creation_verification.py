@@ -1,299 +1,174 @@
-"""Observe persisted model inputs after creation, independently of readiness."""
-
-from __future__ import annotations
+"""Post-creation configuration readback and field verification."""
 
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any
 
 from ..clients.gpustack_adapter import adapt_client
-from ..core.errors import APIError, CLIError
-from ..core.read_deadline import ReadDeadlineExpired, read_timeout
+from ..core import errors as _e
+from ..core import read_deadline as _rd
 
-# These objects have Server schema defaults. Extra returned properties do not
-# change an explicitly supplied member. Free-form maps are compared exactly.
-_DEFAULTED_OBJECTS = frozenset(
-    {
-        "gpu_selector",
-        "gpu_type_selector",
-        "extended_kv_cache",
-        "speculative_config",
-        "scaling_schedule",
-        "disaggregation",
-        "gather",
-    }
-)
+_G = "gpu_selector gpu_type_selector extended_kv_cache speculative_config scaling_schedule disaggregation gather;;configuration runtime source checked_fields mismatched_fields missing_fields observed_at;;model verification phase request_outcome next_actions;;accelerator_sliced_memory_percentage accelerator_sliced_cores_percentage accelerator_partitioned_profile;;created_fields_not_verified created_model_readback_failed deployment_configuration_unverified model_detail;;Observe the created model in the original Server and organization context; do not replay creation.;;Model creation was accepted, but its persisted configuration could not be verified. The model was retained."
+_GP = [x.split() for x in _G.split(";;")[:5]]
+_DEFAULTED, _VK, _DK = frozenset(_GP[0]), tuple(_GP[1]), tuple(_GP[2])
+_MEM, _CORE, _PROF = _GP[3]
+_R_NV, _R_RF, _CODE, _MD = _GP[4]
+_NXT, _ERR = _G.split(";;")[5:7]
 
 
-def _normalize_gpu_type_selector(
-    selector: dict[str, Any], *, include_default_profile: bool = False
-) -> dict[str, Any]:
-    """Mirror Server GPUTypeSelector.normalize_slice_percentages."""
-    normalized = deepcopy(selector)
-    if normalized.get("accelerator_partitioned_profile"):
-        return normalized
-    if include_default_profile:
-        normalized.setdefault("accelerator_partitioned_profile", None)
-    memory = normalized.get("accelerator_sliced_memory_percentage")
-    cores = normalized.get("accelerator_sliced_cores_percentage")
-    memory_sliced = type(memory) is int and memory > 0
-    cores_sliced = type(cores) is int and cores > 0
-    if not memory_sliced and not cores_sliced:
-        if memory in (None, 0) and cores in (None, 0):
-            normalized["accelerator_sliced_memory_percentage"] = 0
-            normalized["accelerator_sliced_cores_percentage"] = 0
-        return normalized
-    if memory_sliced and cores is None:
-        normalized["accelerator_sliced_cores_percentage"] = 100
-    return normalized
+def _z(ks, *vs):
+    return dict(zip(ks, vs, strict=True))
 
 
-def _normalize_scaling_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
-    """Mirror Server _preserve_scaling_schedule_pause for disabled schedules."""
-    normalized = deepcopy(schedule)
-    if not normalized.get("enabled", False) and "paused" in normalized:
-        normalized["paused"] = False
-    return normalized
+def _norm_gpu(sel, *, with_prof=False):
+    n = deepcopy(sel)
+    if n.get(_PROF):
+        return n
+    if with_prof:
+        n.setdefault(_PROF, None)
+    m, c = n.get(_MEM), n.get(_CORE)
+    mo, co = type(m) is int and m > 0, type(c) is int and c > 0
+    if not mo and not co and m in (None, 0) and c in (None, 0):
+        n[_MEM] = n[_CORE] = 0
+    elif mo and c is None:
+        n[_CORE] = 100
+    return n
 
 
-def _normalize_extended_kv_cache(
-    ext: dict[str, Any], *, populate_cleared_knobs: bool = False
-) -> dict[str, Any]:
-    """Mirror Server _drop_local_only_cache_knobs for enabled shared caches."""
-    normalized = deepcopy(ext)
-    if normalized.get("enabled") is True and normalized.get("mode") == "shared":
-        if populate_cleared_knobs or "ram_size" in normalized:
-            normalized["ram_size"] = None
-        if populate_cleared_knobs or "ram_ratio" in normalized:
-            normalized["ram_ratio"] = None
-    return normalized
+def _norm_sched(sc):
+    n = deepcopy(sc)
+    if not n.get("enabled", False) and "paused" in n:
+        n["paused"] = False
+    return n
 
 
-def _allowed_scheduled_replicas(schedule: Any) -> set[int] | None:
-    """Return replica counts the Server may compute for an enabled schedule."""
-    if not isinstance(schedule, dict) or schedule.get("enabled") is not True:
+def _norm_kv(ext, *, clear=False):
+    n = deepcopy(ext)
+    if n.get("enabled") is True and n.get("mode") == "shared":
+        for k in ("ram_size", "ram_ratio"):
+            if clear or k in n:
+                n[k] = None
+    return n
+
+
+_FN_K = (("gpu_type_selector", _norm_gpu), ("extended_kv_cache", _norm_kv))
+
+
+def _allowed_reps(sc):
+    if not isinstance(sc, dict) or sc.get("enabled") is not True:
         return None
-    if schedule.get("paused") is True:
+    if sc.get("paused") is True:
         return {0}
-    allowed: set[int] = set()
-    baseline = schedule.get("baseline_replicas")
-    if type(baseline) is int and baseline >= 0:
-        allowed.add(baseline)
-    rules = schedule.get("rules")
-    if isinstance(rules, list):
-        for rule in rules:
-            if isinstance(rule, dict):
-                replicas = rule.get("replicas")
-                if type(replicas) is int and replicas >= 0:
-                    allowed.add(replicas)
-    return allowed or None
+    b = sc.get("baseline_replicas")
+    out = {b} if type(b) is int and b >= 0 else set()
+    for r in sc.get("rules") or ():
+        if isinstance(r, dict) and type(v := r.get("replicas")) is int and v >= 0:
+            out.add(v)
+    return out or None
 
 
 def expected_model_configuration(
-    create_payload: dict[str, Any],
-    *,
-    model_id: int | None = None,
-    owner_principal_id: int | None = None,
-) -> dict[str, Any]:
-    """Project request fields into their ModelPublic representation."""
-    expected = deepcopy(create_payload)
-    expected.pop(
-        "enable_model_route", None
-    )  # creation switch, not a stored model field
-    if model_id is not None:
-        expected["id"] = model_id
-    if owner_principal_id is not None:
-        expected["owner_principal_id"] = owner_principal_id
-    # ModelPublic strips the model-name prefix from LoRA names (Server v2.2.3).
-    prefix = f"{expected.get('name')}:"
-    for entry in expected.get("lora_list") or []:
-        if isinstance(entry, dict) and isinstance(entry.get("lora_name"), str):
-            entry["lora_name"] = entry["lora_name"].strip().removeprefix(prefix)
-    if expected.get("access_policy") == "allowed_users":
-        expected["access_policy"] = "allowed_principals"
-    if isinstance(expected.get("gpu_type_selector"), dict):
-        expected["gpu_type_selector"] = _normalize_gpu_type_selector(
-            expected["gpu_type_selector"]
-        )
-    if isinstance(expected.get("scaling_schedule"), dict):
-        schedule = _normalize_scaling_schedule(expected["scaling_schedule"])
-        expected["scaling_schedule"] = schedule
-        if (
-            schedule.get("enabled") is True
-            and schedule.get("paused") is True
-            and "replicas" in expected
-        ):
-            expected["replicas"] = 0
-    if isinstance(expected.get("extended_kv_cache"), dict):
-        expected["extended_kv_cache"] = _normalize_extended_kv_cache(
-            expected["extended_kv_cache"]
-        )
-    for role in expected.get("roles") or []:
-        if not isinstance(role, dict):
-            continue
-        if isinstance(role.get("gpu_type_selector"), dict):
-            role["gpu_type_selector"] = _normalize_gpu_type_selector(
-                role["gpu_type_selector"]
-            )
-        if isinstance(role.get("extended_kv_cache"), dict):
-            role["extended_kv_cache"] = _normalize_extended_kv_cache(
-                role["extended_kv_cache"]
-            )
-    return expected
+    create_payload, *, model_id=None, owner_principal_id=None
+):
+    """Project ModelCreate fields into their expected ModelPublic readback."""
+    exp = deepcopy(create_payload)
+    exp.pop("enable_model_route", None)
+    for k, v in (("id", model_id), ("owner_principal_id", owner_principal_id)):
+        if v is not None:
+            exp[k] = v
+    pfx = f"{exp.get('name')}:"
+    for e in exp.get("lora_list") or ():
+        if isinstance(e, dict) and isinstance(e.get("lora_name"), str):
+            e["lora_name"] = e["lora_name"].strip().removeprefix(pfx)
+    if exp.get("access_policy") == "allowed_users":
+        exp["access_policy"] = "allowed_principals"
+    if isinstance(exp.get("scaling_schedule"), dict):
+        sc = exp["scaling_schedule"] = _norm_sched(exp["scaling_schedule"])
+        if sc.get("enabled") is True and sc.get("paused") is True and "replicas" in exp:
+            exp["replicas"] = 0
+    for t in [exp, *(r for r in exp.get("roles") or () if isinstance(r, dict))]:
+        for k, fn in _FN_K:
+            if isinstance(t.get(k), dict):
+                t[k] = fn(t[k])
+    return exp
 
 
-def verify_created_model(
-    client: Any,
-    *,
-    model_id: int,
-    create_payload: dict[str, Any],
-    owner_principal_id: int | None = None,
-) -> dict[str, Any]:
-    """Read the created ID once; report known writes even if verification fails."""
-    expected = expected_model_configuration(
-        create_payload, model_id=model_id, owner_principal_id=owner_principal_id
-    )
-    scheduled_replicas = _allowed_scheduled_replicas(expected.get("scaling_schedule"))
-    verification = {
-        "configuration": "unknown",
-        "runtime": "not_checked",
-        "checked_fields": sorted(expected),
-        "mismatched_fields": [],
-        "missing_fields": [],
-        "source": "model_detail",
-        "observed_at": None,
-    }
-    report = {
-        "model": {"id": model_id, "name": create_payload.get("name")},
-        "phase": "configuration_verification",
-        "request_outcome": "succeeded",
-        "verification": verification,
-        "next_actions": [
-            "Observe the created model in the original Server and organization context; do not replay creation."
-        ],
-    }
+def verify_created_model(client, *, model_id, create_payload, owner_principal_id=None):
+    """Read back the created model once and verify persisted fields."""
+    ad, mid, pl, op = adapt_client(client), model_id, create_payload, owner_principal_id
+    exp = expected_model_configuration(pl, model_id=mid, owner_principal_id=op)
+    reps, miss, mism = _allowed_reps(exp.get("scaling_schedule")), [], []
+    ver = _z(_VK, "unknown", "not_checked", _MD, sorted(exp), mism, miss, None)
     try:
-        with read_timeout(10.0):
-            observed = adapt_client(client).get_item_json(
-                "models", model_id, resource_name="model"
-            )
-        verification["observed_at"] = datetime.now(UTC).isoformat()
-        for field, value in expected.items():
-            if field not in observed:
-                verification["missing_fields"].append(field)
-            elif field == "replicas" and scheduled_replicas is not None:
-                if (
-                    type(observed[field]) is not int
-                    or observed[field] not in scheduled_replicas
-                ):
-                    verification["mismatched_fields"].append(field)
-            elif not model_field_matches(field, value, observed[field]):
-                verification["mismatched_fields"].append(field)
-        if verification["mismatched_fields"]:
-            verification["configuration"] = "mismatched"
-        elif not verification["missing_fields"]:
-            verification["configuration"] = "matched"
-            return verification
-        cause_details = {"reason": "created_fields_not_verified"}
-    except (Exception, KeyboardInterrupt, ReadDeadlineExpired) as cause:
-        cause_details = {
-            "reason": "created_model_readback_failed",
-            "cause_code": cause.code
-            if isinstance(cause, CLIError)
-            else type(cause).__name__,
-        }
-        if isinstance(cause, CLIError) and cause.details.get("status_code") is not None:
-            cause_details["status_code"] = cause.details["status_code"]
-    error = APIError(
-        "Model creation was accepted, but its persisted configuration could not be verified. The model was retained.",
-        code="deployment_configuration_unverified",
-        details=cause_details,
-    )
-    error.data = report
-    raise error from None
+        with _rd.read_timeout(10.0):
+            obs = ad.get_item_json("models", mid, resource_name="model")
+        ver["observed_at"] = datetime.now(UTC).isoformat()
+        for f, v in exp.items():
+            if f not in obs:
+                miss.append(f)
+            elif f == "replicas" and reps is not None:
+                if type(obs[f]) is not int or obs[f] not in reps:
+                    mism.append(f)
+            elif not model_field_matches(f, v, obs[f]):
+                mism.append(f)
+        if not mism and not miss:
+            ver["configuration"] = "matched"
+            return ver
+        ver["configuration"] = "mismatched" if mism else "unknown"
+        cause = {"reason": _R_NV}
+    except (Exception, KeyboardInterrupt, _rd.ReadDeadlineExpired) as exc:
+        cc = exc.code if isinstance(exc, _e.CLIError) else type(exc).__name__
+        cause = {"reason": _R_RF, "cause_code": cc}
+        if isinstance(exc, _e.CLIError) and exc.details.get("status_code") is not None:
+            cause["status_code"] = exc.details["status_code"]
+    err = _e.APIError(_ERR, code=_CODE, details=cause)
+    m_d = {"id": mid, "name": pl.get("name")}
+    err.data = _z(_DK, m_d, ver, "configuration_verification", "succeeded", [_NXT])
+    raise err from None
 
 
-def model_field_matches(field: str, expected: Any, observed: Any) -> bool:
-    """Compare supplied fields, allowing declared object defaults in readback."""
+def model_field_matches(field, expected, observed):
+    """Compare an expected field against readback while allowing schema defaults."""
+    e, o = expected, observed
+    d2 = isinstance(e, dict) and isinstance(o, dict)
+    l2 = isinstance(e, list) and isinstance(o, list)
     if field == "access_policy":
-        if expected == "allowed_users":
-            expected = "allowed_principals"
-        if observed == "allowed_users":
-            observed = "allowed_principals"
-    if (
-        field == "gpu_type_selector"
-        and isinstance(expected, dict)
-        and isinstance(observed, dict)
-    ):
-        expected = _normalize_gpu_type_selector(expected, include_default_profile=True)
-        if not expected.get("accelerator_partitioned_profile"):
-            observed = dict(observed)
-            observed.setdefault("accelerator_partitioned_profile", None)
-    if (
-        field == "scaling_schedule"
-        and isinstance(expected, dict)
-        and isinstance(observed, dict)
-    ):
-        expected = _normalize_scaling_schedule(expected)
-        if (
-            not expected.get("enabled", False)
-            and "paused" not in expected
-            and "paused" in observed
-        ):
-            expected["paused"] = False
-    if (
-        field == "extended_kv_cache"
-        and isinstance(expected, dict)
-        and isinstance(observed, dict)
-    ):
-        expected = _normalize_extended_kv_cache(expected, populate_cleared_knobs=True)
-        if expected.get("enabled") is True and expected.get("mode") == "shared":
-            observed = dict(observed)
-            observed.setdefault("ram_size", None)
-            observed.setdefault("ram_ratio", None)
-    if field == "roles" and isinstance(expected, list) and isinstance(observed, list):
-        return len(expected) == len(observed) and all(
-            isinstance(before, dict)
-            and isinstance(after, dict)
-            and all(
-                key in after and model_field_matches(key, value, after[key])
-                for key, value in before.items()
-            )
-            for before, after in zip(expected, observed, strict=True)
-        )
-    if (
-        field == "lora_list"
-        and isinstance(expected, list)
-        and isinstance(observed, list)
-    ):
-        return len(expected) == len(observed) and all(
-            _matches(before, after, allow_defaults=True)
-            for before, after in zip(expected, observed, strict=True)
-        )
-    return _matches(expected, observed, allow_defaults=field in _DEFAULTED_OBJECTS)
+        e, o = ("allowed_principals" if x == "allowed_users" else x for x in (e, o))
+    elif field == "gpu_type_selector" and d2:
+        e = _norm_gpu(e, with_prof=True)
+        o = o if e.get(_PROF) else {**o, _PROF: o.get(_PROF)}
+    elif field == "scaling_schedule" and d2:
+        e = _norm_sched(e)
+        if not e.get("enabled", False) and "paused" not in e and "paused" in o:
+            e["paused"] = False
+    elif field == "extended_kv_cache" and d2:
+        e = _norm_kv(e, clear=True)
+        if e.get("enabled") is True and e.get("mode") == "shared":
+            o = {**o, "ram_size": o.get("ram_size"), "ram_ratio": o.get("ram_ratio")}
+    elif field == "roles" and l2:
+        return _all_match(e, o, _md)
+    elif field == "lora_list" and l2:
+        return _all_match(e, o, lambda a, b: _matches(a, b, True))
+    return _matches(e, o, field in _DEFAULTED)
 
 
-def _matches(expected: Any, observed: Any, *, allow_defaults: bool = False) -> bool:
-    if isinstance(expected, dict):
-        if not isinstance(observed, dict):
-            return False
-        if not allow_defaults and set(expected) != set(observed):
-            return False
-        return all(
-            key in observed
-            and _matches(value, observed[key], allow_defaults=allow_defaults)
-            for key, value in expected.items()
-        )
-    if isinstance(expected, list):
-        return (
-            isinstance(observed, list)
-            and len(expected) == len(observed)
-            and all(
-                _matches(before, after, allow_defaults=allow_defaults)
-                for before, after in zip(expected, observed, strict=True)
-            )
-        )
-    # JSON numeric normalization is harmless; bool is never an integer fact.
-    if type(expected) in (int, float):
-        return type(observed) in (int, float) and expected == observed
-    return type(expected) is type(observed) and expected == observed
+def _all_match(e, o, fn):
+    return len(e) == len(o) and all(fn(a, b) for a, b in zip(e, o, strict=True))
+
+
+def _md(a, b):
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    return all(k in b and model_field_matches(k, v, b[k]) for k, v in a.items())
+
+
+def _matches(exp, obs, allow_defaults=False):
+    ad = allow_defaults
+    if isinstance(exp, dict):
+        ok = isinstance(obs, dict) and (ad or set(exp) == set(obs))
+        return ok and all(k in obs and _matches(v, obs[k], ad) for k, v in exp.items())
+    if isinstance(exp, list):
+        ok = isinstance(obs, list) and len(exp) == len(obs)
+        return ok and all(_matches(a, b, ad) for a, b in zip(exp, obs, strict=True))
+    num = (int, float)
+    tok = type(obs) in num if type(exp) in num else type(exp) is type(obs)
+    return tok and exp == obs

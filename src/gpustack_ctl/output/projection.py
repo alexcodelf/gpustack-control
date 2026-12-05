@@ -1,929 +1,352 @@
-"""Project a small set of fields from one response envelope.
-
-The envelope (`ok` / `data` / `errors` / `meta`) stays authoritative: projection
-only selects a value from it and never changes which requests were sent, which
-checks ran or whether a write happened. A path that cannot be resolved is an
-error, so a missing field never looks like a null value.
-"""
-
-from __future__ import annotations
+"""Project response envelopes and narrow public deployment outputs."""
 
 import json
+import operator
 import re
-from typing import Any
+from contextlib import suppress
+from functools import partial
 
+from ..core import redaction as C
 from ..core.errors import ValidationError
-from ..core.redaction import (
-    ERROR_SAFE_PROVENANCE_KEYS,
-    redact_sensitive_fields,
-    redact_url_credentials,
-    scrub_inline_secrets,
-    scrub_log_text,
-)
 
-_DEPLOYMENT_CONFIGURATION_FIELDS = frozenset(
-    {
-        "reviewed_spec",
-        "default_spec",
-        "model_specs",
-        "default_changes",
-        "changes",
-        "configuration",
-        "configuration_before",
-        "configuration_after",
-        "model_create_payload",
-        "model_before",
-        "model_after",
-        "update_payload",
-        "env",
-        "backend_parameters",
-        "injected_backend_parameters",
-        "run_command",
-        "compatibility_messages",
-        "scheduling_messages",
-        "error_message",
-    }
-)
+_DS = "reviewed_spec default_spec model_specs default_changes changes configuration configuration_before configuration_after model_create_payload model_before model_after update_payload env backend_parameters injected_backend_parameters run_command compatibility_messages scheduling_messages error_message"
+_M1 = "Object-literal construction '{...}' is not supported by --jq; use dotted paths or filters such as '.data.field', '.data.items[].name', or '.data | keys'."
+_M2 = "Projection supports '.', dotted paths, '[index]', '[]' fan-out, '?' optional steps, '|', '//', length, keys, keys_unsorted, values, type, first, last, empty, map(...), and select(...)."
+_DFLDS = frozenset(_DS.split())
+MAX_PATH_LENGTH, _FANOUT, _EMPTY = 500, "[]", object()
+_TOK = re.compile(r"(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[([0-9]*)\])(\??)")
+_INT = re.compile(r"^[+-]?[0-9]+$")
+_FLT = re.compile(r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+_SQ, _CALL = re.compile(r"'(?:\\.|[^'\\])*'", re.DOTALL), re.compile(r"^([a-z]+)\(")
+_OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+_CMPS = ("==", "!=", "<=", ">=", "<", ">")
+_STRF = {"contains", "startswith", "endswith", "has"}
+_BLT = {"length", "keys", "keys_unsorted", "values", "type", "first", "last", "empty"}
+_LITS = {"true": True, "false": False, "null": None}
+_TS = "bool:boolean int:number float:number str:string list:array dict:object NoneType:null"
+_TMAP = dict(p.split(":") for p in _TS.split())
+_pub_s = partial(C.scrub_log_text, preserve_url_locations=True)
+_sc_s = partial(C.scrub_inline_secrets, preserve_url_locations=True)
 
 
-def public_deployment_output(value: Any) -> Any:
-    """Narrow deployment configuration while retaining connection identities."""
-    if isinstance(value, dict):
-        return {
-            (
-                scrub_log_text(key, preserve_url_locations=True)
-                if isinstance(key, str)
-                else key
-            ): scrub_inline_secrets(
-                redact_url_credentials(item), preserve_url_locations=True
-            )
-            if key in _DEPLOYMENT_CONFIGURATION_FIELDS
-            else public_deployment_output(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [public_deployment_output(item) for item in value]
-    if isinstance(value, str):
-        return scrub_log_text(value, preserve_url_locations=True)
-    return value
-
-
-def project_deployment_response(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Mark configuration projection on success and failure responses."""
-    redacted = {
-        key: (
-            item
-            if key == "meta"
-            else redact_sensitive_fields(item, preserve_keys=ERROR_SAFE_PROVENANCE_KEYS)
-        )
-        for key, item in envelope.items()
-    }
-    public = public_deployment_output(redacted)
-    if public != envelope:
-        meta = public.get("meta")
-        if isinstance(meta, dict):
-            meta["configuration_values_projected"] = True
-        else:
-            public["meta"] = {"configuration_values_projected": True}
-    return public
-
-
-MAX_PATH_LENGTH = 500
-
-_ARRAY_FANOUT = "[]"
-_FIELD_SEGMENT = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)(\??)")
-_INDEX_SEGMENT = re.compile(r"\[([0-9]+)\](\??)")
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_INT_LIT_RE = re.compile(r"^[+-]?[0-9]+$")
-_FLOAT_LIT_RE = re.compile(r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
-
-
-class _EmptyType:
+class _F(tuple):
     pass
 
 
-_EMPTY = _EmptyType()
+def public_deployment_output(v):
+    """Narrow deployment configuration while keeping connection identities intact."""
+    if isinstance(v, list):
+        return [public_deployment_output(i) for i in v]
+    if not isinstance(v, dict):
+        return _pub_s(v) if isinstance(v, str) else v
+    out, f = {}, public_deployment_output
+    for k, x in v.items():
+        k2 = _pub_s(k) if isinstance(k, str) else k
+        out[k2] = _sc_s(C.redact_url_credentials(x)) if k in _DFLDS else f(x)
+    return out
 
 
-class _FanoutStream:
-    """Internal stream marker produced by `[]` across pipeline stages."""
-
-    def __init__(self, items: list[Any]) -> None:
-        self.items = items
-
-
-def _unwrap_stream(value: Any) -> Any:
-    if isinstance(value, _FanoutStream):
-        return [_unwrap_stream(item) for item in value.items if item is not _EMPTY]
-    if value is _EMPTY:
-        return None
-    return value
+def project_deployment_response(envelope: dict) -> dict:
+    """Redact and mark projected configuration fields on deployment envelopes."""
+    keep, rd = C.ERROR_SAFE_PROVENANCE_KEYS, C.redact_sensitive_fields
+    red = {
+        k: v if k == "meta" else rd(v, preserve_keys=keep) for k, v in envelope.items()
+    }
+    if (pub := public_deployment_output(red)) != envelope:
+        m = pub.get("meta")
+        b = m if isinstance(m, dict) else {}
+        pub["meta"] = {**b, "configuration_values_projected": True}
+    return pub
 
 
-def _append_alt_value(out: list[Any], value: Any) -> None:
-    if isinstance(value, _FanoutStream):
-        for sub in value.items:
-            _append_alt_value(out, sub)
-    elif value is not _EMPTY:
-        out.append(value)
+def _unwrap(v):
+    if isinstance(v, _F):
+        return [_unwrap(i) for i in v if i is not _EMPTY]
+    return None if v is _EMPTY else v
 
 
-def parse_path(path: str) -> list[str | int] | None:
-    """Turn `.a.b[0][].c` into segments, or None when the path is not supported.
-
-    Retained for direct callers and simple path checks.
-    """
-    if not path.startswith("."):
-        return None
-    segments: list[str | int] = []
-    position = 0
-    while position < len(path):
-        field_match = _FIELD_SEGMENT.match(path, position)
-        if field_match is None or field_match.group(2):
-            return None
-        segments.append(field_match.group(1))
-        position = field_match.end()
-        while position < len(path) and path[position] == "[":
-            if path.startswith(_ARRAY_FANOUT, position):
-                if path[position + 2 : position + 3] == "?":
-                    return None
-                segments.append(_ARRAY_FANOUT)
-                position += len(_ARRAY_FANOUT)
-                continue
-            index_match = _INDEX_SEGMENT.match(path, position)
-            if index_match is None or index_match.group(2):
-                return None
-            segments.append(int(index_match.group(1)))
-            position = index_match.end()
-    return segments or None
+def _apply(v, fn):
+    if not isinstance(v, _F):
+        return fn(v)
+    out = []
+    for it in v:
+        if it is not _EMPTY:
+            r = fn(it)
+            out.extend(r) if isinstance(r, _F) else out.append(r)
+    return _F(out)
 
 
-def _parse_path_steps(path: str) -> list[tuple[str, Any, bool]] | None:
-    """Parse `.`, `.a.b?`, `.[0]`, `.[]?`, `.a.b[0]?[].c?` into (kind, val, optional)."""
+def _ok(v) -> bool:
+    return v is not _EMPTY and v is not None and v is not False
+
+
+def _bad(p: str, why: str = "", code: str = "unsupported_path", **kw):
+    if code != "unsupported_path":
+        m = why or "The projection path does not exist in this response."
+        return ValidationError(m, details={"reason": code, **kw})
+    msg = _M1 if p.lstrip().startswith("{") else _M2
+    m = f"{msg} ({why})" if why else msg
+    return ValidationError(m, details={"reason": code, "path": p})
+
+
+def _inv(msg: str, flt: str) -> ValidationError:
+    return ValidationError(msg, details={"reason": "invalid_jq_operand", "filter": flt})
+
+
+def _parse_steps(path: str):
     if not path.startswith("."):
         return None
     if path == ".":
         return []
-    steps: list[tuple[str, Any, bool]] = []
-    position = 0
-    length = len(path)
-    if path.startswith(".["):
-        position = 1
-        while position < length and path[position] == "[":
-            if path.startswith(_ARRAY_FANOUT, position):
-                position += 2
-                opt = position < length and path[position] == "?"
-                if opt:
-                    position += 1
-                steps.append(("fanout", _ARRAY_FANOUT, opt))
-                continue
-            index_match = _INDEX_SEGMENT.match(path, position)
-            if index_match is None:
-                return None
-            steps.append(
-                ("index", int(index_match.group(1)), bool(index_match.group(2)))
-            )
-            position = index_match.end()
-        if position < length and path[position] != ".":
+    steps, pos = [], 1 if path.startswith(".[") else 0
+    while pos < len(path):
+        if (m := _TOK.match(path, pos)) is None:
             return None
-    while position < length:
-        field_match = _FIELD_SEGMENT.match(path, position)
-        if field_match is None:
+        f, idx = m.group(1), m.group(2)
+        seg = f if f is not None else (_FANOUT if idx == "" else int(idx))
+        steps.append((seg, bool(m.group(3))))
+        pos = m.end()
+        if pos < len(path) and path[pos] not in (".", "["):
             return None
-        steps.append(("field", field_match.group(1), bool(field_match.group(2))))
-        position = field_match.end()
-        while position < length and path[position] == "[":
-            if path.startswith(_ARRAY_FANOUT, position):
-                position += 2
-                opt = position < length and path[position] == "?"
-                if opt:
-                    position += 1
-                steps.append(("fanout", _ARRAY_FANOUT, opt))
-                continue
-            index_match = _INDEX_SEGMENT.match(path, position)
-            if index_match is None:
-                return None
-            steps.append(
-                ("index", int(index_match.group(1)), bool(index_match.group(2)))
-            )
-            position = index_match.end()
     return steps
 
 
-def _resolve_segments(
-    current: Any,
-    segments: list[str | int],
-    *,
-    walked: str = "",
-) -> Any:
-    steps = [
-        ("fanout", _ARRAY_FANOUT, False)
-        if seg == _ARRAY_FANOUT
-        else ("index", seg, False)
-        if isinstance(seg, int)
-        else ("field", seg, False)
-        for seg in segments
-    ]
-    return _resolve_steps(current, steps, walked=walked, fanout_as_stream=False)
+def parse_path(path: str):
+    """Turn `.a.b[0][].c` into segments, or None for unsupported syntax."""
+    steps = _parse_steps(path)
+    ok = steps and isinstance(steps[0][0], str) and steps[0][0] != _FANOUT
+    return [s for s, _ in steps] if ok and not any(o for _, o in steps) else None
 
 
-def _resolve_steps(
-    current: Any,
-    steps: list[tuple[str, Any, bool]],
-    *,
-    walked: str = "",
-    fanout_as_stream: bool = False,
-) -> Any:
-    for idx, (kind, segment, optional) in enumerate(steps):
-        if kind == "fanout":
-            if not isinstance(current, list):
-                if optional:
-                    return [] if not fanout_as_stream else _FanoutStream([])
-                raise _path_error(f"{walked}[]", why="not_a_list")
-            remaining = steps[idx + 1 :]
-            mapped = [
-                _resolve_steps(
-                    item,
-                    remaining,
-                    walked=f"{walked}[{i}]",
-                    fanout_as_stream=False,
-                )
-                for i, item in enumerate(current)
-            ]
-            return _FanoutStream(mapped) if fanout_as_stream else mapped
-        if kind == "index":
-            walked += f"[{segment}]"
-            if not isinstance(current, list):
-                if optional:
-                    return None
-                raise _path_error(walked, why="not_a_list")
-            if segment >= len(current):
-                if optional:
-                    return None
-                raise _path_error(walked, why="index_out_of_range", length=len(current))
-            current = current[segment]
-            continue
-        walked += f".{segment}" if walked else segment
-        if not isinstance(current, dict):
-            if optional:
-                return None
-            raise _path_error(walked, why="not_an_object")
-        if segment not in current:
-            if optional:
-                return None
-            available = sorted(str(key) for key in current)[:20]
-            extra: dict[str, Any] = {"available_keys": available}
-            if len(current) > 20:
-                extra["available_keys_truncated"] = True
-            raise _path_error(walked, why="missing_field", **extra)
-        current = current[segment]
-    return current
+def _miss(code: str, pf: str, **kw) -> ValidationError:
+    return _bad("", "", code, path_fragment=pf, **kw)
 
 
-def resolve_path(payload: Any, segments: list[str | int]) -> Any:
-    """Resolve segments against the payload, raising when a step is missing."""
-    return _resolve_segments(payload, segments)
+def _resolve_steps(cur, steps, walked: str = "", stream: bool = False):
+    for idx, (seg, opt) in enumerate(steps):
+        if seg == _FANOUT:
+            if not isinstance(cur, list):
+                if opt:
+                    return _F() if stream else []
+                raise _miss("not_a_list", f"{walked}[]")
+            sub = steps[idx + 1 :]
+            res = [_resolve_steps(e, sub, f"{walked}[{i}]") for i, e in enumerate(cur)]
+            return _F(res) if stream else res
+        is_i = isinstance(seg, int)
+        walked += f"[{seg}]" if is_i else (f".{seg}" if walked else seg)
+        ok_i = is_i and isinstance(cur, list) and seg < len(cur)
+        ok_d = not is_i and isinstance(cur, dict) and seg in cur
+        if ok_i or ok_d:
+            cur = cur[seg]
+        elif opt:
+            return None
+        elif is_i:
+            ex = {"length": len(cur)} if isinstance(cur, list) else {}
+            raise _miss("index_out_of_range" if ex else "not_a_list", walked, **ex)
+        elif not isinstance(cur, dict):
+            raise _miss("not_an_object", walked)
+        else:
+            ks = sorted(str(k) for k in cur)
+            tr = {"available_keys_truncated": True} if len(cur) > 20 else {}
+            raise _miss("missing_field", walked, available_keys=ks[:20], **tr)
+    return cur
 
 
-def _path_error(field: str, *, why: str, **extra: Any) -> ValidationError:
-    return ValidationError(
-        "The projection path does not exist in this response.",
-        details={"path_fragment": field, "reason": why, **extra},
-    )
+def resolve_path(payload, segments):
+    """Resolve parsed segments against a payload, raising on missing steps."""
+    return _resolve_steps(payload, [(s, False) for s in segments])
 
 
-def _unsupported_expr(path: str, detail: str | None = None) -> ValidationError:
-    if path.lstrip().startswith("{"):
-        msg = (
-            "Object-literal construction '{...}' is not supported by --jq; use dotted paths or "
-            "filters such as '.data.field', '.data.items[].name', or '.data | keys'."
-        )
-    else:
-        msg = (
-            "Projection supports '.', dotted paths, '[index]', '[]' fan-out, '?' optional steps, "
-            "'|', '//', length, keys, keys_unsorted, values, type, first, last, empty, map(...), and select(...)."
-        )
-    if detail:
-        msg = f"{msg} ({detail})"
-    return ValidationError(msg, details={"reason": "unsupported_path", "path": path})
-
-
-def _split_top_level(expr: str, sep: str) -> list[str]:
-    parts: list[str] = []
-    paren = 0
-    bracket = 0
-    brace = 0
-    in_quote: str | None = None
-    escaped = False
-    start = 0
-    i = 0
-    sep_len = len(sep)
-    while i < len(expr):
-        ch = expr[i]
-        if in_quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\" and in_quote == '"':
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            i += 1
+def _scan(text: str, tok: str | None = None, *, kw: bool = False, fp: int = -1):
+    d, q, esc, parts, st, skip = 0, None, False, [], 0, -1
+    tl, el = len(tok or ""), len(text)
+    for i in range(max(0, fp), el):
+        ch = text[i]
+        if q:
+            esc = not esc and ch == "\\" and q == '"'
+            q = None if not esc and ch == q else q
             continue
         if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "(":
-            paren += 1
-        elif ch == ")":
-            paren = max(0, paren - 1)
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]":
-            bracket = max(0, bracket - 1)
-        elif ch == "{":
-            brace += 1
-        elif ch == "}":
-            brace = max(0, brace - 1)
-        elif paren == 0 and bracket == 0 and brace == 0 and expr.startswith(sep, i):
-            parts.append(expr[start:i].strip())
-            i += sep_len
-            start = i
+            q = ch
             continue
-        i += 1
-    parts.append(expr[start:].strip())
-    return parts
-
-
-def _strip_outer_parens(expr: str) -> str:
-    text = expr.strip()
-    while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        in_quote: str | None = None
-        escaped = False
-        wraps_all = True
-        for i, ch in enumerate(text):
-            if in_quote is not None:
-                if escaped:
-                    escaped = False
-                elif ch == "\\" and in_quote == '"':
-                    escaped = True
-                elif ch == in_quote:
-                    in_quote = None
+        d = max(0, d + (ch in "([{") - (ch in ")]}"))
+        if fp >= 0:
+            if ch == ")" and d == 0:
+                return i
+            continue
+        if tok and i >= skip and d == 0 and text.startswith(tok, i):
+            l_ok = i > 0 and (text[i - 1].isspace() or text[i - 1] in ")]\"'")
+            r_ok = i + tl < el and (text[i + tl].isspace() or text[i + tl] in "([\"'.")
+            if kw and not (l_ok and r_ok):
                 continue
-            if ch in ('"', "'"):
-                in_quote = ch
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and i < len(text) - 1:
-                    wraps_all = False
-                    break
-        if not wraps_all:
-            break
-        text = text[1:-1].strip()
-    return text
+            parts.append(text[st:i].strip())
+            skip = st = i + tl
+    return -1 if fp >= 0 else [*parts, text[st:].strip()]
 
 
-def _extract_call(text: str, name: str) -> str | None:
-    prefix = f"{name}("
-    if not text.startswith(prefix) or not text.endswith(")"):
-        return None
-    depth = 0
-    in_quote: str | None = None
-    escaped = False
-    for i, ch in enumerate(text):
-        if in_quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\" and in_quote == '"':
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return text[len(prefix) : -1].strip() if i == len(text) - 1 else None
-    return None
-
-
-def _split_keyword_top_level(expr: str, keyword: str) -> list[str]:
-    """Split on ` or ` / ` and ` outside quotes and delimiters."""
-    parts: list[str] = []
-    paren = 0
-    bracket = 0
-    brace = 0
-    in_quote: str | None = None
-    escaped = False
-    start = 0
-    i = 0
-    kw_len = len(keyword)
-    expr_len = len(expr)
-    while i < expr_len:
-        ch = expr[i]
-        if in_quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\" and in_quote == '"':
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "(":
-            paren += 1
-        elif ch == ")":
-            paren = max(0, paren - 1)
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]":
-            bracket = max(0, bracket - 1)
-        elif ch == "{":
-            brace += 1
-        elif ch == "}":
-            brace = max(0, brace - 1)
-        elif (
-            paren == 0
-            and bracket == 0
-            and brace == 0
-            and i > 0
-            and i + kw_len < expr_len
-            and expr.startswith(keyword, i)
-            and (expr[i - 1].isspace() or expr[i - 1] in (")", "]", '"', "'"))
-            and (
-                expr[i + kw_len].isspace()
-                or expr[i + kw_len] in ("(", "[", '"', "'", ".")
-            )
-        ):
-            parts.append(expr[start:i].strip())
-            i += kw_len
-            start = i
-            continue
-        i += 1
-    parts.append(expr[start:].strip())
-    return parts
-
-
-def _parse_literal(text: str) -> tuple[bool, Any]:
-    s = text.strip()
-    if s == "true":
-        return True, True
-    if s == "false":
-        return True, False
-    if s == "null":
-        return True, None
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        try:
-            return True, json.loads(s)
-        except ValueError:
-            return False, None
-    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
-        inner = s[1:-1]
-        i = 0
-        while i < len(inner):
-            if inner[i] == "\\":
-                if i + 1 >= len(inner):
-                    return False, None
-                i += 2
-                continue
-            if inner[i] == "'":
-                return False, None
-            i += 1
-        return True, inner
-    if _INT_LIT_RE.fullmatch(s):
-        return True, int(s)
-    if _FLOAT_LIT_RE.fullmatch(s):
-        return True, float(s)
-    return False, None
-
-
-def _compile_predicate(expr: str, original_path: str):
-    text = _strip_outer_parens(expr)
-    if not text:
-        raise _unsupported_expr(original_path, "empty predicate")
-
-    or_parts = _split_keyword_top_level(text, "or")
-    if len(or_parts) > 1:
-        sub = [_compile_predicate(part, original_path) for part in or_parts]
-        return lambda val: any(_is_truthy(fn(val)) for fn in sub)
-
-    and_parts = _split_keyword_top_level(text, "and")
-    if len(and_parts) > 1:
-        sub = [_compile_predicate(part, original_path) for part in and_parts]
-        return lambda val: all(_is_truthy(fn(val)) for fn in sub)
-
-    if text == "not":
-        return lambda val: not _is_truthy(val)
-    if len(text) > 3 and text.startswith("not") and text[3].isspace():
-        inner = _compile_predicate(text[4:], original_path)
-        return lambda val: not _is_truthy(inner(val))
-    not_arg = _extract_call(text, "not")
-    if not_arg is not None:
-        inner = _compile_predicate(not_arg, original_path)
-        return lambda val: not _is_truthy(inner(val))
-
-    for op in ("==", "!=", "<=", ">=", "<", ">"):
-        op_parts = _split_top_level(text, op)
-        if len(op_parts) == 2:
-            lhs_fn = _compile_value_expr(op_parts[0], original_path)
-            rhs_fn = _compile_value_expr(op_parts[1], original_path)
-            return _make_comparator(op, lhs_fn, rhs_fn)
-        if len(op_parts) > 2:
-            raise _unsupported_expr(original_path, f"chained '{op}'")
-
-    return _compile_value_expr(text, original_path)
-
-
-def _make_comparator(op: str, lhs_fn, rhs_fn):
-    def _eval(val: Any) -> bool:
-        left = _unwrap_stream(lhs_fn(val))
-        right = _unwrap_stream(rhs_fn(val))
-        if op == "==":
-            return (left == right and type(left) is type(right)) or (
-                isinstance(left, (int, float))
-                and not isinstance(left, bool)
-                and isinstance(right, (int, float))
-                and not isinstance(right, bool)
-                and left == right
-            )
-        if op == "!=":
-            return not (
-                (left == right and type(left) is type(right))
-                or (
-                    isinstance(left, (int, float))
-                    and not isinstance(left, bool)
-                    and isinstance(right, (int, float))
-                    and not isinstance(right, bool)
-                    and left == right
-                )
-            )
-        if (
-            left is None
-            or right is None
-            or isinstance(left, bool)
-            or isinstance(right, bool)
-        ):
-            return False
-        if type(left) is not type(right) and not (
-            isinstance(left, (int, float)) and isinstance(right, (int, float))
-        ):
-            return False
-        if op == "<":
-            return left < right
-        if op == "<=":
-            return left <= right
-        if op == ">":
-            return left > right
-        return left >= right
-
-    return _eval
-
-
-def _is_truthy(value: Any) -> bool:
-    return value is not _EMPTY and value is not None and value is not False
-
-
-def _compile_value_expr(expr: str, original_path: str):
-    text = _strip_outer_parens(expr)
-    if not text:
-        raise _unsupported_expr(original_path, "empty expression")
-    if "|" in text:
-        stages = _split_top_level(text, "|")
-        if len(stages) > 1:
-            return _compile_pipeline(text, original_path)
-
-    is_lit, lit_val = _parse_literal(text)
-    if is_lit:
-        return lambda _val, _v=lit_val: _v
-
-    for fn_name in ("contains", "startswith", "endswith", "has"):
-        arg_text = _extract_call(text, fn_name)
-        if arg_text is not None:
-            arg_fn = _compile_value_expr(arg_text, original_path)
-            return _make_string_or_key_fn(fn_name, arg_fn)
-
-    return _compile_stage(text, original_path)
-
-
-def _make_string_or_key_fn(fn_name: str, arg_fn):
-    def _eval(val: Any) -> bool:
-        target = _unwrap_stream(val)
-        arg = _unwrap_stream(arg_fn(val))
-        if fn_name == "has":
-            if isinstance(target, dict) and isinstance(arg, str):
-                return arg in target
-            if (
-                isinstance(target, list)
-                and isinstance(arg, int)
-                and not isinstance(arg, bool)
-            ):
-                return 0 <= arg < len(target)
-            return False
-        if not isinstance(arg, str):
-            return False
-        if fn_name == "contains":
-            if isinstance(target, str):
-                return arg in target
-            if isinstance(target, list):
-                return arg in target
-            return False
-        if not isinstance(target, str):
-            return False
-        if fn_name == "startswith":
-            return target.startswith(arg)
-        return target.endswith(arg)
-
-    return _eval
-
-
-def _apply_builtin(name: str, value: Any, original_path: str) -> Any:
-    if name == "empty":
+def _builtin(nm: str, val):
+    if isinstance(val, _F):
+        if nm in {"first", "last"}:
+            its = [i for i in val if i is not _EMPTY]
+            return _EMPTY if not its else its[0 if nm == "first" else -1]
+        return _apply(val, lambda x: _builtin(nm, x))
+    if nm == "empty":
         return _EMPTY
-    if name == "type":
-        if value is None:
-            return "null"
-        if isinstance(value, bool):
-            return "boolean"
-        if isinstance(value, (int, float)):
-            return "number"
-        if isinstance(value, str):
-            return "string"
-        if isinstance(value, list):
-            return "array"
-        if isinstance(value, dict):
-            return "object"
-        return type(value).__name__
-    if name == "length":
-        if value is None:
-            return 0
-        if isinstance(value, (str, list, dict)):
-            return len(value)
-        raise ValidationError(
-            "Cannot compute length of a scalar value.",
-            details={"reason": "invalid_jq_operand", "filter": "length"},
-        )
-    if name == "keys":
-        if isinstance(value, dict):
-            return sorted(str(k) for k in value)
-        if isinstance(value, list):
-            return list(range(len(value)))
-        raise ValidationError(
-            "keys requires an object or array.",
-            details={"reason": "invalid_jq_operand", "filter": "keys"},
-        )
-    if name == "keys_unsorted":
-        if isinstance(value, dict):
-            return list(value.keys())
-        if isinstance(value, list):
-            return list(range(len(value)))
-        raise ValidationError(
-            "keys_unsorted requires an object or array.",
-            details={"reason": "invalid_jq_operand", "filter": "keys_unsorted"},
-        )
-    if name == "values":
-        if isinstance(value, dict):
-            return list(value.values())
-        if isinstance(value, list):
-            return list(value)
-        raise ValidationError(
-            "values requires an object or array.",
-            details={"reason": "invalid_jq_operand", "filter": "values"},
-        )
-    if name == "first":
-        if isinstance(value, list):
-            if not value:
-                raise _path_error("first", why="index_out_of_range", length=0)
-            return value[0]
-        raise ValidationError(
-            "first requires an array.",
-            details={"reason": "invalid_jq_operand", "filter": "first"},
-        )
-    if name == "last":
-        if isinstance(value, list):
-            if not value:
-                raise _path_error("last", why="index_out_of_range", length=0)
-            return value[-1]
-        raise ValidationError(
-            "last requires an array.",
-            details={"reason": "invalid_jq_operand", "filter": "last"},
-        )
-    raise _unsupported_expr(original_path, f"unknown filter {name!r}")
+    if nm == "type":
+        return _TMAP.get(k := type(val).__name__, k)
+    if nm == "length":
+        if val is None or isinstance(val, (str, list, dict)):
+            return 0 if val is None else len(val)
+        raise _inv("Cannot compute length of a scalar value.", nm)
+    if nm in {"keys", "keys_unsorted", "values"}:
+        if isinstance(val, dict):
+            if nm == "keys":
+                return sorted(str(k) for k in val)
+            return list(val.values() if nm == "values" else val)
+        if isinstance(val, list):
+            return list(val) if nm == "values" else list(range(len(val)))
+        raise _inv(f"{nm} requires an object or array.", nm)
+    if not isinstance(val, list):
+        raise _inv(f"{nm} requires an array.", nm)
+    if not val:
+        raise _bad("", "", "index_out_of_range", path_fragment=nm, length=0)
+    return val[0 if nm == "first" else -1]
 
 
-def _compile_stage(stage: str, original_path: str):
-    text = _strip_outer_parens(stage)
-    if not text:
-        raise _unsupported_expr(original_path, "empty stage")
-
-    if "|" in text:
-        stages = _split_top_level(text, "|")
-        if len(stages) > 1:
-            return _compile_pipeline(text, original_path)
-
-    alt_parts = _split_top_level(text, "//")
-    if len(alt_parts) > 1:
-        if any(not p for p in alt_parts):
-            raise _unsupported_expr(original_path, "empty operand around '//'")
-        sub_fns = [_compile_value_expr(part, original_path) for part in alt_parts]
-
-        def _eval_alt_fns(item: Any, fns: list[Any]) -> Any:
-            last_res: Any = None
-            for idx, fn in enumerate(fns):
-                res = fn(item)
-                last_res = res
-                if isinstance(res, _FanoutStream):
-                    non_empty = [el for el in res.items if el is not _EMPTY]
-                    if not non_empty:
-                        if idx == len(fns) - 1:
-                            return _FanoutStream([])
-                        continue
-                    tail = fns[idx + 1 :]
-                    if not tail:
-                        return _FanoutStream(non_empty)
-                    mapped: list[Any] = []
-                    for el in non_empty:
-                        if _is_truthy(el):
-                            mapped.append(el)
-                        else:
-                            _append_alt_value(mapped, _eval_alt_fns(item, tail))
-                    return _FanoutStream(mapped)
-                if _is_truthy(res):
-                    return res
-            return last_res
-
-        def _eval_alt(val: Any) -> Any:
-            if isinstance(val, _FanoutStream):
-                mapped_items: list[Any] = []
-                for item in val.items:
-                    if item is _EMPTY:
-                        continue
-                    _append_alt_value(mapped_items, _eval_alt_fns(item, sub_fns))
-                return _FanoutStream(mapped_items)
-            return _eval_alt_fns(val, sub_fns)
-
-        return _eval_alt
-
-    is_lit, lit_val = _parse_literal(text)
-    if is_lit:
-        return lambda _val, _v=lit_val: _v
-
-    select_arg = _extract_call(text, "select")
-    if select_arg is not None:
-        pred_fn = _compile_predicate(select_arg, original_path)
-
-        def _eval_select(val: Any) -> Any:
-            if isinstance(val, _FanoutStream):
-                kept = [
-                    item
-                    for item in val.items
-                    if item is not _EMPTY and _is_truthy(pred_fn(item))
-                ]
-                return _FanoutStream(kept)
-            return val if _is_truthy(pred_fn(val)) else _EMPTY
-
-        return _eval_select
-
-    map_arg = _extract_call(text, "map")
-    if map_arg is not None:
-        inner_fn = _compile_pipeline(map_arg, original_path)
-
-        def _eval_map(val: Any) -> Any:
-            target = val.items if isinstance(val, _FanoutStream) else val
-            if not isinstance(target, list):
-                raise _path_error("map", why="not_a_list")
-            out = []
-            for item in target:
-                res = inner_fn(item)
-                if res is not _EMPTY:
-                    out.append(_unwrap_stream(res))
-            return out
-
-        return _eval_map
-
-    for fn_name in ("contains", "startswith", "endswith", "has"):
-        arg_text = _extract_call(text, fn_name)
-        if arg_text is not None:
-            arg_fn = _compile_value_expr(arg_text, original_path)
-            return _make_string_or_key_fn(fn_name, arg_fn)
-
-    if text in {
-        "length",
-        "keys",
-        "keys_unsorted",
-        "values",
-        "type",
-        "first",
-        "last",
-        "empty",
-    }:
-
-        def _eval_builtin(val: Any, _name: str = text) -> Any:
-            if isinstance(val, _FanoutStream):
-                if _name in {"first", "last"}:
-                    items = [i for i in val.items if i is not _EMPTY]
-                    if not items:
-                        return _EMPTY
-                    return items[0] if _name == "first" else items[-1]
-                return _FanoutStream(
-                    [
-                        _apply_builtin(_name, item, original_path)
-                        for item in val.items
-                        if item is not _EMPTY
-                    ]
-                )
-            return _apply_builtin(_name, val, original_path)
-
-        return _eval_builtin
-
-    if text.startswith("."):
-        steps = _parse_path_steps(text)
-        if steps is None:
-            raise _unsupported_expr(original_path)
-
-        def _eval_path(val: Any, _steps=steps) -> Any:
-            if not _steps:
-                return val
-            if isinstance(val, _FanoutStream):
-                mapped_items: list[Any] = []
-                for item in val.items:
-                    if item is _EMPTY:
-                        continue
-                    res = _resolve_steps(item, _steps, fanout_as_stream=True)
-                    if isinstance(res, _FanoutStream):
-                        mapped_items.extend(res.items)
-                    else:
-                        mapped_items.append(res)
-                return _FanoutStream(mapped_items)
-            return _resolve_steps(val, _steps, fanout_as_stream=True)
-
-        return _eval_path
-
-    raise _unsupported_expr(original_path)
+def _alt(fns: list, it):
+    last = None
+    for idx, n in enumerate(fns):
+        if not isinstance(last := _eval(n, it), _F):
+            if _ok(last):
+                return last
+            continue
+        ne, rest = [e for e in last if e is not _EMPTY], fns[idx + 1 :]
+        if not rest or not ne:
+            if not rest:
+                return _F(ne)
+            continue
+        out = []
+        for el in ne:
+            if _ok(el):
+                out.append(el)
+            else:
+                sub = _alt(rest, it)
+                xs = sub if isinstance(sub, _F) else (sub,)
+                out.extend(x for x in xs if x is not _EMPTY)
+        return _F(out)
+    return last
 
 
-def _compile_pipeline(expr: str, original_path: str):
-    stages = _split_top_level(expr.strip(), "|")
-    if not stages or any(not stage for stage in stages):
-        raise _unsupported_expr(original_path, "empty pipeline stage")
-    compiled = [_compile_stage(stage, original_path) for stage in stages]
-
-    def _run(payload: Any) -> Any:
-        current = payload
-        for fn in compiled:
-            if current is _EMPTY:
+def _eval(node, v):
+    op, arg = node
+    if op == "lit":
+        return arg
+    if op == "path":
+        return _apply(v, lambda x: _resolve_steps(x, arg, stream=True)) if arg else v
+    if op == "|":
+        for sub in arg:
+            if v is _EMPTY:
                 return _EMPTY
-            current = fn(current)
-        return current
+            v = _eval(sub, v)
+        return v
+    if op == "//":
+        return _apply(v, lambda it: _alt(arg, it))
+    if op in {"or", "and"}:
+        return (any if op == "or" else all)(_ok(_eval(s, v)) for s in arg)
+    if op == "not":
+        return not _ok(v if arg is None else _eval(arg, v))
+    if op in _CMPS:
+        a, b = _unwrap(_eval(arg[0], v)), _unwrap(_eval(arg[1], v))
+        same = type(a) is type(b) or {type(a), type(b)} <= {int, float}
+        if op in {"==", "!="}:
+            return (a == b) == (op == "==") if same else (op == "!=")
+        if not same or None in (a, b) or bool in (type(a), type(b)):
+            return False
+        return _OPS[op](a, b)
+    if op == "select":
+        return _apply(v, lambda x: x if _ok(_eval(arg, x)) else _EMPTY)
+    if op == "map":
+        tgt = list(v) if isinstance(v, _F) else v
+        if not isinstance(tgt, list):
+            raise _miss("not_a_list", "map")
+        return [_unwrap(r) for i in tgt if (r := _eval(arg, i)) is not _EMPTY]
+    if op in _STRF:
+        tgt, a = _unwrap(v), _unwrap(_eval(arg, v))
+        if op == "has":
+            if isinstance(tgt, dict):
+                return isinstance(a, str) and a in tgt
+            return isinstance(tgt, list) and type(a) is int and 0 <= a < len(tgt)
+        if not isinstance(a, str):
+            return False
+        if op == "contains":
+            return isinstance(tgt, (str, list)) and a in tgt
+        return isinstance(tgt, str) and getattr(tgt, op)(a)
+    return _builtin(arg, v)
 
-    return _run
+
+def _parse(raw: str, orig: str, pred: bool = False):
+    t = raw.strip()
+    while t.startswith("(") and t.endswith(")") and _scan(t, fp=0) == len(t) - 1:
+        t = t[1:-1].strip()
+    if not t:
+        raise _bad(orig, "empty predicate" if pred else "empty stage")
+    if pred:
+        for kw in ("or", "and"):
+            if len(ps := _scan(t, kw, kw=True)) > 1:
+                return kw, [_parse(p, orig, True) for p in ps]
+        if t == "not":
+            return "not", None
+        na = t[3:] if len(t) > 3 and t.startswith("not") and t[3].isspace() else None
+        if na is None and t.startswith("not(") and _scan(t, fp=3) == len(t) - 1:
+            na = t[4:-1]
+        if na is not None:
+            return "not", _parse(na, orig, True)
+        for op in _CMPS:
+            if len(ps := _scan(t, op)) == 2:
+                return op, (_parse(ps[0], orig), _parse(ps[1], orig))
+            if len(ps) > 2:
+                raise _bad(orig, f"chained '{op}'")
+    sp = (("|", "empty pipeline stage"), ("//", "empty operand around '//'"))
+    for sep, msg in sp:
+        if len(ps := _scan(t, sep)) > 1:
+            if any(not s for s in ps):
+                raise _bad(orig, msg)
+            return sep, [_parse(s, orig) for s in ps]
+    if t in _LITS:
+        return "lit", _LITS[t]
+    if len(t) >= 2 and t[0] == '"' == t[-1]:
+        with suppress(ValueError):
+            return "lit", json.loads(t)
+    for rx, fn in ((_SQ, lambda s: s[1:-1]), (_INT, int), (_FLT, float)):
+        if rx.fullmatch(t):
+            return "lit", fn(t)
+    if (m := _CALL.match(t)) and _scan(t, fp=len(nm := m.group(1))) == len(t) - 1:
+        arg = t[len(nm) + 1 : -1].strip()
+        if nm in {"select", "map", *_STRF}:
+            return nm, _parse(arg, orig, nm == "select")
+    if t in _BLT:
+        return "blt", t
+    if t.startswith(".") and (st := _parse_steps(t)) is not None:
+        return "path", st
+    raise _bad(orig)
 
 
-def project_response(payload: dict[str, Any], *, path: str) -> Any:
-    """Return the projected value for `path`, or None when the response is not successful.
-
-    A failed response is never projected: the caller must print the error rather
-    than a value that does not exist. Syntax validation always runs first.
-    """
+def project_response(payload: dict, *, path: str):
+    """Return the projected value for path, or None when the response failed."""
     if len(path) > MAX_PATH_LENGTH:
-        raise ValidationError(
-            "Projection path is too long.",
-            details={"length": len(path), "max": MAX_PATH_LENGTH},
-        )
-    evaluator = _compile_pipeline(path, path)
-    if not payload.get("ok"):
-        return None
-    return _unwrap_stream(evaluator(payload))
+        det = {"length": len(path), "max": MAX_PATH_LENGTH}
+        raise ValidationError("Projection path is too long.", details=det)
+    if not path.strip():
+        raise _bad(path, "empty pipeline stage")
+    node = _parse(path, path)
+    return None if not payload.get("ok") else _unwrap(_eval(node, payload))
 
 
-def render_value_only(
-    payload: Any,
-    *,
-    pretty: bool = False,
-    compact: bool = False,
-) -> str:
-    """Render a projected value for direct shell use.
-
-    Scalars print as plain text so `$(...)` yields the value itself. Structures
-    stay JSON, because a lossy text form would hide the shape.
-    """
+def render_value_only(payload, *, pretty: bool = False, compact: bool = False) -> str:
+    """Render a projected value as plain text for scalars or JSON for structures."""
     if payload is _EMPTY or payload is None:
         return ""
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, bool):
-        return "true" if payload else "false"
-    if isinstance(payload, (int, float)):
+    if isinstance(payload, (int, float, str)) and not isinstance(payload, bool):
         return str(payload)
-    if pretty:
-        return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
-    if compact:
-        return json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-        )
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    kw = {"indent": 2} if pretty else ({"separators": (",", ":")} if compact else {})
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, **kw)

@@ -1,591 +1,248 @@
-"""Configuration profile commands."""
+"""Configuration profile and fleet status commands."""
 
 from __future__ import annotations
 
 import sys
 from argparse import ArgumentParser, Namespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from ..core.control_input import register_dry_run_option, register_write_confirmation
-from ..core.read_deadline import register_read_timeout
+from . import _helpers as _h
 
-if TYPE_CHECKING:
-    from ..core.context import CLIContext
-
-
-def handle_config_check(
-    args: Namespace,
-    context: CLIContext,
-    *,
-    check_tenant: bool | None = None,
-    check_probes: bool | None = None,
-) -> dict[str, Any]:
-    from ..resources.config_check import run_config_check
-
-    return run_config_check(
-        args,
-        context,
-        check_tenant=check_tenant,
-        check_probes=check_probes,
-    )
+_TREE = "+ configure ;; Save GPUStack connection settings to a local profile. ;; handle_configure ;; req=0 || --url ;; ;; GPUStack service root URL to store; no connection is made. || @mx || --api-key ;; ;; Explicit key value; prefer --api-key-file or --api-key-stdin to avoid exposing secrets in argv. || --api-key-file ;; ;; Read a UTF-8 key from a private regular file (maximum 8192 bytes). || --api-key-stdin ;; act=bool ;; Read a single key from piped stdin, never from a TTY (maximum 8192 bytes). || @mx0 || --no-default ;; act=bool ;; Save the profile without making it the default profile. || --check ;; act=bool ;; Verify local config and read-only GPUStack management connectivity after saving. || --check-tenant ;; act=bool ;; Verify connectivity and probe caller identity and organization scope (read-only) after saving. || @rt\n+ config ;; Inspect local profiles and select the default connection profile. ;; ;; req=N ;; sub=subcommand:1 || ++ get ;; Show the selected effective configuration without revealing secrets. ;; handle_config_get ;; req=0 || ++ check ;; Check local configuration and read-only GPUStack management connectivity. ;; handle_config_check ;; req=0 || --check-tenant ;; act=bool ;; Probe caller identity, organization memberships, and effective X-Organization-Id scope (read-only). || --probes ;; act=bool ;; Also probe unauthenticated /healthz, /readyz, and /version server endpoints. || @rt || ++ whoami ;; Show caller identity, visible organizations, and effective organization scope (read-only). ;; handle_config_whoami || @rt || ++ list ;; List configured profiles without revealing secrets. ;; handle_config_list ;; req=0 || ++ use ;; Select an existing local default profile; never change Server defaults. ;; handle_config_use ;; req=0 || target_profile ;; mv=PROFILE ;; Existing profile to use by default in later commands. || ++ clear-key ;; Remove one profile's locally saved key; never revoke it on Server. ;; handle_clear_key ;; req=0 || target_profile ;; mv=PROFILE || @dry || @yes || ++ delete ;; Remove one local profile from config.toml; never revoke keys on Server. ;; handle_config_delete ;; req=0 || target_profile ;; mv=PROFILE || @dry || @yes"
+_STATUS_DESC = "Show a read-only overview of clusters, workers, GPUs, models, and routes. Reads inventory collections only; no write or inference request is sent."
+_ENV_MSG = "Environment credentials still apply; remote keys and backups are unchanged."
 
 
-def handle_config_whoami(args: Namespace, context: CLIContext) -> dict[str, Any]:
-    from ..resources.config_check import run_config_whoami
-
-    return run_config_whoami(args, context)
+def handle_config_check(a: Namespace, ctx: Any, **kw: Any) -> dict[str, Any]:
+    return _h.imp("resources.config_check").run_config_check(a, ctx, **kw)
 
 
-def register(subparsers: Any, *, parents: tuple[ArgumentParser, ...]) -> None:
-    configure_parser = subparsers.add_parser(
-        "configure",
-        help="Save GPUStack connection settings to a local profile.",
-        parents=list(parents),
-    )
-    configure_parser.set_defaults(
-        handler=handle_configure,
-        requires_settings=False,
-    )
-    configure_parser.add_argument(
-        "--url", help="GPUStack service root URL to store; no connection is made."
-    )
-    credentials = configure_parser.add_mutually_exclusive_group()
-    credentials.add_argument(
-        "--api-key",
-        help="Explicit key value; prefer --api-key-file or --api-key-stdin to avoid exposing secrets in argv.",
-    )
-    credentials.add_argument(
-        "--api-key-file",
-        help="Read a UTF-8 key from a private regular file (maximum 8192 bytes).",
-    )
-    credentials.add_argument(
-        "--api-key-stdin",
-        action="store_true",
-        help="Read a single key from piped stdin, never from a TTY (maximum 8192 bytes).",
-    )
-    configure_parser.add_argument(
-        "--no-default",
-        action="store_true",
-        help="Save the profile without making it the default profile.",
-    )
-    configure_parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Verify local config and read-only GPUStack management connectivity after saving.",
-    )
-    configure_parser.add_argument(
-        "--check-tenant",
-        action="store_true",
-        help="Verify connectivity and probe caller identity and organization scope (read-only) after saving.",
-    )
-    register_read_timeout(configure_parser)
-
-    config_parser = subparsers.add_parser(
-        "config",
-        help="Inspect local profiles and select the default connection profile.",
-        parents=list(parents),
-    )
-
-    children = config_parser.add_subparsers(dest="subcommand", required=True)
-
-    get_parser = children.add_parser(
-        "get",
-        help="Show the selected effective configuration without revealing secrets.",
-        parents=list(parents),
-    )
-    get_parser.set_defaults(
-        handler=handle_config_get,
-        requires_settings=False,
-    )
-
-    check_parser = children.add_parser(
-        "check",
-        help="Check local configuration and read-only GPUStack management connectivity.",
-        parents=list(parents),
-    )
-    check_parser.add_argument(
-        "--check-tenant",
-        action="store_true",
-        help="Probe caller identity, organization memberships, and effective X-Organization-Id scope (read-only).",
-    )
-    check_parser.add_argument(
-        "--probes",
-        action="store_true",
-        help="Also probe unauthenticated /healthz, /readyz, and /version server endpoints.",
-    )
-    register_read_timeout(check_parser)
-    check_parser.set_defaults(
-        handler=handle_config_check,
-        requires_settings=False,
-    )
-
-    whoami_parser = children.add_parser(
-        "whoami",
-        help="Show caller identity, visible organizations, and effective organization scope (read-only).",
-        parents=list(parents),
-    )
-    register_read_timeout(whoami_parser)
-    whoami_parser.set_defaults(
-        handler=handle_config_whoami,
-        requires_settings=True,
-    )
-
-    list_parser = children.add_parser(
-        "list",
-        help="List configured profiles without revealing secrets.",
-        parents=list(parents),
-    )
-    list_parser.set_defaults(
-        handler=handle_config_list,
-        requires_settings=False,
-    )
-
-    use_parser = children.add_parser(
-        "use",
-        help="Select an existing local default profile; never change Server defaults.",
-        parents=list(parents),
-    )
-    use_parser.add_argument(
-        "target_profile",
-        metavar="PROFILE",
-        help="Existing profile to use by default in later commands.",
-    )
-    use_parser.set_defaults(handler=handle_config_use, requires_settings=False)
-    clear_parser = children.add_parser(
-        "clear-key",
-        help="Remove one profile's locally saved key; never revoke it on Server.",
-        parents=list(parents),
-    )
-    clear_parser.add_argument("target_profile", metavar="PROFILE")
-    register_dry_run_option(clear_parser)
-    register_write_confirmation(clear_parser)
-    clear_parser.set_defaults(handler=handle_clear_key, requires_settings=False)
-
-    delete_parser = children.add_parser(
-        "delete",
-        help="Remove one local profile from config.toml; never revoke keys on Server.",
-        parents=list(parents),
-    )
-    delete_parser.add_argument("target_profile", metavar="PROFILE")
-    register_dry_run_option(delete_parser)
-    register_write_confirmation(delete_parser)
-    delete_parser.set_defaults(handler=handle_config_delete, requires_settings=False)
+def handle_config_whoami(a: Namespace, ctx: Any) -> dict[str, Any]:
+    return _h.imp("resources.config_check").run_config_whoami(a, ctx)
 
 
-def handle_config_delete(args: Namespace, context: CLIContext) -> dict:
-    from ..core.config import (
-        delete_config_profile,
-        load_config,
-        select_config_profile,
-    )
-    from ..core.control_input import build_dry_run_preview
-    from ..core.errors import ArgumentError
-    from ..output import render_success
-
-    if args.profile is not None and args.profile != args.target_profile:
-        raise ArgumentError(
-            "Remove the conflicting --profile; config delete selects PROFILE explicitly."
-        )
-    if getattr(args, "dry_run", False):
-        document = load_config()
-        select_config_profile(document, profile=args.target_profile)
-        remaining = sorted(k for k in document.profiles if k != args.target_profile)
-        default_profile = document.default_profile
-        if default_profile == args.target_profile:
-            default_profile = (
-                "default"
-                if "default" in remaining
-                else (remaining[0] if len(remaining) == 1 else None)
-            )
-        from ..core.redaction import scrub_public_text
-
-        public_profile = scrub_public_text(args.target_profile)
-        return render_success(
-            summary=f"Dry-run preview for deleting local profile {public_profile}; no changes were written.",
-            data=build_dry_run_preview(
-                operation="config delete",
-                method="LOCAL_WRITE",
-                path=str(document.path),
-                payload={"profile": args.target_profile, "delete": True},
-                details={
-                    "config_file": str(document.path),
-                    "profile": args.target_profile,
-                    "deleted": True,
-                    "default_profile": default_profile,
-                    "remaining_profiles": remaining,
-                    "remote_revocation": "not_requested",
-                },
-            ),
-        )
-    from ..core.redaction import scrub_public_text
-
-    document = delete_config_profile(args.target_profile)
-    public_profile = scrub_public_text(args.target_profile)
-    return render_success(
-        summary=f"Deleted local profile {public_profile}.",
-        data={
-            "config_file": str(document.path),
-            "profile": args.target_profile,
-            "deleted": True,
-            "default_profile": document.default_profile,
-            "remaining_profiles": sorted(document.profiles),
-            "remote_write": False,
-            "remote_revocation": "not_requested",
-        },
-        warnings=[
-            {
-                "code": "environment_overrides_preserved",
-                "message": "Environment credentials still apply; remote keys and backups are unchanged.",
-                "details": {},
-            }
-        ],
-    )
+def register(sp: Any, *, parents: tuple[ArgumentParser, ...]) -> None:
+    _h.reg_tree(sp, _TREE, globals(), parents=parents)
 
 
-def handle_clear_key(args: Namespace, context: CLIContext) -> dict:
-    from ..core.config import (
-        clear_config_key,
-        load_config,
-        select_config_profile,
-    )
-    from ..core.control_input import build_dry_run_preview
-    from ..core.errors import ArgumentError
-    from ..output import render_success
-
-    if args.profile is not None and args.profile != args.target_profile:
-        raise ArgumentError(
-            "Remove the conflicting --profile; clear-key selects PROFILE explicitly."
-        )
-    if getattr(args, "dry_run", False):
-        from ..core.redaction import scrub_public_text
-
-        document = load_config()
-        _, selected = select_config_profile(document, profile=args.target_profile)
-        changed = selected is not None and selected.api_key is not None
-        public_profile = scrub_public_text(args.target_profile)
-        return render_success(
-            summary=f"Dry-run preview for clearing locally saved key on profile {public_profile}; no changes were written.",
-            data=build_dry_run_preview(
-                operation="config clear-key",
-                method="LOCAL_WRITE",
-                path=str(document.path),
-                payload={"profile": args.target_profile, "clear_api_key": True},
-                details={
-                    "config_file": str(document.path),
-                    "profile": args.target_profile,
-                    "changed": changed,
-                    "api_key_set": False,
-                    "remote_revocation": "not_requested",
-                },
-            ),
-        )
-    from ..core.redaction import scrub_public_text
-
-    document, changed = clear_config_key(args.target_profile)
-    public_profile = scrub_public_text(args.target_profile)
-    return render_success(
-        summary=f"Cleared locally saved key for profile {public_profile}."
-        if changed
-        else f"Profile {public_profile} has no saved key.",
-        data={
-            "config_file": str(document.path),
-            "profile": args.target_profile,
-            "changed": changed,
-            "api_key_set": False,
-            "remote_write": False,
-            "remote_revocation": "not_requested",
-        },
-        warnings=[
-            {
-                "code": "environment_overrides_preserved",
-                "message": "Environment credentials still apply; remote keys and backups are unchanged.",
-                "details": {},
-            }
-        ],
-    )
+def register_status(sp: Any, *, parents: tuple[ArgumentParser, ...]) -> None:
+    """Register the top-level status command."""
+    st = sys.modules.get(f"{__package__}.status")
+    fn = getattr(st, "handle", handle_status) if st else handle_status
+    opts = "--cluster-id ;; t=pid ;; Filter clusters, workers, GPUs, and models by one positive cluster ID.\n@rt"
+    h = "Show a read-only overview of clusters, workers, GPUs, models, and routes."
+    kw = {"handler": fn, "requires_settings": True, "description": _STATUS_DESC}
+    _h.add_sub(sp, "status", h, parents=parents, opts=opts, **kw)
 
 
-def handle_config_use(args: Namespace, context: CLIContext) -> dict:
-    from ..core.config import use_config_profile
-    from ..core.errors import ArgumentError
-    from ..output import render_success
-
-    if args.profile is not None and args.profile != args.target_profile:
-        raise ArgumentError(
-            "config use takes its target from PROFILE; remove the conflicting --profile."
-        )
-    from ..core.redaction import scrub_public_text
-
-    document = use_config_profile(args.target_profile)
-    return render_success(
-        summary=f"Selected local default profile {scrub_public_text(document.default_profile)}.",
-        data={
-            "config_file": str(document.path),
-            "default_profile": document.default_profile,
-            "profile": document.default_profile,
-            "profile_values": _public_profile_values(
-                document.profiles[document.default_profile]
-            ),
-            "remote_write": False,
-        },
-        warnings=[
-            {
-                "code": "environment_overrides_preserved",
-                "message": "Environment variables still override profile values; inspect config get before remote operations.",
-                "details": {},
-            }
-        ],
-    )
+def handle_status(a: Namespace, ctx: Any) -> dict[str, Any]:
+    """Collect and return the read-only fleet status summary."""
+    kw = {"cluster_id": getattr(a, "cluster_id", None), **_h.org_kw(ctx)}
+    fs = _h.imp("resources.fleet_status").collect_fleet_status
+    data, warnings = fs(_h.client_of(ctx), **kw)
+    return _h.ok(_format_status_summary(data), data, warnings or None)
 
 
-def handle_configure(args: Namespace, context: CLIContext) -> dict:
-    from ..core.config import Settings, save_config_profile
-    from ..core.credential_input import read_credential
-    from ..core.errors import ArgumentError, CLIError
-    from ..output import render_success
+def _format_status_summary(data: dict[str, Any]) -> str:
+    cid, g = data.get("filters", {}).get("cluster_id"), data.get
+    pfx = f"Cluster {cid} status" if cid is not None else "Fleet status"
+    if data.get("healthy"):
+        ns = {"clusters": "clusters", "workers": "workers", "models": "models ready"}
+        ps = []
+        for k, n in ns.items():
+            ps.append(f"{g(k, {}).get('ready', 0)}/{g(k, {}).get('count', 0)} {n}")
+        return f"{pfx}: healthy ({', '.join(ps)})."
+    if deg := data.get("degraded_sections") or []:
+        return f"{pfx}: degraded ({len(deg)} section(s) unavailable)."
+    return f"{pfx}: attention needed ({len(data.get('attention') or [])} issue(s))."
 
-    interactive = sys.stdin.isatty() and not getattr(args, "no_input", False)
-    key = read_credential(
-        value=args.api_key, path=args.api_key_file, use_stdin=args.api_key_stdin
-    )
-    url = args.url.strip() if args.url else None
-    missing = [
-        option for option, value in (("--url", url), ("--api-key", key)) if not value
-    ]
-    if missing and not interactive:
-        raise ArgumentError(
-            "configure requires explicit connection inputs with --no-input or outside a TTY; use --api-key-file or --api-key-stdin for the key.",
-            details={"missing": missing},
-        )
-    # A complete explicit request must never wait for optional profile/tenant input.
-    prompting = interactive and bool(missing)
-    profile = _profile_arg(args) or (
-        _prompt("Save as profile [default]: ", "default") if prompting else "default"
-    )
-    organization_id = _organization_id_arg(args)
-    if prompting and organization_id is None:
-        organization_id = _prompt("Organization ID (optional): ", required=False)
-    settings = Settings(
-        gpustack_url=url or _prompt("GPUStack URL: "),
-        gpustack_api_key=key
-        or read_credential(value=_prompt("API Key: ", secret=True)),
-        gpustack_organization_id=organization_id,
-    )
-    document = save_config_profile(
-        profile=profile,
-        settings=settings,
-        make_default=not bool(getattr(args, "no_default", False)),
-    )
-    saved_profile = document.profiles[profile]
-    saved_data = {
-        "config_file": str(document.path),
-        "profile": profile,
-        "default_profile": document.default_profile,
-        "values": _public_profile_values(saved_profile),
-    }
-    from ..core.redaction import scrub_public_text
 
-    public_profile = scrub_public_text(profile)
-    check_tenant = bool(getattr(args, "check_tenant", False))
-    if not getattr(args, "check", False) and not check_tenant:
-        return render_success(
-            summary=f"Saved gpustackctl profile {public_profile}.",
-            data=saved_data,
-        )
-    check_ns = Namespace(
-        profile=profile,
-        organization_id=organization_id,
-        check_tenant=check_tenant,
-        read_timeout=getattr(args, "read_timeout", None),
-    )
+def _ewarn(msg: str) -> list[dict[str, Any]]:
+    return [{"code": "environment_overrides_preserved", "message": msg, "details": {}}]
+
+
+def _prof_mut(a: Namespace, op: str, *, clear: bool) -> dict[str, Any]:
+    if a.profile is not None and a.profile != a.target_profile:
+        m = f"Remove the conflicting --profile; {op} selects PROFILE explicitly."
+        _h.fail("A", m)
+    cfg, tgt = _h.imp("core.config"), a.target_profile
+    pub, dry = _h.scr(tgt), getattr(a, "dry_run", False)
+    if dry:
+        doc = cfg.load_config()
+        _, sel = cfg.select_config_profile(doc, profile=tgt)
+        det: dict[str, Any] = {"config_file": str(doc.path), "profile": tgt}
+        det["remote_revocation"] = "not_requested"
+        if clear:
+            has_k = sel is not None and sel.api_key is not None
+            det |= {"changed": has_k, "api_key_set": False}
+        else:
+            rem, dflt = sorted(k for k in doc.profiles if k != tgt), doc.default_profile
+            if dflt == tgt:
+                fb = rem[0] if len(rem) == 1 else None
+                dflt = "default" if "default" in rem else fb
+            det |= {"deleted": True, "default_profile": dflt, "remaining_profiles": rem}
+        pl = {"profile": tgt, ("clear_api_key" if clear else "delete"): True}
+        what = "clearing locally saved key on" if clear else "deleting local"
+        m = _h.dry_msg(f"{what} profile {pub}")
+        return _h.dry_ok(m, f"config {op}", "LOCAL_WRITE", str(doc.path), pl, det)
+    if clear:
+        doc, chg = cfg.clear_config_key(tgt)
+        m = f"Profile {pub} has no saved key."
+        if chg:
+            m = f"Cleared locally saved key for profile {pub}."
+        ex: dict[str, Any] = {"changed": chg, "api_key_set": False}
+    else:
+        doc = cfg.delete_config_profile(tgt)
+        m = f"Deleted local profile {pub}."
+        ex = {"deleted": True, "default_profile": doc.default_profile}
+        ex["remaining_profiles"] = sorted(doc.profiles)
+    d = {"config_file": str(doc.path), "profile": tgt, **ex}
+    d |= {"remote_write": False, "remote_revocation": "not_requested"}
+    return _h.ok(m, d, _ewarn(_ENV_MSG))
+
+
+def handle_config_delete(a: Namespace, _ctx: Any) -> dict[str, Any]:
+    return _prof_mut(a, "delete", clear=False)
+
+
+def handle_clear_key(a: Namespace, _ctx: Any) -> dict[str, Any]:
+    return _prof_mut(a, "clear-key", clear=True)
+
+
+def handle_config_use(a: Namespace, _ctx: Any) -> dict[str, Any]:
+    if a.profile is not None and a.profile != a.target_profile:
+        m = "config use takes its target from PROFILE; remove the conflicting --profile."
+        _h.fail("A", m)
+    doc = _h.imp("core.config").use_config_profile(a.target_profile)
+    dp = doc.default_profile
+    d = {"config_file": str(doc.path), "default_profile": dp, "profile": dp}
+    d["profile_values"] = _public_profile_values(doc.profiles[dp])
+    d["remote_write"] = False
+    m = "Environment variables still override profile values; inspect config get before remote operations."
+    return _h.ok(f"Selected local default profile {_h.scr(dp)}.", d, _ewarn(m))
+
+
+def handle_configure(a: Namespace, ctx: Any) -> dict[str, Any]:
+    cfg, err = _h.imp("core.config"), _h.imp("core.errors")
+    rc = _h.imp("core.file_input").read_credential
+    tty = sys.stdin.isatty() and not getattr(a, "no_input", False)
+    key = rc(value=a.api_key, path=a.api_key_file, use_stdin=a.api_key_stdin)
+    url = a.url.strip() if a.url else None
+    missing = [o for o, v in (("--url", url), ("--api-key", key)) if not v]
+    if missing and not tty:
+        m = "configure requires explicit connection inputs with --no-input or outside a TTY; use --api-key-file or --api-key-stdin for the key."
+        _h.fail("A", m, details={"missing": missing})
+    prompting, dflt_p = tty and bool(missing), "default"
+    if prompting:
+        dflt_p = _prompt("Save as profile [default]: ", "default")
+    prof, org = _profile_arg(a) or dflt_p, _organization_id_arg(a)
+    if prompting and org is None:
+        org = _prompt("Organization ID (optional): ", required=False)
+    ak = key or rc(value=_prompt("API Key: ", secret=True))
+    gu = url or _prompt("GPUStack URL: ")
+    skw = {"gpustack_url": gu, "gpustack_api_key": ak, "gpustack_organization_id": org}
+    st, mk_dflt = cfg.Settings(**skw), not bool(getattr(a, "no_default", False))
+    doc = cfg.save_config_profile(profile=prof, settings=st, make_default=mk_dflt)
+    dp = doc.default_profile
+    saved = {"config_file": str(doc.path), "profile": prof, "default_profile": dp}
+    saved["values"] = _public_profile_values(doc.profiles[prof])
+    pub, ct = _h.scr(prof), bool(getattr(a, "check_tenant", False))
+    if not getattr(a, "check", False) and not ct:
+        return _h.ok(f"Saved gpustackctl profile {pub}.", saved)
+    rt = getattr(a, "read_timeout", None)
+    cns = Namespace(profile=prof, organization_id=org, check_tenant=ct, read_timeout=rt)
     try:
-        check_result = handle_config_check(
-            check_ns,
-            context,
-            check_tenant=check_tenant,
-        )
-    except CLIError as exc:
-        if not isinstance(exc.data, dict):
-            exc.data = {}
-        exc.data["saved_profile"] = saved_data
+        chk = handle_config_check(cns, ctx, check_tenant=ct)
+    except err.CLIError as exc:
+        ed = exc.data if isinstance(exc.data, dict) else {}
+        exc.data = {**ed, "saved_profile": saved}
         raise
-    return render_success(
-        summary=f"Saved and verified gpustackctl profile {public_profile}.",
-        data={
-            **saved_data,
-            "check": check_result["data"],
-        },
-        warnings=check_result.get("warnings", []),
-    )
+    d, w = {**saved, "check": chk["data"]}, chk.get("warnings", [])
+    return _h.ok(f"Saved and verified gpustackctl profile {pub}.", d, w)
 
 
-def handle_config_get(args: Namespace, context: CLIContext) -> dict:
+def handle_config_get(a: Namespace, _ctx: Any) -> dict[str, Any]:
     import os
     from dataclasses import replace
 
-    from ..core.config import (
-        default_config_path,
-        is_pure_env_override,
-        load_config,
-        load_settings,
-    )
-    from ..core.errors import ConfigError
-    from ..core.urls import public_config_url
-    from ..output import render_success
-
-    requested_profile = _profile_arg(args)
-    warnings: list[dict[str, Any]] = []
-    if is_pure_env_override(profile=requested_profile):
-        settings = load_settings(profile=None)
+    cfg, err = _h.imp("core.config"), _h.imp("core.errors")
+    req_p, warnings, doc = _profile_arg(a), [], None
+    if cfg.is_pure_env_override(profile=req_p):
+        st = cfg.load_settings(profile=None)
         try:
-            document = load_config()
-            config_file = str(document.path)
-            config_exists = document.exists
-            default_profile = document.default_profile
-            selected_profile = (
-                document.profiles.get(settings.profile)
-                if settings.profile is not None
-                else None
-            )
-        except ConfigError as exc:
-            config_path = default_config_path()
-            config_file = str(exc.details.get("path") or config_path)
-            config_exists = os.path.lexists(config_path)
-            default_profile = None
-            selected_profile = None
-            reason = str(exc.details.get("reason") or "config_file_warning")
-            warn_details = dict(exc.details)
-            if reason == "config_credentials_not_private":
-                warn_details.setdefault(
-                    "suggested_commands", [f"chmod 600 {config_file}"]
-                )
-            warnings.append(
-                {
-                    "code": reason,
-                    "message": exc.message,
-                    "details": warn_details,
-                }
-            )
+            doc = cfg.load_config()
+        except err.ConfigError as exc:
+            cp = cfg.default_config_path()
+            cf, cex = str(exc.details.get("path") or cp), os.path.lexists(cp)
+            dflt, sel = None, None
+            rsn = str(exc.details.get("reason") or "config_file_warning")
+            wd = dict(exc.details)
+            if rsn == "config_credentials_not_private":
+                wd.setdefault("suggested_commands", [f"chmod 600 {cf}"])
+            warnings.append({"code": rsn, "message": exc.message, "details": wd})
     else:
-        document = load_config()
-        settings = load_settings(profile=requested_profile, document=document)
-        config_file = str(document.path)
-        config_exists = document.exists
-        default_profile = document.default_profile
-        selected_profile = (
-            document.profiles.get(settings.profile)
-            if settings.profile is not None
-            else None
-        )
-    profile_name = settings.profile
-    organization_id = _organization_id_arg(args)
-    if organization_id is not None:
-        settings = replace(
-            settings,
-            gpustack_organization_id=organization_id,
-            sources={
-                **settings.sources,
-                "organization_id": "argument:--organization-id",
-            },
-        )
-    return render_success(
-        summary="Loaded gpustackctl configuration.",
-        data={
-            "config_file": config_file,
-            "config_exists": config_exists,
-            "profile": profile_name,
-            "default_profile": default_profile,
-            "values": {
-                "url": public_config_url(settings.gpustack_url),
-                "api_key_set": settings.gpustack_api_key is not None,
-                "organization_id": settings.gpustack_organization_id,
-            },
-            "profile_values": _public_profile_values(selected_profile),
-            "sources": settings.sources,
-        },
-        warnings=warnings,
-    )
+        doc = cfg.load_config()
+        st = cfg.load_settings(profile=req_p, document=doc)
+    if doc is not None:
+        cf, cex, dflt = str(doc.path), doc.exists, doc.default_profile
+        sel = doc.profiles.get(st.profile) if st.profile else None
+    if (org := _organization_id_arg(a)) is not None:
+        srcs = {**st.sources, "organization_id": "argument:--organization-id"}
+        st = replace(st, gpustack_organization_id=org, sources=srcs)
+    u = _h.imp("core.value_utils").public_config_url(st.gpustack_url)
+    vals = {"url": u, "api_key_set": st.gpustack_api_key is not None}
+    vals["organization_id"] = st.gpustack_organization_id
+    pv, src = _public_profile_values(sel), st.sources
+    d = {"config_file": cf, "config_exists": cex, "profile": st.profile}
+    d |= {"default_profile": dflt, "values": vals, "profile_values": pv, "sources": src}
+    return _h.ok("Loaded gpustackctl configuration.", d, warnings)
 
 
-def handle_config_list(args: Namespace, context: CLIContext) -> dict:
-    from ..core.config import load_config_for_listing
-    from ..output import render_success
-
-    document, warning = load_config_for_listing()
-    profiles = [
-        {
-            "name": name,
-            "default": name == document.default_profile,
-            **_public_profile_values(profile),
-        }
-        for name, profile in sorted(document.profiles.items())
-    ]
-    return render_success(
-        summary=f"Found {len(profiles)} gpustackctl profile(s).",
-        data={
-            "config_file": str(document.path),
-            "config_exists": document.exists,
-            "default_profile": document.default_profile,
-            "profiles": profiles,
-        },
-        warnings=[warning] if warning is not None else [],
-    )
+def handle_config_list(_args: Namespace, _ctx: Any) -> dict[str, Any]:
+    doc, warn = _h.imp("core.config").load_config_for_listing()
+    profs = []
+    for n, p in sorted(doc.profiles.items()):
+        item = {"name": n, "default": n == doc.default_profile}
+        profs.append(item | _public_profile_values(p))
+    d = {"config_file": str(doc.path), "config_exists": doc.exists}
+    d["default_profile"], d["profiles"] = doc.default_profile, profs
+    ws = [warn] if warn is not None else []
+    return _h.ok(f"Found {len(profs)} gpustackctl profile(s).", d, ws)
 
 
 def _profile_arg(args: Namespace) -> str | None:
-    profile = getattr(args, "profile", None)
-    return profile.strip() if isinstance(profile, str) and profile.strip() else None
+    p = getattr(args, "profile", None)
+    return p.strip() if isinstance(p, str) and p.strip() else None
 
 
 def _organization_id_arg(args: Namespace) -> str | None:
-    organization_id = getattr(args, "organization_id", None)
-    if organization_id is None:
-        return None
-    return str(organization_id)
+    o = getattr(args, "organization_id", None)
+    return None if o is None else str(o)
 
 
-def _prompt(
-    prompt: str,
-    default: str | None = None,
-    *,
-    required: bool = True,
-    secret: bool = False,
-) -> str | None:
+def _prompt(prompt: str, default: str | None = None, **kw: bool) -> str | None:
     import getpass
 
-    from ..core.errors import ValidationError
-
+    req, sec = kw.get("required", True), kw.get("secret", False)
     try:
-        if secret:
-            value = getpass.getpass(prompt, stream=sys.stderr)
+        if sec:
+            val = getpass.getpass(prompt, stream=sys.stderr)
         else:
             print(prompt, end="", file=sys.stderr, flush=True)
-            value = input()
+            val = input()
     except EOFError as exc:
-        raise ValidationError(
-            "configure requires non-interactive flags when stdin is unavailable.",
-            details={"prompt": prompt.strip()},
-        ) from exc
-    text = value.strip() or default
-    if required and not text:
-        raise ValidationError(
-            "configure received an empty required value.",
-            details={"prompt": prompt.strip()},
-        )
+        m = "configure requires non-interactive flags when stdin is unavailable."
+        _h.fail("V", m, details={"prompt": prompt.strip()}, exc=exc)
+    text = val.strip() or default
+    if req and not text:
+        m = "configure received an empty required value."
+        _h.fail("V", m, details={"prompt": prompt.strip()})
     return text
 
 
 def _public_profile_values(profile: Any) -> dict[str, Any]:
-    from ..core.urls import public_config_url
-
     if profile is None:
-        return {
-            "url": None,
-            "api_key_set": False,
-            "organization_id": None,
-        }
-    return {
-        "url": public_config_url(profile.url),
-        "api_key_set": profile.api_key is not None,
-        "organization_id": profile.organization_id,
-    }
+        return {"url": None, "api_key_set": False, "organization_id": None}
+    u = _h.imp("core.value_utils").public_config_url(profile.url)
+    ak, oid = profile.api_key is not None, profile.organization_id
+    return {"url": u, "api_key_set": ak, "organization_id": oid}
