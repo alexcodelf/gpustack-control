@@ -1,7 +1,0 @@
-{
-  "name": "REPLACE_WITH_APPROVED_NAME",
-  "source": "local_path",
-  "local_path": "/REPLACE/WITH/APPROVED/WORKER/PATH",
-  "backend": "REPLACE_WITH_OBSERVED_BACKEND",
-  "replicas": 1
-}

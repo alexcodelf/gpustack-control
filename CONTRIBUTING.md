@@ -1,58 +1,22 @@
 # Contributing
 
-Thank you for contributing to `gpustackctl` and the `gpustack-model-ops` Skill.
+Thank you for contributing to `gpustackctl` and `gpustack-model-ops`.
 
-## Project Scope
+## Scope and Boundaries
 
-`gpustack-control` maintains only the `gpustackctl` CLI, the `gpustack-model-ops` Skill, and their tests and documentation ([ADR-0020](docs/adr/0020-cli-only-project-boundary.md)). Changes to GPUStack Server, Worker, or inference backends belong upstream in `gpustack/gpustack`. When an upstream API lacks a needed guarantee, document the boundary and exclude unsafe client operations from the CLI (`execution_restrictions: {}`).
+`gpustack-control` maintains only the `gpustackctl` CLI, the `gpustack-model-ops` Skill, and their tests and documentation; changes to GPUStack Server, Worker, or inference engines belong upstream in `gpustack/gpustack` ([ADR index](docs/adr/README.md)).
 
-Three architecture boundaries apply to every pull request:
+- Runtime code under `src/gpustack_ctl/` depends only on `httpx`, `jsonschema`, and `truststore`, with zero imports of `gpustack`, `pydantic`, or `kubernetes` ([ADR-0027](docs/adr/0027-native-httpx-runtime-without-sdk.md)).
+- Keep `src/gpustack_ctl/` acyclic without cross-package `_private` imports ([ADR-0028](docs/adr/0028-layered-architecture-and-canonical-primitives.md)); keep parameter search and multi-step heuristics in `skills/gpustack-model-ops/` ([ADR-0013](docs/adr/0013-agent-led-tuning-and-cli-primitives.md)), and check [the support matrix](docs/contracts/upstream-support-matrix.md) before claiming server compatibility.
 
-- Pure-Python runtime ([ADR-0027](docs/adr/0027-native-httpx-runtime-without-sdk.md)): runtime modules under `src/gpustack_ctl/` depend only on `httpx`, `jsonschema`, and `truststore`. Never import `gpustack`, `pydantic`, or `kubernetes` in runtime code.
-- Deterministic CLI and Skill orchestration ([ADR-0013](docs/adr/0013-agent-led-tuning-and-cli-primitives.md)): the CLI executes known API operations, schema validation, bounded single-call timeouts, and readback checks. Parameter search, tuning heuristics, and multi-step orchestration live in `skills/gpustack-model-ops/`.
-- Support boundaries: check [the upstream support matrix](docs/contracts/upstream-support-matrix.md) before exposing new endpoints or claiming live verification.
-
-## Development Setup
-
-Install development dependencies with `uv` (requires Python `3.11+`):
+## Setup and Checks
 
 ```bash
-uv sync --only-dev
-```
-
-Optional upstream schema alignment tests pin `gpustack==2.3.1` under `[dependency-groups].upstream`, which is restricted to Python `<3.13` (on Linux, install `libxmlsec1-dev` and `pkg-config` first):
-
-```bash
-uv sync --group upstream
-```
-
-## Checks and Tests
-
-Run linting, formatting, fast unit tests, and Skill checks locally before opening a pull request:
-
-```bash
+uv sync --only-dev                    # Optional upstream schema tests (Python <3.13): uv sync --group upstream
 uv run ruff check src/ tests/ scripts/
 uv run ruff format --check src/ tests/ scripts/
-uv run pytest tests/unit -q
-python3 scripts/verify_skills.py
+uv run pytest tests/unit -m '' -q     # Default pytest omits @pytest.mark.slow subprocess/HTTP tests
+uv run python scripts/verify_skills.py
 ```
 
-By default, `pyproject.toml` excludes slow subprocess and local HTTP tests (`-m 'not slow'`). Run the full unit suite with:
-
-```bash
-uv run pytest tests/unit -m '' -q
-```
-
-If you edit documentation or Skill files, also run the documentation contract suites:
-
-```bash
-uv run pytest tests/unit/test_documented_cli_workflows.py tests/unit/test_public_documentation_privacy.py tests/unit/test_skill_installation.py tests/unit/test_readme_release_contract.py tests/unit/test_skill_docs_contract.py -m '' -q
-```
-
-Every runnable `gpustackctl` example in documentation must parse with `gpustack_ctl.cli.build_parser()`. Files under `skills/gpustack-model-ops/` must remain English-only and contain no relative links to `docs/`.
-
-## Pull Request Hygiene
-
-- Redact all API keys, bearer tokens, private IP addresses (`10.*`, `172.16-31.*`, `192.168.*`), internal hostnames, and test cluster logs. Use `https://gpustack.example.com` or RFC 5737 test addresses (`http://192.0.2.10:8080`) in examples and fixtures.
-- Do not add links to `.scratch/` paths.
-- Keep commits focused and wait for maintainer review before merging. For suspected security issues, follow [SECURITY.md](SECURITY.md) instead of opening a public pull request or issue.
+Documentation examples must parse with `gpustack_ctl.cli.build_parser()`. Files under `skills/gpustack-model-ops/` must remain English-only without relative links to `docs/`. Redact all keys, tokens, internal hostnames, and private IPs (`10.*`, `172.16-31.*`, `192.168.*`), never link `.scratch/` paths, and follow [SECURITY.md](SECURITY.md) for security reports.

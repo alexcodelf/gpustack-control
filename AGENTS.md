@@ -10,11 +10,11 @@
 
 这些约定来自实际会话中重复出现的摩擦，不是风格偏好。
 
-- **先定向，后全量。** 改完代码先跑受影响模块的测试文件，通过后再跑 `tests/unit`。定向子集通常几秒完成；全量约 15 分钟。
+- **先定向，后全量。** 改完代码先跑受影响模块的测试文件，通过后再跑 `tests/unit`。定向子集通常几秒完成；全量（`-m ""`）约 20～30 秒。
 - **慢测试默认排除。** `pyproject.toml` 用 `slow` marker 标记子进程和本地 HTTP 服务类测试，默认 `-m 'not slow'`。`-m slow` 只跑慢测试；需要全量时使用 `-m ''`。
 - **同一文件连续编辑用最新锚点。** `replace` 返回的 diff 行带有当前锚点，直接复用；不要拿更早的 `read` 结果去改已经变过的行，否则会得到 `E_STALE_ANCHOR` 并需要重新读取。
 - **会话开始先确认状态。** 依次看 `git status --short`、`git diff --stat`、`git log -1`。工作区常有其他会话的改动，不要默认全部属于当前任务。
-- **文档改动只跑文档契约测试。** `test_skill_docs_contract.py`、`test_documented_cli_workflows.py`、`test_readme_release_contract.py`、`test_public_documentation_privacy.py` 覆盖这类改动，不必跑全量。
+- **文档改动只跑文档契约测试。** `tests/unit/test_docs_and_release_contracts.py` 覆盖这类改动，不必跑全量。
 - **后台跑测试的 SIGINT 由 `tests/conftest.py` 恢复。** shell 后台任务会让子进程继承"忽略 SIGINT"，依赖 `SIGINT` 的测试会假失败。会话级 autouse fixture `default_sigint` 在测试期间使用默认处理函数，因此 `nohup ... &` 可以直接跑全量。测试内部若自己改动信号状态，仍需自行恢复。
 
 ### 实施前调研
