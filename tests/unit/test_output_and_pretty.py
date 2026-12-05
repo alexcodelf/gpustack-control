@@ -1,0 +1,326 @@
+"""Tests for output envelopes, follow_up, projection (--jq), rendering, and pretty."""
+
+from __future__ import annotations
+
+import json
+from io import StringIO
+from unittest.mock import patch
+
+import pytest
+
+from gpustack_ctl.core import errors
+from gpustack_ctl.output import (
+    envelope,
+    follow_up,
+    pretty,
+    projection,
+    rendering,
+    terminal,
+)
+from tests.unit.fakes import make_plan
+
+_BAD = pytest.raises
+
+
+class _TTYStringIO(StringIO):
+    def __init__(self, cols: int = 40) -> None:
+        super().__init__()
+        self.columns = cols
+
+    def isatty(self) -> bool:
+        return True
+
+
+_PRETTY_CASES = json.loads(
+    r"""{
+"models list": {"models": [{"id": 10, "name": "demo", "cluster_id": 1, "state": "ready", "ready_replicas": 1, "replicas": 1, "backend": "vllm"}]},
+"models status": {"model": {"id": 10, "name": "demo", "lifecycle_state": "ready", "ready_replicas": 1, "replicas": 1}, "instance_summary": {"count": 1, "state_counts": {"running": 1}}, "routes": [{"route_name": "demo", "target_count": 1, "ready_target_count": 1}], "recent_issues": [{"instance_id": 20, "instance_name": "i1", "state": "error"}]},
+"models logs": {"selection": {"selected_instance": {"id": 20, "name": "i1", "worker_id": 11}}, "log_request": {"tail": 100}, "log_window": {"line_count": 1}, "logs": {"text": "hello"}, "analysis": {}},
+"models resolve": {"sources": ["huggingface"], "recommended_candidate_id": "hf:a/b", "candidates": [{"candidate_id": "hf:a/b", "display_name": "a/b", "source": "huggingface", "confidence": "high"}]},
+"models update": {"dry_run": true, "change_summary": {"fields": [{"field": "replicas", "before": 1, "after": 2, "changed": true}, {"field": "env", "before": {"A": "1"}, "after": {"A": "2", "B": "3"}, "changed": true, "added": ["B"], "removed": []}]}},
+"models rollout apply": {"dry_run": true, "operation": "models rollout apply", "planned_request": {"method": "DELETE", "path": "/v2/model-instances/20", "body": {"token": "sec"}}, "rollout": {"phase": "planned", "deletions": {"20": "pending"}, "replacements": [], "spec": {"identity": {"model_id": 10}, "replicas": 1, "max_unavailable": 1, "old_instances": [{"id": 20}], "affected_targets": [{"route_id": 7}]}}},
+"models rollout plan": {"plan_file": "/tmp/r.json", "rollout": {"phase": "planned", "spec": {"identity": {"model_id": 10}, "replicas": 1, "max_unavailable": 1, "old_instances": [{"id": 20}], "affected_targets": [{"route_id": 7}]}}},
+"models rollout status": {"model": {"id": 10, "name": "demo", "ready_replicas": 1, "replicas": 1}, "rollout": {"phase": "verified", "remaining_old_instances": [], "new_instances": [{"id": 21, "state": "running"}]}},
+"models restore-plan": {"plan_file": "/tmp/p.json", "plan": {"plan_id": "p1", "plan_hash": "h1", "plan_kind": "restore", "status": "ready", "expires_at": "2026-09-20T00:00:00Z", "configuration_before": {"a": 1}, "configuration_after": {"a": 2}, "changes": {"a": 2}, "change_effect": {"category": "restart"}, "change_impact": {"routes": [{"id": 7, "name": "demo"}], "targets": [8]}, "follow_up": {"runtime_verification": {"status": "required", "unsupported_fields": ["x"]}}}},
+"status": {"healthy": true, "identity": {"server_url": "https://gpu.example", "organization_id": "1"}, "filters": {"cluster_id": 1}, "clusters": {"count": 1, "ready": 1, "items": [{"id": 1, "name": "prod", "state": "ready", "provider": "Docker", "workers": 1, "ready_workers": 1, "gpus": 2, "models": 1}]}, "workers": {"count": 1, "ready": 1}, "gpus": {"count": 2, "vendors": {"NVIDIA": 2}, "memory_used_bytes": 1073741824, "memory_total_bytes": 2147483648, "avg_utilization_rate": 50.0}, "models": {"count": 1, "ready": 1}, "routes": {"count": 1, "ready": 1, "scope": "tenant"}, "attention": [{"kind": "model", "id": 10, "name": "demo", "state": "error", "replicas": 1, "ready_replicas": 0, "state_message": "OOM"}]},
+"config check": {"healthy": true, "read_only": true, "inference_request_count": 0, "profile": {"selected": "default", "url": "https://gpu.example", "sources": {"url": "env"}}, "checks": [{"name": "server_probes", "status": "ok", "detail": "ok", "healthz": "ok", "readyz": "ok", "version": "2.3.1"}, {"name": "tenant_scope", "status": "ok", "detail": "ok", "principal": {"id": 1, "username": "admin", "is_admin": true}, "organizations": [{"id": 1, "name": "default", "role": "owner"}]}]},
+"deploy evaluate": {"status": "compatible", "cluster_id": 1, "request": {"cluster_id": 1}, "result": {"compatible": true, "resource_claim": {"ram": 1024, "vram": 2048}, "role_resource_claims": [{"role": "main", "replicas": 1, "ram": 1024, "vram": 2048}]}, "results": [{"compatible": true}, {"compatible": false, "compatibility_messages": ["no fit"]}], "blockers": ["b1"], "next": "gpustackctl deploy plan"},
+"models benchmark::trials": {"result_version": "trials-v1", "route_name": "demo", "trial_success": true, "trials": [{"ordinal": 0, "status": "ok", "counts": {"planned": 1, "succeeded": 1}, "metrics": {"ttft_seconds": {"p50": 0.1}, "latency_seconds": {"p50": 0.5, "p99": 0.9}, "overall_output_tokens_per_second": 40.0, "success_rate": 1.0}}], "comparison": {"status": "passed", "reasons": ["ok"]}},
+"models benchmark": {"route_name": "demo", "counts": {"planned": 1, "succeeded": 1}, "metrics": {"ttft_ms": {"p50": 10.0, "p90": 15.0, "p99": 20.0}, "overall_output_tokens_per_second": 50.0, "success_rate": 1.0}},
+"capabilities": {"scope": {"local": true, "resource": "models"}, "versions": {"cli": "0.1.0", "server": "2.3.1"}, "environment": {"capabilities": {"cli": {"commands": [{"command": "models list", "description": "List", "side_effect": {"effect": "read", "confirmation": "none", "requires_settings": true}, "arguments_schema": {"properties": {"id": {"type": "integer"}}, "required": ["id"]}, "flags": {"id": ["--id"]}}]}, "server": {"model_update_fields": {"status": "supported", "reason": "ok", "details": {"path": "/v2/models/{id}", "method": "PUT", "fields": [{"name": "replicas", "patch": true, "cli_flag": "--replicas", "schema": {"type": "integer"}}]}}}}}, "backends": {"items": [{"name": "vllm", "version": "0.11.0", "source": "built_in", "enabled": true}]}, "collections": {"models": {"status": "supported", "count": 1}}},
+"access create": {"route": {"id": 7, "name": "demo", "effective_name": "demo", "bound_models": [{"id": 10, "name": "demo"}]}, "access": {"access_url": "https://gpu.example/v1", "model": "demo", "scope": ["inference"], "api_key": "gsk-secret"}, "snippets": {"openai": {"base_url": "https://gpu.example/v1", "model": "demo"}}},
+"access show": {"route": {"id": 7, "name": "demo", "effective_name": "demo", "bound_models": []}, "access": {"access_url": "https://gpu.example/v1", "model": "demo", "scope": ["inference"]}, "snippets": {"openai": {"base_url": "https://gpu.example/v1"}}},
+"clusters topology": {"total_workers": 1, "unclassified_workers": 0, "layers": [{"id": 1, "name": "prod", "label_keys": ["env"]}], "workers": [{"id": 11, "name": "w1", "state": "ready", "labels": {"env": "prod"}}], "tree": {"layer": "cluster", "name": "prod", "workers": 1, "gpus": 2, "free_gpus": 1, "children": []}},
+"instances log-options": {"instance_id": 20, "main_worker_id": 11, "workers": [{"worker_id": 11, "name": "w1", "restarts": [{"previous": false, "containers": ["vllm"], "sources": [{"id": "s1", "kind": "file", "available": true}]}]}]},
+"route-targets set-fallback": {"dry_run": true, "target_id": 8, "route_id": 7, "planned_request": {"method": "PUT", "path": "/v2/model-route-targets/8", "payload": {"fallback_status_codes": ["503"]}}, "affected_target_ids": [8, 9]},
+"workers list": {"items": [{"id": 11, "name": "w1", "state": "ready", "ip": "192.0.2.1", "cluster_id": 1}]},
+"models catalog": {"model_set_id": 1, "cluster_id": 1, "count": 1, "items": [{"name": "spec1", "mode": "standard", "quantization": "fp8", "backend": "vllm", "source": "local_path", "local_path": "/m"}]},
+"models pd-modes": {"resolution": {"mode": "prefill", "vendor": "NVIDIA", "cluster_vendors": ["NVIDIA"], "candidate_vendors": ["NVIDIA"], "options": [{"name": "prefill", "eligible": true, "recommended": true}]}},
+"models files": {"items": [{"id": 1, "size": 2048, "reference_status": "known", "referenced_model_count": 1, "active_reference_count": 1, "referenced_by": [{"name": "demo"}], "path": "/m", "source": "local_path"}], "disk_use": {"total_bytes": 2048, "note": "ok"}},
+"models runtime observe": {"identity": {"model_id": 10, "model_name": "demo", "route_id": 7, "route_name": "demo", "effective_name": "demo", "cluster_id": 1}, "runtime_configuration": {"status": "matched", "scope": "vllm", "instances": [{"generation": {"id": 20, "name": "i1", "worker_id": 11, "restart_count": 0}, "status": "matched"}], "instance_replacement": "completed"}, "remote_write": false, "inference_request_count": 0},
+"deploy plan": {"plan_id": "p1", "plan_hash": "h1", "plan_kind": "deployment", "plan_version": 1, "plan_file": "/tmp/p.json", "status": "ready", "expires_at": "2026-09-20T00:00:00Z", "cluster": {"id": 1, "name": "prod"}, "evaluation": {"compatible": true, "compatibility_messages": [], "scheduling_messages": []}, "reviewed_spec": {"name": "demo", "backend": "vllm", "replicas": 1}, "default_changes": [{"field": "replicas", "before": 0, "after": 1}], "blockers": []},
+"deploy apply": {"phase": "complete", "model": {"id": 10, "name": "demo", "state": "ready", "ready_replicas": 1, "replicas": 1}, "route": {"id": 7, "name": "demo", "effective_name": "demo"}, "verification": {"configuration": "matched"}, "wait": {"attempts": 1, "model_ready": true, "route_ready": true}},
+"deploy": {"dry_run": true, "plan": {"plan_id": "p1", "status": "ready"}, "planned_request": {"method": "POST", "path": "/v2/models"}},
+"models inspect": {"model_set": {"id": 1, "name": "qwen"}, "recommended_spec": {"name": "q8", "backend": "vllm", "source": "huggingface"}, "specs": [{"name": "q8", "mode": "standard", "backend": "vllm"}]},
+"models smoke": {"route_name": "demo", "endpoint": "https://gpu.example/v1/chat/completions", "smoke_success": true, "usage": {"completion_tokens": 5}, "latency_ms": 12.0, "preview": "OK"},
+"models runtime verify": {"identity": {"model_id": 10, "model_name": "demo", "route_name": "demo"}, "runtime_configuration": {"status": "matched", "instances": [{"generation": {"id": 20, "name": "i1", "worker_id": 11, "restart_count": 0}, "status": "matched"}]}, "inference_smoke": {"smoke_success": true, "latency_ms": 9.0}},
+"models restore-verify": {"identity": {"model_id": 10, "model_name": "demo"}, "verification": {"configuration": "matched", "runtime": "matched"}, "runtime_configuration": {"status": "matched", "instances": []}, "inference_smoke": {"smoke_success": true}},
+"routes list": {"items": [{"id": 7, "name": "demo", "effective_name": "demo", "targets": 1, "ready_targets": 1, "lb_mode": "weighted", "access_policy": "public"}]},
+"config list": {"config_exists": true, "config_file": "/c.toml", "default_profile": "default", "profiles": [{"name": "default", "default": true, "url": "https://gpu.example", "api_key_set": true}]},
+"config whoami": {"principal": {"id": 1, "username": "admin", "is_admin": true}, "requested_organization_id": "1", "organizations": [{"id": 1, "name": "default", "is_personal": true}]},
+"config get": {"config_file": "/c.toml", "config_exists": true, "profile": "default", "default_profile": "default", "values": {"url": "https://gpu.example", "api_key_set": true}, "sources": {"url": "env"}},
+"config use": {"config_file": "/c.toml", "default_profile": "default", "profile": "default"},
+"config clear-key": {"dry_run": true, "profile": "default", "changed": true},
+"config delete": {"config_file": "/c.toml", "profile": "work", "deleted": true, "remaining_profiles": ["default"]},
+"configure": {"config_file": "/c.toml", "profile": "default", "default_profile": "default", "values": {"url": "https://gpu.example"}},
+"models scale": {"dry_run": true, "planned_request": {"method": "PUT", "path": "/v2/models/10", "payload": {"replicas": 2}}},
+"models stop": {"operation": "models stop", "phase": "stopped", "resource": {"id": 10, "name": "demo"}},
+"models restart": {"operation": "models restart", "phase": "verified", "resource": {"id": 10, "name": "demo"}},
+"models delete": {"operation": "models delete", "phase": "complete", "id": 10, "deleted": true},
+"models wait": {"model": {"id": 10, "name": "demo", "ready_replicas": 1, "replicas": 1}, "route": {"name": "demo", "ready_target_count": 1, "target_count": 1}, "wait": {"attempts": 1, "model_ready": true, "route_ready": true}},
+"models my-models": {"items": [{"id": 7, "name": "demo", "categories": ["llm"]}]},
+"models draft-models": {"items": [{"id": 1, "name": "d"}]},
+"models file-get": {"resource": {"id": 1, "size": 1024, "source": "local_path"}},
+"models file-reset": {"resource": {"id": 1, "size": 1024}},
+"models snapshot create": {"snapshot_file": "/tmp/s.json", "snapshot": {"snapshot_id": "s1", "model": {"id": 10, "name": "demo"}}},
+"models snapshot show": {"snapshot_file": "/tmp/s.json", "snapshot": {"snapshot_id": "s1", "model": {"id": 10, "name": "demo"}}},
+"api-keys create": {"resource": {"id": 401, "name": "k1", "value": "gsk-secret", "scope": ["inference"]}},
+"api-keys list": {"items": [{"id": 401, "name": "k1", "scope": ["inference"]}]},
+"api-keys get": {"resource": {"id": 401, "name": "k1", "scope": ["inference"]}},
+"api-keys update": {"resource": {"id": 401, "name": "k1"}},
+"api-keys delete": {"resource": {"id": 401, "deleted": true}},
+"backends catalog": {"items": [{"name": "spec1", "backend": "vllm"}]},
+"backends list": {"items": [{"id": 1, "backend_name": "vllm", "default_version": "0.11.0"}]},
+"backends get": {"resource": {"id": 1, "backend_name": "vllm", "default_version": "0.11.0"}},
+"clusters list": {"items": [{"id": 1, "name": "prod", "state": "ready"}]},
+"clusters get": {"resource": {"id": 1, "name": "prod", "state": "ready"}},
+"clusters access": {"items": [{"id": 1, "name": "admin"}]},
+"workers get": {"resource": {"id": 11, "name": "w1", "state": "ready"}},
+"workers update": {"resource": {"id": 11, "name": "w1", "maintenance": {"enabled": true}}},
+"gpu-devices list": {"items": [{"id": "11-0", "name": "H100"}]},
+"gpu-devices get": {"resource": {"id": "11-0", "name": "H100"}},
+"instances list": {"items": [{"id": 20, "name": "i1", "state": "running"}]},
+"instances get": {"instance": {"id": 20, "name": "i1", "state": "running"}},
+"model-providers list": {"items": [{"id": 1, "name": "openai"}]},
+"model-providers get": {"resource": {"id": 1, "name": "openai"}},
+"routes create": {"resource": {"id": 7, "name": "demo"}},
+"routes get": {"resource": {"id": 7, "name": "demo"}},
+"routes update": {"resource": {"id": 7, "name": "demo"}},
+"routes delete": {"resource": {"id": 7, "deleted": true}},
+"routes policy get": {"resource": {"id": 7, "access_policy": "public"}},
+"routes policy set": {"resource": {"id": 7, "access_policy": "public"}},
+"route-targets list": {"items": [{"id": 8, "route_id": 7, "weight": 100}]},
+"route-targets get": {"resource": {"id": 8, "route_id": 7, "weight": 100}},
+"route-targets update": {"resource": {"id": 8, "route_id": 7, "weight": 50}},
+"route-targets delete": {"resource": {"id": 8, "deleted": true}}
+}"""
+)
+
+
+def test_terminal_rendering_and_follow_up() -> None:
+    assert terminal.terminal_text("a\x1b[31mb\x00c\n") == "abc\n"
+    assert rendering.display_width("中文a") == 5
+    assert rendering.format_bytes(2048) == "2.0 KiB (2048 bytes)"
+    assert rendering.format_bytes(None) is None
+    assert rendering.format_bytes(1024, include_bytes=False) == "1.0 KiB"
+    assert "GiB" in rendering.format_bytes(2 * 1024**3)
+    assert (
+        rendering.truncate_cell("abcd", 2) == "ab"
+        and rendering.truncate_cell("abcdef", 5) == "ab..."
+    )
+    assert (
+        rendering.download_percentage("42.5") == 42.5
+        and rendering.download_percentage("101") is None
+    )
+
+    tty = _TTYStringIO(cols=24)
+    with patch.dict("os.environ", {"FORCE_COLOR": "1"}, clear=False):
+        rendering.write_table(
+            tty, ("ID", "NAME", "STATUS"), [["1", "very-long-model-name", "ready"]]
+        )
+        rendering.write_key_values(
+            tty,
+            "S",
+            [("state", "running"), ("n", {"a": [1, 2], "b": {"c": "d"}})],
+            multiline=True,
+        )
+        rem = json.loads(
+            '{"available_vram_bytes":1024,"required_vram_floor_bytes":2048,"stop_candidates":[{"model_id":1,"model_name":"m1","observed_vram_claim_bytes":4096,"stop_command":"s","restore_command":"r"}],"replan_command":"rp"}'
+        )
+        rendering.write_resource_remediation(tty, rem)
+        pl = make_plan() | json.loads(
+            '{"evaluation":{"freshness":{},"request":{"a":1},"result":{"b":2},"context":{"effective_tenant":"t1"}}}'
+        )
+        rendering.write_server_plan_review(tty, pl)
+    out = tty.getvalue()
+    assert "\x1b[" in out and "..." in out and "Resource actions" in out
+
+    sc = json.loads(
+        '{"model":{"id":10,"name":"demo"},"plan":{"plan_file":"/tmp/p.json","target_identity":{"cluster_id":1}},"suggested_commands":["gpustackctl models status --id 10","gpustackctl bad; rm -rf /","gpustackctl deploy --help"],"request_outcome":"succeeded"}'
+    )
+    with follow_up.follow_up_scope(("gpustackctl", "--no-input", "--profile", "ops")):
+        fu_res = follow_up.attach_follow_up(
+            {"data": sc, "errors": [{"code": "e", "details": {"reason": "r"}}]}
+        )
+    acts = fu_res["meta"]["follow_up"]["actions"]
+    assert len(acts) == 2 and "--no-input --profile ops" in acts[0]["command"]
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        (".data.items[].name", ["m1", "m2"]),
+        (".data.items[1].name?", "m2"),
+        (".data.items[] | select(.ready == true and .count > 1) | .name", ["m1"]),
+        ('.data.items | map(select(.name | contains("2"))) | .[0].name', "m2"),
+        (".data.items | map(select(not .ready)) | length", 1),
+        ('.data.missing? // .data.fallback // "def"', "fb"),
+        (".data.items[0] | keys", ["count", "name", "ready"]),
+        (".data.items[0] | values | length", 3),
+        ('.data.items[0] | has("name")', True),
+        (".data.items | first | .type_check? // type", "object"),
+        (".data.items | last | .name", "m2"),
+        (".data.items[99]?.name?", None),
+        (
+            ".data.items | map(select(.count >= 1 and .ready != false or .count < 0)) | length",
+            1,
+        ),
+        ('.data.items[0] | select(.name | endswith("1")) | .name', "m1"),
+        ('.data.items[0] | select((.name | startswith("m"))) | .count', 2),
+        (".data.items[0] | keys_unsorted | length", 3),
+        (".data.items[0] | select(.count <= 2 and .count != 9) | .name", "m1"),
+        (".data.items[] | empty", []),
+        (".data.fallback[]? | .name", []),
+        (".data.items[0].name | length", 2),
+    ],
+)
+def test_projection_jq_queries(expr: str, expected) -> None:
+    pl = {
+        "ok": True,
+        "data": {
+            "fallback": "fb",
+            "items": [
+                {"name": "m1", "ready": True, "count": 2},
+                {"name": "m2", "ready": False, "count": 1},
+            ],
+        },
+    }
+    assert projection.project_response(pl, path=expr) == expected
+
+
+def test_projection_errors_and_deployment_redaction() -> None:
+    assert (
+        projection.project_response({"ok": True, "data": [10, 20]}, path=".data[0]")
+        == 10
+    )
+    assert (
+        projection.project_response({"ok": True, "data": [10, 20]}, path=".")["ok"]
+        is True
+    )
+    assert projection.parse_path(".a.b[0].c") == ["a", "b", 0, "c"]
+    assert projection.resolve_path({"a": {"b": [{"c": 7}]}}, ["a", "b", 0, "c"]) == 7
+    assert projection.render_value_only("abc") == "abc"
+    assert projection.render_value_only({"a": 1}, compact=True) == '{"a":1}'
+    assert '"a": 1' in projection.render_value_only({"a": 1}, compact=False)
+    for bad in (
+        "{.a}",
+        ".a | ",
+        ".a // ",
+        "bad",
+        "x" * 505,
+        ".a.missing",
+        ".a[-1]",
+        ".a[0]",
+        ".a.b.c",
+        ".a | length",
+        ".a | keys",
+        ".empty | first",
+        ".a | map(.)",
+    ):
+        with _BAD(errors.ValidationError):
+            projection.project_response(
+                {"ok": True, "data": {"a": 1, "empty": []}}, path=bad
+            )
+    env = json.loads(
+        '{"ok":true,"data":{"reviewed_spec":{"env":{"TOKEN":"secret"},"url":"https://u:p@gpu.example/v2"}},"meta":{}}'
+    )
+    proj = projection.project_deployment_response(env)
+    assert proj["meta"]["configuration_values_projected"] and "secret" not in str(proj)
+
+
+def test_envelopes_events_and_error_rendering() -> None:
+    meta = envelope.render_meta(
+        command="gpustackctl models wait", output="pretty", version="0.1.0"
+    )
+    ok_env = envelope.render_success(
+        summary="ok",
+        data={"a": 1},
+        meta=meta,
+        warnings=[{"code": "w", "message": "warn"}],
+    )
+    buf = StringIO()
+    with rendering.compact_output_scope(True):
+        envelope.emit(ok_env, pretty=False, stream=buf)
+    assert json.loads(buf.getvalue())["data"] == {"a": 1}
+
+    wt_err = json.loads(
+        r'{"ok":false,"meta":{"command":"gpustackctl models wait"},"errors":[{"code":"wait_timeout","message":"Timed out","details":{"model":{"id":10,"name":"demo","backend":"vllm","ready_replicas":0,"replicas":1},"route":{"name":"demo","ready_target_count":0,"target_count":1},"wait":{"attempts":3,"timeout_seconds":60,"model_ready":false,"route_ready":false},"progress":[{"phase":"wait","message":"waiting"},{"phase":"wait","message":"waiting"}],"diagnostics":{"status":"unavailable","selected_instance":{"id":20,"name":"i1","state":"error","worker_name":"w1","restart_count":1},"logs":{"text":"RuntimeError: OOM\n"},"analysis":{"status":"matched","scope":{"basis":"unfiltered_sample","total_line_count":10},"probable_causes":[{"code":"oom","confidence":"high","evidence":[{"source":"log","text":"OOM"}]}],"suggested_actions":["reduce max-model-len"]}}}}]}'
+    )
+    ebuf = StringIO()
+    envelope.emit(wt_err, pretty=True, stream=ebuf)
+    assert "Timed out" in ebuf.getvalue() and "wait (x2)" in ebuf.getvalue()
+
+    err_cases = json.loads(
+        r'[{"ok":false,"errors":[{"code":"api_error","message":"blk","details":{"reason":"readiness_blocked","model":{"id":1,"name":"m"},"diagnostics":{"selected_instance":{"id":2,"state":"error"},"logs":{"status":"unavailable","reason":{"code":"c","details":{"instances":[{"id":2}]}}}},"suggested_commands":["gpustackctl models logs --id 1"]}}]},{"ok":false,"errors":[{"code":"v","message":"ambig","details":{"selection_reason":"multi","instances":[{"id":2,"name":"i2","state":"running","state_message":"ok"}]}}]},{"ok":false,"meta":{"command":"gpustackctl config check","follow_up":{"actions":[{"command":"gpustackctl configure"}]}},"data":{"checks":[{"name":"config_file","status":"failed","detail":"bad"}],"operation_phase":"write","remote_write":true,"smoke":{"smoke_success":false},"recovery":{"next":"verify"},"next_actions":[{"command":"gpustackctl models list"}]},"errors":[{"code":"config_error","message":"bad cfg","details":{"result_file":"/tmp/r.json","extra":{"k":"v"},"suggested_commands":["gpustackctl configure"]}}]},{"ok":false,"errors":[]}]'
+    )
+    for pl in err_cases:
+        b2 = StringIO()
+        envelope.emit(pl, pretty=True, stream=b2)
+        assert b2.getvalue().strip()
+
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        unexp = envelope.render_unexpected_error(
+            debug=True, runtime_identity={"server_url": "https://gpu.example"}
+        )
+    assert (
+        unexp["errors"][0]["code"] == "unexpected_error"
+        and "traceback" in unexp["errors"][0]["details"]
+    )
+
+    es_buf, err_buf = StringIO(), StringIO()
+    es = envelope.EventStream(
+        es_buf, jsonl=False, identity={"server_url": "https://u:p@gpu.example"}
+    )
+    es.emit("log", {"text": "line\r"})
+    es.emit("progress", {"message": "step"})
+    det_e = {"instances": [{"id": 5, "state": "error"}], "suggested_commands": ["cmd1"]}
+    with patch("sys.stderr", err_buf):
+        es.error(errors.ValidationError("bad", details=det_e))
+    assert "u:p" not in err_buf.getvalue() and "Instance 5: error" in err_buf.getvalue()
+
+
+@pytest.mark.parametrize("case_key", list(_PRETTY_CASES))
+def test_pretty_renderers_matrix(case_key: str) -> None:
+    assert len(pretty.PRETTY_RENDERERS) == 79
+    cmd = case_key.split("::", 1)[0]
+    buf = StringIO()
+    pl = {
+        "ok": True,
+        "summary": None,
+        "data": _PRETTY_CASES[case_key],
+        "warnings": [],
+        "meta": {"command": f"gpustackctl {cmd}"},
+    }
+    envelope.print_pretty(pl, stream=buf)
+    assert buf.getvalue().strip()
+
+
+def test_rendering_packed_table_invariants() -> None:
+    from gpustack_ctl.output import rendering
+
+    assert len(rendering._T) == 9
+    assert rendering._UB == ("bytes", "KiB", "MiB", "GiB")
+    assert rendering._US == ("B", "KiB", "MiB", "GiB", "TiB")
+    assert rendering.format_bytes(True) is None

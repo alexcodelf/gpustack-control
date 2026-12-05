@@ -1,2863 +1,482 @@
+"""CLI parser, help, dispatch, capabilities, completion, and config tests."""
+
 from __future__ import annotations
 
+import argparse
+import io
 import json
-import os
+import runpy
+import subprocess
 import sys
-import tempfile
-import unittest
-from contextlib import ExitStack, nullcontext
-from copy import deepcopy
-from io import StringIO
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
-from urllib.parse import urlsplit
+from contextlib import nullcontext
 
 import pytest
 
-from tests.unit.deployment_cli_support import _build_backends, _build_workers
+import gpustack_ctl
+from gpustack_ctl import cli, cli_help, commands
+from gpustack_ctl.commands import _helpers, completion
+from gpustack_ctl.core.config import save_config_profile
+from gpustack_ctl.core.errors import CLIError
+from gpustack_ctl.core.read_deadline import ReadDeadlineExpired
+from tests.unit import fakes
 
-pytestmark = pytest.mark.slow
-
-ROOT = Path(__file__).resolve().parents[2]
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
-
-from gpustack_ctl.cli import main
-from gpustack_ctl.core.errors import UserActionRequiredError
-from gpustack_ctl.core.exit_codes import ExitCode
-from gpustack_ctl.deploy.planner.contracts import compute_plan_hash
-from gpustack_ctl.models.sources.base import ModelMetadata
-from tests.unit.server_assessment_support import evaluation_stream
+_NS = argparse.Namespace
+_BAD = pytest.raises
 
 
-class CLIContractTests(unittest.TestCase):
-    def test_tty_argument_error_uses_conventional_usage_by_default(self) -> None:
-        stdout = TTYStringIO()
-        stderr = StringIO()
+def _run(argv: list[str] | str, **kw):
+    return fakes.invoke_cli(argv.split() if isinstance(argv, str) else argv, **kw)
 
-        with (
-            patch("sys.stdin", TTYStringIO()),
-            patch("sys.stdout", stdout),
-            patch("sys.stderr", stderr),
-        ):
-            exit_code = main(["invalid-command"])
 
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("usage: gpustackctl", stderr.getvalue())
-        self.assertIn("gpustackctl: error:", stderr.getvalue())
+def test_package_entry_and_lazy_attributes(monkeypatch):
+    assert isinstance(gpustack_ctl.__version__, str) and gpustack_ctl.__version__
+    assert cli.PRIMARY_CLI_NAME == "gpustackctl"
+    assert cli.status is commands.status and cli.configuration is commands.configuration
+    with _BAD(AttributeError):
+        _ = cli.definitely_missing_submodule
+    alias = commands.routes
+    alias._test_tmp_attr = 42
+    assert alias._test_tmp_attr == 42
+    del alias._test_tmp_attr
+    with _BAD(AttributeError):
+        _ = commands.not_a_real_command_group
 
-    def test_tty_argument_error_respects_explicit_pretty_output(self) -> None:
-        stdout = TTYStringIO()
-        stderr = StringIO()
+    monkeypatch.setattr(cli, "main", lambda: 0)
+    with _BAD(SystemExit) as exc:
+        runpy.run_module("gpustack_ctl.__main__", run_name="__main__")
+    assert exc.value.code == 0
 
-        with (
-            patch("sys.stdin", TTYStringIO()),
-            patch("sys.stdout", stdout),
-            patch("sys.stderr", stderr),
-        ):
-            exit_code = main(["--output", "pretty", "invalid-command"])
+    code, out, _e, _ = _run("--version")
+    assert code == 0 and gpustack_ctl.__version__ in out
 
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("usage: gpustackctl", stderr.getvalue())
-        self.assertIn("gpustackctl: error:", stderr.getvalue())
 
-    def test_tty_argument_error_respects_explicit_json_output(self) -> None:
-        captured: dict[str, object] = {}
-        stderr = StringIO()
+@pytest.mark.slow
+def test_python_module_entrypoint_subprocess_version():
+    cmd = [sys.executable, "-m", "gpustack_ctl", "--version"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    assert proc.returncode == 0 and gpustack_ctl.__version__ in proc.stdout
 
-        with (
-            patch("sys.stdout", TTYStringIO()),
-            patch("sys.stdin", TTYStringIO()),
-            patch("sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.cli.emit",
-                side_effect=lambda payload, pretty=False: captured.update(
-                    payload=payload, pretty=pretty
-                ),
-            ),
-        ):
-            exit_code = main(["--output", "json", "invalid-command"])
 
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(stderr.getvalue(), "")
-        payload = captured["payload"]
-        self.assertIsInstance(payload, dict)
-        self.assertEqual(payload["errors"][0]["code"], "argument_error")
-        self.assertEqual(payload["meta"]["output"], "json")
-        self.assertFalse(captured["pretty"])
+@pytest.mark.parametrize(
+    ("cmd", "needle"),
+    [
+        ("--help", "Global options"),
+        ("api-keys list --help", "One-time secrets"),
+        ("backends list --help", "inference backends"),
+        ("config clear-key --help", "Local credential removal requires explicit --yes"),
+        ("config delete --help", "Local profile deletion requires explicit --yes"),
+        ("capabilities --help", "Server OpenAPI"),
+        ("models update --help", "Remote write: requires --yes"),
+        ("deploy plan --help", "--save-to"),
+    ],
+)
+def test_help_rendering_for_root_and_leaf_commands(cmd, needle):
+    code, out, err, _ = _run(cmd)
+    txt = (out + err).lower()
+    assert code == 0 and "global options" in txt and needle.lower() in txt
 
-    def test_deploy_plan_success_payload_contract(self) -> None:
-        client = IntegratedFakeClient()
 
-        exit_code, payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "huggingface",
-                "--model",
-                "Qwen/Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_model_metadata(),
-        )
+def test_help_formatter_and_complete_help_standalone():
+    p = argparse.ArgumentParser(
+        prog="gpustackctl", formatter_class=cli_help.HelpFormatter
+    )
+    p.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--flag", action="store_true")
+    p.add_argument("target", help=argparse.SUPPRESS)
+    sp = p.add_subparsers(dest="cmd").add_parser("sub", help="Sub help")
+    sp.add_argument("--yes", action="store_true")
+    sp.set_defaults(confirmation="yes")
+    cli_help.complete_help(p)
+    assert "Flag." in p.format_help() and "Examples:" not in sp.format_help()
 
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(
-            payload["summary"],
-            "Generated Server-assessed deployment plan for Qwen/Qwen3-8B.",
-        )
-        self.assertEqual(payload["meta"]["command"], "gpustackctl deploy plan")
-        self.assertEqual(payload["meta"]["output"], "json")
-        self.assertIn("plan_id", payload["data"])
-        self.assertIn("plan_hash", payload["data"])
-        self.assertEqual(payload["data"]["plan_version"], 1)
-        self.assertEqual(payload["data"]["status"], "ready")
-        self.assertEqual(payload["data"]["blockers"], [])
-        self.assertNotIn("risk", payload["data"])
-        self.assertNotIn("recommended", payload["data"])
-        self.assertEqual(payload["data"]["reviewed_spec"]["backend"], "vLLM")
-        self.assertEqual(payload["errors"], [])
-        self.assertIsInstance(payload["warnings"], list)
-        self.assertNotIn("model_metadata", payload["data"])
 
-    def test_deploy_plan_candidate_id_matches_explicit_reference_contract(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient()
-        explicit_exit, explicit_payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "huggingface",
-                "--model",
-                "Qwen/Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_model_metadata(),
-        )
-        candidate_exit, candidate_payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--candidate-id",
-                "huggingface:Qwen/Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_model_metadata(),
-        )
+@pytest.mark.parametrize(
+    ("cmd", "needle"),
+    [
+        ("stauts", "Did you mean"),
+        ("config whomi", "Did you mean"),
+        ("models list --json", "--output json"),
+        ("models list --pretty -o json", "--pretty cannot be combined"),
+        ("models list --pretty --compact", "--compact cannot be combined"),
+        ("models list --jq .items -o pretty", "--jq prints a projected value"),
+        ("status -o jsonl", "jsonl"),
+        ("models logs 10 -o jsonl", "--follow or --watch"),
+        ("models list --watch --jq .id", "--jq cannot be combined"),
+        ("models list --jq .bad[ -o json", "unsupported_path"),
+        ("models list --timeout 0 -o json", "timeout"),
+        ("models list --timeout nan -o json", "timeout"),
+    ],
+)
+def test_cli_validation_and_error_formatting(cmd, needle):
+    code, out, err, pl = _run(cmd, service=fakes.FakeGPUStackService())
+    assert code != 0 and needle.lower() in (out + err + json.dumps(pl or {})).lower()
 
-        self.assertEqual(explicit_exit, 0)
-        self.assertEqual(candidate_exit, 0)
-        self.assertEqual(
-            _plan_without_identity(candidate_payload["data"]),
-            _plan_without_identity(explicit_payload["data"]),
-        )
-        self.assertEqual(client.created_models, [])
-        self.assertEqual(client.api_keys_data, [])
 
-    def test_resolved_candidate_drives_plan_and_apply_chain(self) -> None:
-        client = IntegratedFakeClient()
-        metadata = _build_model_metadata()
-        with patch(
-            "gpustack_ctl.models.model_resolution.fetch_huggingface_metadata",
-            return_value=metadata,
-        ):
-            resolve_exit, resolve_payload = invoke_cli(
-                [
-                    "models",
-                    "resolve",
-                    "Qwen/Qwen3-8B",
-                    "--sources",
-                    "huggingface",
-                ],
-                client=client,
+def test_cli_dispatch_signals_timeout_and_write_prompts(monkeypatch):
+    code, out, err, _ = _run([])
+    assert code == 0 and "usage:" in (out + err).lower()
+
+    def _run_fake(exc_factory, cmd):
+        orig_bp = cli.build_parser
+
+        def _bp():
+            p = orig_bp()
+            sub = next(
+                a for a in p._actions if isinstance(a, argparse._SubParsersAction)
             )
-
-        self.assertEqual(resolve_exit, 0)
-        candidate_id = resolve_payload["data"]["candidates"][0]["candidate_id"]
-
-        plan_exit, plan_payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--candidate-id",
-                candidate_id,
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=metadata,
-        )
-        self.assertEqual(plan_exit, 0)
-        self.assertEqual(plan_payload["data"]["requested"]["source"], "huggingface")
-        self.assertEqual(plan_payload["data"]["requested"]["model"], "Qwen/Qwen3-8B")
-
-        apply_exit, apply_payload = invoke_cli(
-            [
-                "deploy",
-                "apply",
-                "--plan-json",
-                json.dumps(plan_payload["data"]),
-                "--confirm",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(apply_exit, 0)
-        self.assertTrue(apply_payload["ok"])
-        self.assertEqual(len(client.created_models), 1)
-        self.assertEqual(client.created_models[0]["source"], "huggingface")
-        self.assertEqual(
-            apply_payload["data"]["model_create_payload"]["huggingface_repo_id"],
-            "Qwen/Qwen3-8B",
-        )
-        self.assertEqual(
-            apply_payload["data"]["verification"]["configuration"], "matched"
-        )
-
-    def test_cli_workflow_covers_plan_apply_and_access_chain(self) -> None:
-        client = IntegratedFakeClient()
-
-        plan_exit, plan_payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "huggingface",
-                "--model",
-                "Qwen/Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_model_metadata(),
-        )
-        self.assertEqual(plan_exit, 0)
-
-        apply_exit, apply_payload = invoke_cli(
-            [
-                "deploy",
-                "apply",
-                "--plan-json",
-                json.dumps(plan_payload["data"]),
-                "--confirm",
-            ],
-            client=client,
-        )
-        self.assertEqual(apply_exit, 0)
-        self.assertTrue(apply_payload["ok"])
-        self.assertEqual(apply_payload["meta"]["command"], "gpustackctl deploy apply")
-
-        route_name = apply_payload["data"]["route"]["name"]
-        access_create_exit, access_create_payload = invoke_cli(
-            [
-                "access",
-                "create",
-                "--yes",
-                "--route",
-                route_name,
-                "--key-name",
-                "agent-scope-key",
-            ],
-            client=client,
-        )
-        self.assertEqual(access_create_exit, 0)
-        self.assertTrue(access_create_payload["ok"])
-        self.assertEqual(
-            access_create_payload["data"]["access"]["access_url"],
-            "https://gpustack.example.com/v1",
-        )
-        self.assertEqual(
-            access_create_payload["data"]["route"]["effective_name"],
-            f"team-a/{route_name}",
-        )
-
-        raw_key = access_create_payload["data"]["api_key"]["value"]
-        access_show_exit, access_show_payload = invoke_cli(
-            [
-                "access",
-                "show",
-                "--route",
-                route_name,
-                "--api-key-value",
-                raw_key,
-            ],
-            client=client,
-        )
-        self.assertEqual(access_show_exit, 0)
-        self.assertTrue(access_show_payload["ok"])
-        self.assertEqual(
-            access_show_payload["meta"]["command"], "gpustackctl access show"
-        )
-        self.assertEqual(access_show_payload["data"]["access"]["api_key"], raw_key)
-        self.assertEqual(
-            access_show_payload["data"]["snippets"]["openai"]["model"],
-            f"team-a/{route_name}",
-        )
-        self.assertEqual(access_show_payload["errors"], [])
-
-    def test_models_list_returns_machine_readable_deployment_inventory(self) -> None:
-        client = IntegratedFakeClient()
-        client.created_models.append(
-            {
-                "id": 901,
-                "name": "qwen-main",
-                "source": "huggingface",
-                "replicas": 1,
-                "ready_replicas": 1,
-                "state": "ready",
-                "backend": "vLLM",
-                "cluster_id": 1,
-                "created_at": "2026-05-18T10:00:00Z",
-                "updated_at": "2026-05-18T10:00:01Z",
-            }
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "list",
-                "--search",
-                "qwen",
-                "--state",
-                "ready",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vLLM",
-                "--limit",
-                "10",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["meta"]["command"], "gpustackctl models list")
-        self.assertEqual(payload["data"]["count"], 1)
-        self.assertEqual(payload["data"]["models"][0]["name"], "qwen-main")
-        self.assertEqual(payload["data"]["models"][0]["state"], "ready")
-
-    def test_models_update_replaces_runtime_parameters(self) -> None:
-        client = IntegratedFakeClient()
-        client.created_models.append(
-            {
-                "id": 901,
-                "name": "qwen-main",
-                "source": "huggingface",
-                "huggingface_repo_id": "Qwen/Qwen3-8B",
-                "replicas": 1,
-                "ready_replicas": 1,
-                "state": "running",
-                "backend": "vLLM",
-                "cluster_id": 1,
-            }
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "update",
-                "--yes",
-                "--id",
-                "901",
-                "--backend-parameters-json",
-                json.dumps(["--reasoning-parser=qwen3", "--enable-auto-tool-choice"]),
-                "--speculative-config-json",
-                json.dumps(
-                    {"enabled": True, "algorithm": "mtp", "num_draft_tokens": 3}
-                ),
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["meta"]["command"], "gpustackctl models update")
-        self.assertEqual(
-            payload["data"]["model_after"]["backend_parameters"],
-            ["--reasoning-parser=qwen3", "--enable-auto-tool-choice"],
-        )
-        self.assertTrue(payload["data"]["restart_required"])
-        self.assertEqual(
-            client.created_models[0]["speculative_config"]["num_draft_tokens"], 3
-        )
-
-    def test_models_update_wires_non_runtime_fields_and_source_switch(self) -> None:
-        client = IntegratedFakeClient()
-        client.created_models.append(
-            {
-                "id": 901,
-                "name": "qwen-main",
-                "source": "huggingface",
-                "huggingface_repo_id": "Qwen/Qwen3-8B",
-                "description": "old",
-                "replicas": 1,
-                "ready_replicas": 1,
-                "backend": "vLLM",
-                "cluster_id": 1,
-            }
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "update",
-                "--yes",
-                "--id",
-                "901",
-                "--new-name",
-                "qwen-renamed",
-                "--source",
-                "modelscope",
-                "--model-scope-model-id",
-                "Qwen/Qwen3-8B-Instruct",
-                "--description",
-                "new",
-                "--backend-version",
-                "0.11.2",
-                "--env-json",
-                '{"CUDA_VISIBLE_DEVICES":"0"}',
-                "--replicas",
-                "2",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(
-            payload["data"]["changed_fields"],
-            [
-                "backend_version",
-                "description",
-                "env",
-                "model_scope_model_id",
-                "name",
-                "replicas",
-                "source",
-            ],
-        )
-        self.assertEqual(payload["data"]["model_after"]["name"], "qwen-renamed")
-        self.assertEqual(payload["data"]["model_after"]["source"], "model_scope")
-        self.assertEqual(
-            client.models.last_update_payload["model_scope_model_id"],
-            "Qwen/Qwen3-8B-Instruct",
-        )
-        self.assertIsNone(client.models.last_update_payload["huggingface_repo_id"])
-        self.assertEqual(
-            client.models.last_update_payload["env"], {"CUDA_VISIBLE_DEVICES": "0"}
-        )
-
-    def test_models_update_requires_valid_json_before_remote_lookup(self) -> None:
-        client = IntegratedFakeClient()
-
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "update",
-                "--yes",
-                "--id",
-                "901",
-                "--backend-parameters-json",
-                "not-json",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, 2)
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["errors"][0]["code"], "validation_error")
-
-    def test_models_update_accepts_route_selector_for_single_target(self) -> None:
-        client = IntegratedFakeClient()
-        client.created_models.append(
-            {
-                "id": 901,
-                "name": "qwen-main",
-                "source": "huggingface",
-                "huggingface_repo_id": "Qwen/Qwen3-8B",
-                "replicas": 0,
-                "ready_replicas": 0,
-                "backend": "vLLM",
-            }
-        )
-        client.routes_data.append(
-            {
-                "id": 301,
-                "name": "qwen-route",
-                "effective_name": None,
-                "targets": 1,
-                "ready_targets": 0,
-                "access_policy": "authed",
-                "owner_principal_id": 1,
-            }
-        )
-        client.route_targets_data.append(
-            {
-                "id": 501,
-                "route_id": 301,
-                "route_name": "qwen-route",
-                "model_id": 901,
-                "state": "unavailable",
-            }
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "update",
-                "--yes",
-                "--route",
-                "qwen-route",
-                "--description",
-                "updated-by-route",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(
-            payload["data"]["model_after"]["description"], "updated-by-route"
-        )
-        self.assertEqual(
-            client.models.last_update_payload["description"], "updated-by-route"
-        )
-
-    def test_models_update_applies_future_field_patch_from_openapi(self) -> None:
-        client = IntegratedFakeClient()
-        client.created_models.append(
-            {
-                "id": 901,
-                "name": "qwen-main",
-                "source": "huggingface",
-                "huggingface_repo_id": "Qwen/Qwen3-8B",
-                "replicas": 1,
-                "backend": "vLLM",
-            }
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "update",
-                "--yes",
-                "--id",
-                "901",
-                "--patch-json",
-                '{"future_setting":true}',
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertTrue(payload["data"]["model_after"]["future_setting"])
-        self.assertEqual(client.models.last_update_payload["future_setting"], True)
-        self.assertIn(("GET", "/openapi.json", {}), client.http_requests)
-
-    def test_models_update_patch_file_reads_stdin_and_rejects_explicit_conflict(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient()
-        client.created_models.append(
-            {
-                "id": 901,
-                "name": "qwen-main",
-                "source": "huggingface",
-                "huggingface_repo_id": "Qwen/Qwen3-8B",
-                "replicas": 1,
-                "backend": "vLLM",
-            }
-        )
-        with patch("sys.stdin", StringIO('{"future_setting":true}')):
-            exit_code, payload = invoke_cli(
-                [
-                    "models",
-                    "update",
-                    "--yes",
-                    "--id",
-                    "901",
-                    "--patch-file",
-                    "-",
-                ],
-                client=client,
-            )
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertTrue(client.models.last_update_payload["future_setting"])
-
-        openapi_requests_before_conflict = [
-            item for item in client.http_requests if item[1] == "/openapi.json"
-        ]
-        conflict_exit, conflict_payload = invoke_cli(
-            [
-                "models",
-                "update",
-                "--yes",
-                "--id",
-                "901",
-                "--description",
-                "explicit",
-                "--patch-json",
-                '{"description":"patch"}',
-            ],
-            client=client,
-        )
-        self.assertEqual(conflict_exit, 2)
-        self.assertEqual(conflict_payload["errors"][0]["code"], "validation_error")
-        self.assertEqual(
-            [item for item in client.http_requests if item[1] == "/openapi.json"],
-            openapi_requests_before_conflict,
-        )
-
-    def test_models_wait_exposes_existing_model_readiness_without_replanning(
-        self,
-    ) -> None:
-        result = {
-            "model": {"id": 901, "name": "qwen-main", "ready_replicas": 1},
-            "route": {"name": "qwen-main", "ready_target_count": 1},
-            "wait": {"requested": True, "completed": True, "attempts": 1},
-            "progress": [{"phase": "ready"}],
-        }
-        client = IntegratedFakeClient()
-
-        with (
-            patch(
-                "gpustack_ctl.commands.models.resolve_model_selector",
-                return_value=(
-                    {"id": 901, "name": "qwen-main", "replicas": 1},
-                    [],
-                ),
-            ),
-            patch(
-                "gpustack_ctl.commands.models.wait_for_existing_model_readiness",
-                return_value=(result, []),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "models",
-                    "wait",
-                    "--id",
-                    "901",
-                    "--wait-timeout",
-                    "30",
-                    "--wait-interval",
-                    "2",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["meta"]["command"], "gpustackctl models wait")
-        self.assertTrue(payload["data"]["wait"]["completed"])
-
-    def test_models_wait_non_tty_preserves_resource_remediation_error(self) -> None:
-        remediation = {
-            "status": "action_required",
-            "automatic_stop": False,
-            "stop_candidates": [
-                {
-                    "model_id": 26,
-                    "stop_command": "gpustackctl models stop --id 26",
-                    "restore_command": "gpustackctl models scale --id 26 --replicas 1",
-                }
-            ],
-            "replan_command": "gpustackctl deploy plan --source huggingface --model Qwen/Qwen3-8B",
-        }
-        client = IntegratedFakeClient()
-
-        with (
-            patch(
-                "gpustack_ctl.commands.models.resolve_model_selector",
-                return_value=({"id": 28, "name": "huihui-qwen", "replicas": 1}, []),
-            ),
-            patch(
-                "gpustack_ctl.commands.models.wait_for_existing_model_readiness",
-                side_effect=UserActionRequiredError(
-                    "readiness blocked",
-                    details={
-                        "reason": "readiness_blocked",
-                        "resource_remediation": remediation,
-                    },
-                ),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                ["models", "wait", "--id", "28"],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        error = payload["errors"][0]
-        self.assertEqual(error["code"], "user_action_required")
-        self.assertEqual(
-            error["details"]["resource_remediation"]["stop_candidates"][0]["model_id"],
-            26,
-        )
-        self.assertFalse(error["details"]["resource_remediation"]["automatic_stop"])
-
-    def test_models_wait_rejects_invalid_timing_before_remote_lookup(self) -> None:
-        client = IntegratedFakeClient()
-
-        with patch("gpustack_ctl.commands.models.resolve_model_selector") as resolve:
-            exit_code, payload = invoke_cli(
-                ["models", "wait", "--id", "901", "--wait-timeout", "-1"],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, 2)
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["errors"][0]["code"], "validation_error")
-        resolve.assert_not_called()
-
-    def test_wait_and_launch_reject_nonfinite_timing_before_resolution(self) -> None:
-        for command in (
-            ["models", "wait", "--id", "901"],
-            ["deploy", "--model", "qwen", "--cluster-id", "1", "--backend", "vllm"],
-        ):
-            for option in ("--wait-timeout", "--wait-interval"):
-                for value in ("nan", "inf", "-inf"):
-                    with self.subTest(command=command, option=option, value=value):
-                        client = IntegratedFakeClient()
-                        with (
-                            patch(
-                                "gpustack_ctl.deploy.launch_deployment.sys.stdin",
-                                TTYStringIO(""),
-                            ),
-                            patch(
-                                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates"
-                            ) as candidates,
-                            patch(
-                                "gpustack_ctl.commands.models.resolve_model_selector"
-                            ) as resolve,
-                        ):
-                            exit_code, payload = invoke_cli(
-                                [*command, f"{option}={value}"], client=client
-                            )
-                        self.assertEqual(exit_code, 2)
-                        self.assertEqual(
-                            payload["errors"][0]["code"], "validation_error"
-                        )
-                        json.dumps(payload, allow_nan=False)
-                        resolve.assert_not_called()
-                        candidates.assert_not_called()
-                        self.assertFalse(client.created_models)
-
-    def test_access_show_reads_api_key_value_from_explicit_stdin(self) -> None:
-        client = IntegratedFakeClient()
-        client.routes_data.append(
-            {
-                "id": 301,
-                "name": "qwen-main",
-                "effective_name": "team-a/qwen-main",
-                "targets": 1,
-                "ready_targets": 1,
-                "access_policy": "authed",
-                "owner_principal_id": 9,
-            }
-        )
-
-        with patch("sys.stdin", StringIO("gsk_from_stdin\n")):
-            exit_code, payload = invoke_cli(
-                [
-                    "access",
-                    "show",
-                    "--route",
-                    "qwen-main",
-                    "--api-key-value-stdin",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(payload["data"]["access"]["api_key"], "gsk_from_stdin")
-        self.assertEqual(
-            payload["data"]["snippets"]["openai"]["api_key"], "gsk_from_stdin"
-        )
-        self.assertEqual(payload["warnings"], [])
-
-    def test_access_show_rejects_empty_explicit_api_key_stdin(self) -> None:
-        with patch("sys.stdin", StringIO("  \n")):
-            exit_code, payload = invoke_cli(
-                [
-                    "access",
-                    "show",
-                    "--route",
-                    "qwen-main",
-                    "--api-key-value-stdin",
-                ],
-                client=IntegratedFakeClient(),
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(payload["errors"][0]["code"], "argument_error")
-        self.assertIn("nonempty token", payload["summary"])
-        self.assertEqual(
-            payload["errors"][0]["details"]["reason"], "credential_input_invalid"
-        )
-
-    def test_access_create_rejects_negative_expiry_before_client_calls(self) -> None:
-        client = IntegratedFakeClient()
-
-        exit_code, payload = invoke_cli(
-            [
-                "access",
-                "create",
-                "--yes",
-                "--route",
-                "qwen-main",
-                "--expires-in",
-                "-1",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(payload["errors"][0]["code"], "argument_error")
-        self.assertEqual(payload["errors"][0]["details"]["expires_in"], -1)
-        self.assertEqual(client.http_requests, [])
-        self.assertEqual(client.created_models, [])
-        self.assertEqual(client.api_keys_data, [])
-
-    def test_deploy_apply_wait_success_payload_contract(self) -> None:
-        client = IntegratedFakeClient(
-            deploy_wait_ready_after_gets=1,
-            deploy_wait_route_after_lists=2,
-        )
-
-        plan_exit, plan_payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "huggingface",
-                "--model",
-                "Qwen/Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_model_metadata(),
-        )
-        self.assertEqual(plan_exit, 0)
-
-        apply_exit, apply_payload = invoke_cli(
-            [
-                "deploy",
-                "apply",
-                "--wait",
-                "--wait-timeout",
-                "30",
-                "--wait-interval",
-                "0.001",
-                "--plan-json",
-                json.dumps(plan_payload["data"]),
-                "--confirm",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(apply_exit, 0)
-        self.assertTrue(apply_payload["ok"])
-        self.assertEqual(
-            apply_payload["summary"],
-            f"Applied deployment plan {plan_payload['data']['plan_id']} as model qwen-qwen3-8b and waited for readiness.",
-        )
-        self.assertTrue(apply_payload["data"]["wait"]["requested"])
-        self.assertTrue(apply_payload["data"]["wait"]["completed"])
-        self.assertEqual(apply_payload["data"]["wait"]["attempts"], 2)
-        self.assertEqual(apply_payload["data"]["model"]["ready_replicas"], 1)
-        self.assertEqual(apply_payload["data"]["route"]["target_count"], 1)
-        self.assertEqual(apply_payload["data"]["progress"][-1]["phase"], "ready")
-        self.assertEqual(apply_payload["warnings"], [])
-
-    def test_deploy_launch_non_tty_returns_canonical_continuation_without_writes(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient()
-        stdin = StringIO("")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertEqual(payload["errors"][0]["code"], "user_action_required")
-        details = payload["errors"][0]["details"]
-        self.assertEqual(details["reason"], "non_tty")
-        self.assertEqual(
-            details["continuation_commands"][0],
-            "gpustackctl models resolve '<model_reference>'",
-        )
-        self.assertEqual(client.created_models, [])
-        self.assertEqual(client.api_keys_data, [])
-        self.assertEqual(stderr.getvalue(), "")
-
-        # Headless --model with ambiguous matches stops at candidate selection without writes.
-        exit_code2, payload2 = invoke_cli(
-            [
-                "deploy",
-                "--model",
-                "qwen3 8b",
-                "--sources",
-                "huggingface",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-                "--yes",
-            ],
-            client=client,
-        )
-        self.assertEqual(exit_code2, int(ExitCode.USER_ACTION_REQUIRED))
-        details2 = payload2["errors"][0]["details"]
-        self.assertEqual(details2["reason"], "candidate_selection_required")
-        self.assertTrue(
-            details2["continuation_commands"][0].startswith(
-                "gpustackctl models resolve 'qwen3 8b' --sources huggingface"
-            )
-        )
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_launch_worker_path_continuation_preserves_auto_source(self) -> None:
-        client = IntegratedFakeClient()
-        with patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", StringIO("")):
-            code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "/worker-only/model",
-                    "--cluster-id",
-                    "1",
-                    "--yes",
-                ],
-                client=client,
-            )
-        self.assertEqual(code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertEqual(
-            payload["errors"][0]["details"]["reason"],
-            "plan_blocked",
-        )
-        self.assertEqual(
-            payload["errors"][0]["details"]["continuation_commands"][0],
-            "gpustackctl deploy plan --candidate-id local_path:/worker-only/model --cluster-id 1 --save-to plan.json",
-        )
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_launch_non_tty_rejects_before_config_validation(self) -> None:
-        stdin = StringIO("")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=IntegratedFakeClient(),
-                env={"XDG_CONFIG_HOME": "/__missing_gpustack_config__"},
-                clear_env=True,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertEqual(payload["errors"][0]["code"], "user_action_required")
-        self.assertEqual(payload["errors"][0]["details"]["reason"], "non_tty")
-
-    def test_deploy_launch_decline_performs_no_writes(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("1\n\n")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                return_value=_build_model_metadata(),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertIn("cancelled", payload["summary"])
-        self.assertEqual(client.created_models, [])
-        self.assertEqual(client.api_keys_data, [])
-        review = stderr.getvalue()
-        self.assertIn("Server-assessed deployment", review)
-        self.assertIn("Submitted assessment:", review)
-        self.assertIn("Server result:", review)
-        self.assertIn("backend: vLLM", review)
-        self.assertNotIn("Derived deployment choices:", review)
-
-    def test_deploy_launch_empty_candidate_and_preference_use_defaults(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("\n3\n")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                return_value=_build_model_metadata(),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertEqual(payload["errors"][0]["details"]["reason"], "cancelled")
-        self.assertEqual(client.created_models, [])
-        self.assertIn(
-            "Select model candidate 1-1 [1 only candidate]", stderr.getvalue()
-        )
-        self.assertNotIn("Select deployment preference", stderr.getvalue())
-
-    def test_deploy_launch_invalid_candidate_selection_reprompts_before_planning(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("9\n1\nq\n")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertEqual(payload["errors"][0]["code"], "user_action_required")
-        self.assertEqual(client.created_models, [])
-        self.assertIn("Choose a number", stderr.getvalue())
-
-    def test_deploy_launch_rejects_malformed_resolution_candidate(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=({"candidates": [None]}, []),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(
-            payload["errors"][0]["details"]["reason"],
-            "invalid_candidate_shape",
-        )
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_launch_rejects_zero_replicas_before_planning(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("1\n1\n")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--replicas",
-                    "0",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(payload["errors"][0]["details"]["replicas"], 0)
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_launch_refreshes_resource_plan_without_writes(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("1\n2\n3\n")
-        stderr = StringIO()
-        blocked_payload = _build_expired_plan_payload()
-        blocked_payload["expires_at"] = "2099-01-01T00:00:00Z"
-        blocked_payload["status"] = "blocked"
-        blocked_payload["blockers"] = [{"code": "blocked", "message": "blocked"}]
-        blocked_payload["plan_hash"] = compute_plan_hash(blocked_payload)
-        blocked_payload["plan_id"] = f"plan-{blocked_payload['plan_hash'][:12]}"
-        plan = SimpleNamespace(to_dict=lambda: deepcopy(blocked_payload))
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.prepare_deployment",
-                side_effect=[(plan, []), (plan, [])],
-            ) as prepare,
-        ):
-            exit_code, _payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertEqual(prepare.call_count, 2)
-        self.assertEqual(client.created_models, [])
-        self.assertIn("Request a new Server assessment", stderr.getvalue())
-
-    def test_deploy_launch_catalog_replan_refreshes_one_identity_snapshot_per_plan(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient(
-            catalog_model_sets=[{"id": 8, "name": "Qwen3-8B"}],
-            catalog_specs={
-                (8, 1): [
-                    {
-                        "source": "huggingface",
-                        "huggingface_repo_id": "Qwen/Qwen3-8B",
-                        "mode": "standard",
-                        "backend": "vLLM",
-                    }
-                ]
-            },
-        )
-        stdin = TTYStringIO("2\n3\n")
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", StringIO()),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_catalog_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                return_value=_build_model_metadata(),
-            ),
-        ):
-            exit_code, _ = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "catalog",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        model_set_requests = [
-            params
-            for method, path, params in client.http_requests
-            if method == "GET" and path == "/model-sets"
-        ]
-        self.assertEqual(
-            model_set_requests,
-            [
-                {"page": 1, "perPage": 200},
-                {"page": 1, "perPage": 200},
-            ],
-        )
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_launch_uses_json_with_terminal_stdin_and_captured_stdout(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("1\n3\n")
-        stderr = StringIO()
-        stdout = StringIO()
-        captured: dict[str, object] = {}
-
-        with (
-            patch("sys.stdout", stdout),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                return_value=_build_model_metadata(),
-            ),
-            patch.dict(
-                os.environ,
-                {
-                    "GPUSTACK_URL": "https://gpustack.example.com",
-                    "GPUSTACK_API_KEY": "gsk-admin",
-                },
-                clear=True,
-            ),
-            patch(
-                "gpustack_ctl.core.context.build_client",
-                return_value=client,
-            ),
-            patch(
-                "gpustack_ctl.cli.emit",
-                side_effect=lambda payload, pretty=False: captured.update(
-                    payload=payload, pretty=pretty
-                ),
-            ),
-        ):
-            exit_code = main(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ]
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertFalse(captured["pretty"])
-
-    def test_deploy_launch_explicit_json_keeps_machine_output_on_tty(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("1\n3\n")
-        stderr = StringIO()
-        captured: dict[str, object] = {}
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                return_value=_build_model_metadata(),
-            ),
-            patch.dict(
-                os.environ,
-                {
-                    "GPUSTACK_URL": "https://gpustack.example.com",
-                    "GPUSTACK_API_KEY": "gsk-admin",
-                },
-                clear=True,
-            ),
-            patch(
-                "gpustack_ctl.core.context.build_client",
-                return_value=client,
-            ),
-            patch(
-                "gpustack_ctl.cli.emit",
-                side_effect=lambda payload, pretty=False: captured.update(
-                    payload=payload, pretty=pretty
-                ),
-            ),
-        ):
-            exit_code = main(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--output",
-                    "json",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ]
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertFalse(captured["pretty"])
-
-    def test_deploy_launch_input_eof_stops_before_apply(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = TTYStringIO("1\n")
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                return_value=_build_model_metadata(),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertIn("input ended", payload["summary"])
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_launch_keyboard_interrupt_cancels_before_apply(self) -> None:
-        client = IntegratedFakeClient()
-        stdin = InterruptingTTY()
-        stderr = StringIO()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertEqual(payload["errors"][0]["details"]["reason"], "cancelled")
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_launch_applies_confirmed_plan_and_stops_before_access_key(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient(deploy_wait_ready_after_gets=1)
-        stdin = TTYStringIO("1\n2\n1\n")
-        stderr = StringIO()
-        metadata_fetches: list[str] = []
-
-        def fetch_metadata(**kwargs: object) -> ModelMetadata:
-            metadata_fetches.append(str(kwargs["model"]))
-            return _build_model_metadata()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                side_effect=fetch_metadata,
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "huggingface",
-                    "--wait-interval",
-                    "0.001",
-                    "--progress",
-                    "plain",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["meta"]["command"], "gpustackctl deploy")
-        self.assertEqual(metadata_fetches, [])
-        self.assertEqual(len(client.created_models), 1)
-        self.assertEqual(client.api_keys_data, [])
-        self.assertTrue(payload["data"]["wait"]["completed"])
-        self.assertNotIn("deployment_preference", payload["data"]["launch"])
-        route_name = payload["data"]["route"]["name"]
-        self.assertEqual(
-            payload["data"]["next_steps"]["access_create"],
-            f"gpustackctl access create --yes --route {route_name}",
-        )
-        transcript = stderr.getvalue()
-        self.assertLess(
-            transcript.index("Select model candidate"),
-            transcript.index("Server-assessed deployment"),
-        )
-        self.assertIn("Exact reviewed specification:", transcript)
-        self.assertIn("Choose an action:", transcript)
-        self.assertIn("[deploy] starting", transcript)
-        self.assertIn("[deploy] ready", transcript)
-        self.assertIn("Create scoped access separately", transcript)
-
-    def test_deploy_launch_worker_path_uses_server_assessment_and_confirmation(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient(deploy_wait_ready_after_gets=1)
-        stderr = StringIO()
-        with (
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.sys.stdin", TTYStringIO("1\n1\n")
-            ),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata"
-            ) as metadata,
-        ):
-            code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "/worker-only/models/demo",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                    "--wait-interval",
-                    "0.001",
-                ],
-                client=client,
-            )
-        self.assertEqual(code, 0, payload)
-        self.assertTrue(payload["data"]["wait"]["completed"])
-        self.assertEqual(len(client.created_models), 1)
-        self.assertIn("Server-assessed deployment", stderr.getvalue())
-        self.assertIn("local_path", stderr.getvalue())
-        self.assertNotIn("requires --confirm", stderr.getvalue())
-        metadata.assert_not_called()
-
-    def test_deploy_launch_reuses_exact_metadata_for_remote_id_query(self) -> None:
-        client = IntegratedFakeClient(deploy_wait_ready_after_gets=1)
-        stdin = TTYStringIO("1\n1\n")
-        stderr = StringIO()
-        metadata_fetches: list[str] = []
-
-        def fetch_metadata(**kwargs: object) -> ModelMetadata:
-            metadata_fetches.append(str(kwargs["model"]))
-            return _build_model_metadata()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                side_effect=fetch_metadata,
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "Qwen/Qwen3-8B",
-                    "--sources",
-                    "huggingface",
-                    "--wait-interval",
-                    "0.001",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "vllm",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(metadata_fetches, ["Qwen/Qwen3-8B"])
-
-    def test_deploy_launch_catalog_review_shows_selected_spec_evidence(self) -> None:
-        client = IntegratedFakeClient(
-            catalog_model_sets=[{"id": 8, "name": "Qwen3-8B"}],
-            catalog_specs={
-                (8, 1): [
-                    {
-                        "source": "model_scope",
-                        "model_scope_model_id": "Qwen/Qwen3-8B",
-                        "mode": "throughput",
-                        "quantization": "BF16",
-                        "backend": "SGLang",
-                        "backend_version": "0.5.9",
-                        "backend_parameters": ["--max-model-len=32768"],
-                        "speculative_config": {
-                            "enabled": True,
-                            "algorithm": "mtp",
-                            "num_draft_tokens": 1,
-                        },
-                        "gpu_filters": {
-                            "vendor": ["nvidia"],
-                            "compute_capability": ">=8.9",
-                        },
-                    }
-                ]
-            },
-        )
-        stdin = TTYStringIO("3\n")
-        stderr = StringIO()
-        metadata_fetches: list[dict[str, object]] = []
-
-        def fetch_metadata(**kwargs: object) -> ModelMetadata:
-            metadata_fetches.append(dict(kwargs))
-            return _build_modelscope_metadata()
-
-        with (
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stdin", stdin),
-            patch("gpustack_ctl.deploy.launch_deployment.sys.stderr", stderr),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.resolve_model_candidates",
-                return_value=(_launch_catalog_resolution(), []),
-            ),
-            patch(
-                "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                side_effect=fetch_metadata,
-            ),
-        ):
-            exit_code, payload = invoke_cli(
-                [
-                    "deploy",
-                    "--model",
-                    "qwen3 8b",
-                    "--sources",
-                    "catalog",
-                    "--cluster-id",
-                    "1",
-                    "--backend",
-                    "sglang",
-                ],
-                client=client,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.USER_ACTION_REQUIRED))
-        self.assertIn("cancelled", payload["summary"])
-        self.assertEqual(metadata_fetches, [])
-        review = stderr.getvalue()
-        self.assertIn("Exact reviewed specification:", review)
-        self.assertIn("source: model_scope", review)
-        self.assertIn("model_scope_model_id: Qwen/Qwen3-8B", review)
-        self.assertIn("backend: SGLang", review)
-        self.assertIn("backend_version: 0.5.9", review)
-        self.assertIn("--max-model-len=32768", review)
-        self.assertIn("evaluation_only_placement", review)
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_apply_times_out_when_route_readiness_cannot_be_observed(
-        self,
-    ) -> None:
-        client = IntegratedFakeClient(
-            deploy_wait_ready_after_gets=1,
-            expose_route_targets=False,
-            expose_route_summary=False,
-        )
-
-        plan_exit, plan_payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "huggingface",
-                "--model",
-                "Qwen/Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_model_metadata(),
-        )
-        self.assertEqual(plan_exit, 0)
-        plan_payload["data"]["plan_hash"] = compute_plan_hash(plan_payload["data"])
-        plan_payload["data"]["plan_id"] = (
-            f"plan-{plan_payload['data']['plan_hash'][:12]}"
-        )
-
-        apply_exit, apply_payload = invoke_cli(
-            [
-                "deploy",
-                "apply",
-                "--wait",
-                "--wait-timeout",
-                "0.1",
-                "--wait-interval",
-                "0.001",
-                "--plan-json",
-                json.dumps(plan_payload["data"]),
-                "--confirm",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(apply_exit, 6)
-        self.assertFalse(apply_payload["ok"])
-        self.assertEqual(apply_payload["errors"][0]["code"], "wait_timeout")
-        details = apply_payload["errors"][0]["details"]
-        self.assertFalse(details["wait"]["completed"])
-        self.assertTrue(details["wait"]["model_ready"])
-        self.assertFalse(details["wait"]["route_lookup_observed"])
-        self.assertIsNone(details["wait"]["route_ready"])
-        self.assertEqual(
-            details["progress"][-2]["phase"], "runtime_readiness_not_reported"
-        )
-        self.assertEqual(details["progress"][-1]["phase"], "timeout")
-
-    def test_deploy_plan_catalog_success_payload_contract(self) -> None:
-        client = IntegratedFakeClient(
-            catalog_model_sets=[{"id": 8, "name": "Qwen3-8B"}],
-            catalog_specs={
-                (8, 1): [
-                    {
-                        "source": "model_scope",
-                        "model_scope_model_id": "Qwen/Qwen3-8B",
-                        "mode": "standard",
-                        "quantization": "BF16",
-                        "backend": "vLLM",
-                        "backend_parameters": ["--max-model-len=32768"],
-                    }
-                ]
-            },
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "catalog",
-                "--model-set-id",
-                "8",
-                "--model-set-name",
-                "Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_modelscope_metadata(),
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(
-            payload["summary"],
-            "Generated Server-assessed deployment plan for Qwen3-8B.",
-        )
-        self.assertEqual(payload["data"]["requested"]["source"], "catalog")
-        self.assertEqual(payload["data"]["plan_version"], 1)
-        self.assertEqual(payload["data"]["requested"]["model_set_id"], 8)
-        self.assertEqual(payload["data"]["requested"]["model_set_name"], "Qwen3-8B")
-        self.assertEqual(
-            payload["data"]["reviewed_spec"]["model_scope_model_id"], "Qwen/Qwen3-8B"
-        )
-        self.assertEqual(
-            payload["data"]["evaluation"]["request"]["model_specs"][0]["source"],
-            "model_scope",
-        )
-        self.assertNotIn("model_metadata", payload["data"])
-        self.assertEqual(
-            payload["data"]["plan_hash"],
-            compute_plan_hash(payload["data"]),
-        )
-        changed = deepcopy(payload["data"])
-        changed["reviewed_spec"]["replicas"] = 2
-        self.assertNotEqual(
-            payload["data"]["plan_hash"],
-            compute_plan_hash(changed),
-        )
-        changed = deepcopy(payload["data"])
-        changed["evaluation"]["result"]["compatible"] = False
-        self.assertNotEqual(
-            payload["data"]["plan_hash"],
-            compute_plan_hash(changed),
-        )
-        self.assertEqual(payload["errors"], [])
-
-    def test_deploy_plan_catalog_candidate_binds_current_model_set_name(self) -> None:
-        client = IntegratedFakeClient(
-            catalog_model_sets=[{"id": 2, "name": "Qwen3-8B"}],
-            catalog_specs={
-                (2, 1): [
-                    {
-                        "source": "huggingface",
-                        "huggingface_repo_id": "Qwen/Qwen3-8B",
-                        "mode": "standard",
-                        "backend": "vLLM",
-                    }
-                ]
-            },
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--candidate-id",
-                "catalog:2",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-            metadata=_build_model_metadata(),
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(payload["data"]["requested"]["model_set_id"], 2)
-        self.assertEqual(payload["data"]["requested"]["model_set_name"], "Qwen3-8B")
-        self.assertEqual(
-            [
-                params
-                for method, path, params in client.http_requests
-                if method == "GET" and path == "/model-sets"
-            ],
-            [{"page": 1, "perPage": 200}],
-        )
-        self.assertEqual(client.created_models, [])
-
-    def test_deploy_plan_catalog_mismatch_rejects_before_assessment(self) -> None:
-        client = IntegratedFakeClient(
-            catalog_model_sets=[{"id": 8, "name": "OtherModel"}],
-        )
-
-        exit_code, payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "catalog",
-                "--model-set-id",
-                "8",
-                "--model-set-name",
-                "Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertFalse(payload["ok"])
-        self.assertEqual(
-            payload["errors"][0]["details"]["reason"], "catalog_model_set_mismatch"
-        )
-
-    def test_deploy_plan_explicit_missing_catalog_id_rejects_before_assessment(
-        self,
-    ) -> None:
-        exit_code, payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--source",
-                "catalog",
-                "--model-set-id",
-                "8",
-                "--model-set-name",
-                "Qwen3-8B",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=IntegratedFakeClient(),
-        )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertFalse(payload["ok"])
-        self.assertEqual(
-            payload["errors"][0]["details"]["reason"], "catalog_model_set_not_found"
-        )
-
-    def test_deploy_plan_catalog_candidate_requires_current_identity(self) -> None:
-        exit_code, payload = invoke_cli(
-            [
-                "deploy",
-                "plan",
-                "--candidate-id",
-                "catalog:2",
-                "--cluster-id",
-                "1",
-                "--backend",
-                "vllm",
-            ],
-            client=IntegratedFakeClient(),
-        )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(payload["errors"][0]["code"], "validation_error")
-        self.assertEqual(payload["errors"][0]["details"]["model_set_id"], 2)
-
-    def test_models_resolve_success_payload_contract(self) -> None:
-        client = IntegratedFakeClient(
-            catalog_model_sets=[
-                {"id": 2, "name": "Qwen3-8B"},
-                {"id": 3, "name": "Qwen3-14B"},
-            ],
-        )
-
-        exit_code, payload = invoke_cli(
-            ["models", "resolve", "Qwen3-8B"],
-            client=client,
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(
-            payload["summary"], "Resolved 1 model candidate(s) for Qwen3-8B."
-        )
-        self.assertEqual(payload["meta"]["command"], "gpustackctl models resolve")
-        self.assertEqual(payload["data"]["query"], "Qwen3-8B")
-        self.assertEqual(
-            payload["data"]["sources"], ["catalog", "huggingface", "modelscope"]
-        )
-        self.assertEqual(payload["data"]["recommended_candidate_id"], "catalog:2")
-        self.assertEqual(payload["data"]["candidates"][0]["source"], "catalog")
-        self.assertEqual(payload["data"]["candidates"][0]["model_set_id"], 2)
-        self.assertEqual(payload["errors"], [])
-        self.assertEqual(payload["warnings"], [])
-
-    def test_models_resolve_remote_only_does_not_require_gpu_stack_config(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
-                "gpustack_ctl.models.model_resolution.fetch_huggingface_metadata",
-                return_value=_build_model_metadata(),
-            ):
-                exit_code, payload = invoke_cli(
-                    [
-                        "models",
-                        "resolve",
-                        "Qwen/Qwen3-8B",
-                        "--sources",
-                        "huggingface",
-                    ],
-                    client=IntegratedFakeClient(),
-                    env={"XDG_CONFIG_HOME": tmpdir},
-                    clear_env=True,
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(
-            payload["data"]["candidates"][0]["candidate_id"],
-            "huggingface:Qwen/Qwen3-8B",
-        )
-
-    def test_models_inspect_success_payload_excludes_raw_upstream_data(self) -> None:
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "inspect",
-                "--candidate-id",
-                "huggingface:Qwen/Qwen3-8B",
-            ],
-            client=IntegratedFakeClient(),
-            metadata=_build_model_metadata(),
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["meta"]["command"], "gpustackctl models inspect")
-        self.assertEqual(payload["data"]["candidate_id"], "huggingface:Qwen/Qwen3-8B")
-        self.assertEqual(payload["data"]["reference_kind"], "model")
-        self.assertNotIn("raw", payload["data"])
-
-    def test_models_inspect_can_include_a_redacted_source_response(self) -> None:
-        metadata = _build_model_metadata()
-        metadata.raw = {
-            "id": "Qwen/Qwen3-8B",
-            "new_upstream_field": {"value": 1},
-            "api_key": "not-for-output",
-        }
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "inspect",
-                "--candidate-id",
-                "huggingface:Qwen/Qwen3-8B",
-                "--include-source-response",
-            ],
-            client=IntegratedFakeClient(),
-            metadata=metadata,
-        )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(
-            payload["data"]["source_response"]["new_upstream_field"], {"value": 1}
-        )
-        self.assertNotIn("api_key", payload["data"]["source_response"])
-
-    def test_models_inspect_rejects_source_response_for_local_path(self) -> None:
-        exit_code, payload = invoke_cli(
-            [
-                "models",
-                "inspect",
-                "--local-path",
-                "/models/Qwen3-8B",
-                "--include-source-response",
-            ],
-            client=IntegratedFakeClient(),
-            metadata=_build_model_metadata(),
-        )
-
-        self.assertEqual(exit_code, 2)
-        self.assertEqual(payload["errors"][0]["code"], "validation_error")
-        self.assertEqual(payload["errors"][0]["details"]["source"], "local_path")
-
-    def test_models_inspect_remote_and_local_path_are_read_only_without_gpu_stack_config(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env = {"XDG_CONFIG_HOME": tmpdir}
-            remote_exit, remote_payload = invoke_cli(
-                [
-                    "models",
-                    "inspect",
-                    "--candidate-id",
-                    "huggingface:Qwen/Qwen3-8B",
-                ],
-                client=IntegratedFakeClient(),
-                metadata=_build_model_metadata(),
-                env=env,
-                clear_env=True,
-            )
-            local_exit, local_payload = invoke_cli(
-                [
-                    "models",
-                    "inspect",
-                    "--local-path",
-                    "/models/Qwen3-8B",
-                ],
-                client=IntegratedFakeClient(),
-                metadata=_build_model_metadata(),
-                env=env,
-                clear_env=True,
-            )
-
-        self.assertEqual(remote_exit, 0)
-        self.assertTrue(remote_payload["ok"])
-        self.assertEqual(local_exit, 0)
-        self.assertTrue(local_payload["ok"])
-        self.assertEqual(local_payload["data"]["reference_kind"], "local_path")
-
-    def test_deploy_apply_expired_plan_returns_standard_error_payload(self) -> None:
-        expired_plan = _build_expired_plan_payload()
-
-        exit_code, payload = invoke_cli(
-            ["deploy", "apply", "--plan-json", json.dumps(expired_plan), "--confirm"],
-            client=IntegratedFakeClient(),
-        )
-
-        self.assertEqual(exit_code, int(ExitCode.PLAN_INVALID))
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["errors"][0]["code"], "plan_expired")
-        self.assertEqual(
-            payload["summary"],
-            "Deployment plan has expired and must be regenerated.",
-        )
-        self.assertEqual(payload["meta"]["command"], "gpustackctl deploy apply")
-
-        self.assertEqual(payload["meta"]["output"], "json")
-
-    def test_deploy_apply_reads_plan_before_config_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            missing_plan = str(Path(temp_dir) / "missing-plan.json")
-            exit_code, payload = invoke_cli(
-                ["deploy", "apply", "--plan-file", missing_plan, "--confirm"],
-                client=IntegratedFakeClient(),
-                env={"GPUSTACK_TEST_SENTINEL": "1"},
-                clear_env=True,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(payload["errors"][0]["code"], "argument_error")
-        self.assertEqual(payload["errors"][0]["details"]["path"], missing_plan)
-
-    def test_deploy_apply_rejects_unsupported_plan_version_payload(self) -> None:
-        plan = _build_expired_plan_payload()
-        plan["expires_at"] = "2099-01-01T00:00:00Z"
-        plan["plan_version"] = 4
-        plan["plan_hash"] = compute_plan_hash(plan)
-        plan["plan_id"] = f"plan-{plan['plan_hash'][:12]}"
-
-        exit_code, payload = invoke_cli(
-            ["deploy", "apply", "--plan-json", json.dumps(plan), "--confirm"],
-            client=IntegratedFakeClient(),
-        )
-
-        self.assertEqual(exit_code, int(ExitCode.PLAN_INVALID))
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["errors"][0]["code"], "plan_invalid")
-        self.assertEqual(
-            payload["errors"][0]["details"]["reason"],
-            "unsupported_plan_version",
-        )
-        self.assertEqual(
-            payload["summary"],
-            "Deployment plan version is unsupported; regenerate the plan with gpustackctl deploy plan.",
-        )
-
-    def test_configure_and_config_commands_manage_profiles_without_revealing_key(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env = {"XDG_CONFIG_HOME": tmpdir}
-
-            configure_exit, configure_payload = invoke_cli(
-                [
-                    "configure",
-                    "--profile",
-                    "dev",
-                    "--url",
-                    "https://gpustack.example.com",
-                    "--api-key",
-                    "gsk-secret",
-                    "--organization-id",
-                    "42",
-                ],
-                client=IntegratedFakeClient(),
-                env=env,
-                clear_env=True,
-            )
-
-            self.assertEqual(configure_exit, 0)
-            self.assertTrue(configure_payload["ok"])
-            self.assertEqual(configure_payload["data"]["profile"], "dev")
-            self.assertTrue(configure_payload["data"]["values"]["api_key_set"])
-            config_file = Path(configure_payload["data"]["config_file"])
-            self.assertTrue(config_file.exists())
-
-            list_exit, list_payload = invoke_cli(
-                ["config", "list"],
-                client=IntegratedFakeClient(),
-                env=env,
-                clear_env=True,
-            )
-            self.assertEqual(list_exit, 0)
-            self.assertEqual(list_payload["data"]["profiles"][0]["name"], "dev")
-            self.assertNotIn("gsk-secret", json.dumps(list_payload))
-
-            get_exit, get_payload = invoke_cli(
-                ["config", "get", "--profile", "dev"],
-                client=IntegratedFakeClient(),
-                env=env,
-                clear_env=True,
-            )
-            self.assertEqual(get_exit, 0)
-            self.assertEqual(get_payload["data"]["values"]["organization_id"], "42")
-            self.assertTrue(get_payload["data"]["values"]["api_key_set"])
-            self.assertNotIn("gsk-secret", json.dumps(get_payload))
-
-            override_exit, override_payload = invoke_cli(
-                [
-                    "--organization-id",
-                    "99",
-                    "config",
-                    "get",
-                    "--profile",
-                    "dev",
-                ],
-                client=IntegratedFakeClient(),
-                env=env,
-                clear_env=True,
-            )
-            self.assertEqual(override_exit, 0)
-            self.assertEqual(
-                override_payload["data"]["values"]["organization_id"], "99"
-            )
-            self.assertNotIn("gsk-secret", json.dumps(override_payload))
-
-    def test_configure_non_tty_requires_flags_without_prompting(self) -> None:
-        with (
-            patch("sys.stdin", StringIO()),
-            patch("builtins.input") as prompt,
-            patch("getpass.getpass") as secret_prompt,
-        ):
-            exit_code, payload = invoke_cli(
-                ["configure", "--profile", "dev"],
-                client=IntegratedFakeClient(),
-                env={"GPUSTACK_TEST_SENTINEL": "1"},
-                clear_env=True,
-            )
-
-        self.assertEqual(exit_code, int(ExitCode.ARGUMENT_ERROR))
-        self.assertEqual(payload["errors"][0]["code"], "argument_error")
-        self.assertEqual(
-            payload["errors"][0]["details"]["missing"],
-            ["--url", "--api-key"],
-        )
-        prompt.assert_not_called()
-        secret_prompt.assert_not_called()
-
-
-def invoke_cli(
-    args: list[str],
-    *,
-    client: IntegratedFakeClient,
-    metadata: ModelMetadata | None = None,
-    env: dict[str, str] | None = None,
-    clear_env: bool = False,
-) -> tuple[int, dict]:
-    captured: dict[str, object] = {}
-    env_payload = env or {
-        "GPUSTACK_URL": "https://gpustack.example.com",
-        "GPUSTACK_API_KEY": "gsk-admin",
+            sub.choices["status"].set_defaults(handler=exc_factory)
+            return p
+
+        monkeypatch.setattr(cli, "build_parser", _bp)
+        return _run(cmd)
+
+    assert (
+        _run_fake(
+            lambda *_: (_ for _ in ()).throw(BrokenPipeError()), "status -o json"
+        )[0]
+        == 0
+    )
+    assert (
+        _run_fake(
+            lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()), "status -o json"
+        )[0]
+        == 130
+    )
+    assert (
+        _run_fake(
+            lambda *_: (_ for _ in ()).throw(ReadDeadlineExpired("to")),
+            "status -o json",
+        )[0]
+        == 4
+    )
+    c3, _o, _e, p3 = _run_fake(
+        lambda *_: (_ for _ in ()).throw(RuntimeError("boom-secret")),
+        "--debug status -o json",
+    )
+    assert c3 == 1 and "traceback" in json.dumps(p3)
+    c4, _o, _e, p4 = _run_fake(
+        lambda *_: (_ for _ in ()).throw(RuntimeError("boom-secret")), "status -o json"
+    )
+    assert c4 == 1 and "traceback" not in json.dumps(p4)
+
+    ctx = fakes.make_context(pretty=True)
+    ak_kw = json.loads(
+        '{"yes":false,"confirm":false,"confirmation":"yes","command":"api-keys"}'
+    )
+    ak_kw["command_path"] = ("api-keys", "create")
+    with _BAD(CLIError) as err:
+        cli._require_explicit_write(_NS(no_input=True, **ak_kw), ctx)
+    assert err.value.details["reason"] == "confirmation_required_before_dispatch"
+
+    tty_ns = _NS(no_input=False, **ak_kw)
+    monkeypatch.setattr(cli, "_stream_is_tty", lambda _s: True)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("n\n"))
+    with _BAD(CLIError) as err_no:
+        cli._require_explicit_write(tty_ns, ctx)
+    assert err_no.value.details["cancelled"] is True
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    cli._require_explicit_write(tty_ns, ctx)
+    assert tty_ns.yes is True
+
+    dep_ns = cli.build_parser().parse_args(["deploy", "--model", "m1", "--no-input"])
+    with _BAD(CLIError) as err_dep:
+        cli._require_explicit_write(dep_ns, ctx)
+    assert "continuation_commands" in err_dep.value.details
+
+
+def test_commands_helpers_surface(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    sv = fakes.FakeGPUStackService()
+    ctx = fakes.make_context(client=sv.client)
+    assert _helpers.pick(_NS(a=1, b=None, c=2), "a b c:z", nn=True) == {"a": 1, "z": 2}
+    assert (
+        _helpers.res_id(sv.client, _NS(id=7, name=None), "models", "model", "model")
+        == 7
+    )
+    assert _helpers.dy(_NS(dry_run=True, yes=False)) == (True, False)
+    assert "https://gpu.example" in _helpers.url_of(ctx)
+    assert _helpers.client_of(ctx) is sv.client and isinstance(
+        _helpers.state_path(None, "plans", "p1"), str
+    )
+    ctx_o = fakes.make_context(
+        settings=fakes.make_settings(org_id="org-9"), client=sv.client
+    )
+    assert _helpers.org_kw(ctx_o)["organization_id"] == "org-9"
+
+    jf = tmp_path / "payload.json"
+    jf.write_text('{"k": 1}', encoding="utf-8")
+    jf.chmod(0o600)
+    assert _helpers.parse_json_arg('{"k": 1}', "--cfg", dict, "bad") == {"k": 1}
+    assert _helpers.load_structured_object(str(jf)) == {"k": 1}
+    assert _helpers.with_res(str(tmp_path / "out.json"), lambda: {"k": 1})["k"] == 1
+    assert cli.main(["models", "list", "--profile", "bad!name", "-o", "json"]) != 0
+    with _BAD(CLIError):
+        _helpers.parse_json_arg("{bad", "--cfg", dict, "bad")
+    with _BAD(CLIError) as fe:
+        _helpers.fail("A", "nope", "bad_x", details={"hint": "fix"})
+    assert fe.value.details["reason"] == "bad_x"
+    assert _helpers.ok_res("created", {"id": 1})["data"]["resource"]["id"] == 1
+    dr = _helpers.dry_ok("preview", "create", "POST", "/v2/api-keys", pl={"name": "k"})
+    assert dr["data"]["dry_run"] is True and _helpers.dry_msg("create")
+
+    ev_ns = _NS(watch=True, watch_timeout=0.5, max_events=1, log_events=None)
+    assert _helpers.watch(_NS(watch=False), ctx) is False
+    assert _helpers.watch(ev_ns, ctx, runner=lambda _ev: None) is None
+    with _BAD(CLIError):
+        _helpers.watch(
+            ev_ns, ctx, runner=lambda *_: (_ for _ in ()).throw(KeyboardInterrupt())
+        )
+
+    rv_ns = _NS(result_file=None, plan_file="p", apply_result_file=None)
+    rv_ns.receipt_file, rv_ns.progress = None, False
+    rv_kw = dict(
+        lp=lambda *_, **__: ({"plan_id": "p1"}, {}), wp=lambda *_, **__: nullcontext()
+    )
+    rv_kw |= dict(key="k", lbl="x", irq=("ic", "im"), ok_msg="ok")
+    rv_res = _helpers.run_verify(
+        rv_ns, ctx, vf=lambda *_, **__: ({"ok": 1}, []), **rv_kw
+    )
+    assert rv_res["summary"] == "ok"
+    with _BAD(CLIError):
+        _helpers.run_verify(
+            rv_ns,
+            ctx,
+            vf=lambda *_, **__: (_ for _ in ()).throw(KeyboardInterrupt()),
+            **rv_kw,
+        )
+
+
+def test_verify_and_plan_failure_receipts_and_precedence(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    sv, m_miss = fakes.FakeGPUStackService(), tmp_path / "missing.json"
+    out_v = tmp_path / "rv.json"
+    cmd_v = f"models runtime verify --plan-file {m_miss} --apply-result-file {m_miss} --api-key-file {m_miss} --result-file {out_v} -o json"
+    c_v, _, _, p_v = _run(cmd_v, service=sv)
+    assert c_v == 2 and out_v.is_file()
+    assert p_v and p_v["errors"][0]["details"]["reason"] == "restore_record_invalid"
+    assert (
+        json.loads(out_v.read_text("utf-8"))["errors"][0]["details"]["reason"]
+        == "restore_record_invalid"
+    )
+
+    out_r1 = tmp_path / "rr1.json"
+    cmd_r1 = f"models restore-verify --plan-file {m_miss} --apply-result-file {m_miss} --api-key-file {m_miss} --result-file {out_r1} -o json"
+    c_r1, _, _, p_r1 = _run(cmd_r1, service=sv)
+    assert c_r1 == 2 and out_r1.is_file()
+    assert p_r1 and p_r1["errors"][0]["details"]["reason"] == "restore_record_invalid"
+
+    pf, rf = tmp_path / "plan.json", tmp_path / "rcpt.json"
+    plan = {
+        "plan_version": 1,
+        "plan_id": "plan-1",
+        "plan_hash": "a" * 64,
+        "environment": {"server_url": sv.base_url},
+        "target": {"model_id": 10},
+        "before": {},
+        "after": {},
     }
-    patches = [
-        patch.dict(os.environ, env_payload, clear=clear_env),
-        patch("gpustack_ctl.core.context.build_client", return_value=client),
-        patch(
-            "gpustack_ctl.cli.emit",
-            side_effect=lambda payload, pretty=False: captured.update(
-                payload=payload, pretty=pretty
-            ),
+    pf.write_text(json.dumps(plan), encoding="utf-8")
+    rf.write_text(json.dumps({"plan_id": "plan-1", "status": "ok"}), encoding="utf-8")
+    pf.chmod(0o600)
+    rf.chmod(0o600)
+    out_r2 = tmp_path / "rr2.json"
+    cmd_r2 = f"models restore-verify --plan-file {pf} --apply-result-file {rf} --api-key-file {m_miss} --result-file {out_r2} -o json"
+    c_r2, _, _, p_r2 = _run(cmd_r2, service=sv)
+    assert c_r2 == 2 and out_r2.is_file()
+    assert p_r2 and p_r2["errors"][0]["details"]["reason"] == "credential_input_invalid"
+
+    out_dp = tmp_path / "dp.json"
+    cmd_dp = (
+        f"deploy plan --spec-file {m_miss} --cluster-id 1 --save-to {out_dp} -o json"
+    )
+    c_dp, _, _, p_dp = _run(cmd_dp, service=sv)
+    assert c_dp == 2 and out_dp.is_file()
+    assert p_dp and p_dp["errors"][0]["details"]["reason"] == "spec_input_invalid"
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expect_ok", "check_key"),
+    [
+        ("capabilities --local -o json", True, "environment"),
+        ("capabilities --local --schema -o json", True, "environment"),
+        ("capabilities --local --schema --full-schema -o json", True, "environment"),
+        ("capabilities --local --command deploy -o json", True, "environment"),
+        ("capabilities --resource models --operation update -o json", True, "versions"),
+        (
+            "capabilities --resource models --operation update --field scaling_schedule -o json",
+            True,
+            "versions",
         ),
-    ]
-    if metadata is not None:
-        patches.extend(
-            [
-                patch(
-                    "gpustack_ctl.models.model_inspection.fetch_model_metadata",
-                    return_value=metadata,
-                ),
-                patch(
-                    "gpustack_ctl.deploy.launch_deployment.fetch_model_metadata",
-                    return_value=metadata,
-                ),
-            ]
-        )
-
-    with ExitStack() as stack:
-        for item in patches:
-            stack.enter_context(item)
-        exit_code = main(args)
-
-    payload = captured.get("payload")
-    if not isinstance(payload, dict):
-        raise AssertionError("CLI invocation did not capture a payload.")
-    return exit_code, payload
+        (
+            "capabilities --local --resource models --operation update -o json",
+            False,
+            "errors",
+        ),
+        ("capabilities --schema -o json", False, "errors"),
+        ("capabilities -o json", True, "backends"),
+        ("capabilities --local -o pretty", True, None),
+    ],
+)
+def test_capabilities_command(cmd, expect_ok, check_key):
+    code, out, _e, pl = _run(cmd, service=fakes.FakeGPUStackService())
+    assert (code == 0) is expect_ok
+    if check_key and expect_ok:
+        assert check_key in pl["data"]
+    elif check_key:
+        assert pl["ok"] is False
+    else:
+        assert out
 
 
-class IntegratedFakeClient:
-    def __init__(
-        self,
-        *,
-        catalog_model_sets: list[dict] | None = None,
-        catalog_specs: dict[tuple[int, int | None], list[dict]] | None = None,
-        deploy_wait_ready_after_gets: int | None = None,
-        deploy_wait_route_after_lists: int | None = None,
-        expose_route_targets: bool = True,
-        expose_route_summary: bool = True,
-        initial_models: list[dict] | None = None,
-        model_instances: list[dict] | None = None,
-    ) -> None:
-        self.created_models: list[dict] = deepcopy(initial_models or [])
-        self.route_targets_data: list[dict] = []
-        self.routes_data: list[dict] = []
-        self.api_keys_data: list[dict] = []
-        self.catalog_model_sets = deepcopy(catalog_model_sets or [])
-        self.catalog_specs = deepcopy(catalog_specs or {})
-        self.http_requests: list[tuple[str, str, dict]] = []
-        self.deploy_wait_ready_after_gets = deploy_wait_ready_after_gets
-        self.deploy_wait_route_after_lists = deploy_wait_route_after_lists
-        self.expose_route_targets = expose_route_targets
-        self.expose_route_summary = expose_route_summary
-        self.route_access_payload = {
-            "access_policy": "org",
-            "items": [{"id": 88, "username": "alex", "full_name": "Alex"}],
-        }
-        self.cluster_payload = {
-            "items": [
-                {
-                    "id": 1,
-                    "name": "prod",
-                    "state": "ready",
-                    "provider": "Docker",
-                }
-            ],
-            "pagination": {"totalPage": 1, "total": 1},
-        }
-        self.openapi_document = {
-            "paths": {
-                "/v2/models/{id}": {
-                    "put": {
-                        "requestBody": {
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "properties": {
-                                            "future_setting": {"type": "boolean"}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.models = IntegratedFakeModelsClient(self)
-        self.model_instances = StaticListClient(model_instances or [])
-        if expose_route_targets:
-            self.model_route_targets = IntegratedFakeRouteTargetsClient(self)
-        self.workers = StaticListClient(_build_workers())
-        self.inference_backends = StaticListClient(_build_backends())
-        self.http = IntegratedFakeHTTPXClient(self)
-        self.http_client = IntegratedFakeHTTPClient(self.http)
+@pytest.mark.parametrize(
+    ("argv", "needle"),
+    [
+        (["completion", "bash"], "_gpustackctl"),
+        (["completion", "zsh"], "compdef"),
+        (["completion", "fish"], "complete -c"),
+        (["completion", "powershell"], "Register-ArgumentCompleter"),
+        (["completion", "--shell", "words"], "models"),
+        (["completion", "--shell", "words", "--", "models", "lo"], "logs"),
+        (["completion", "--shell", "words", "--", "models", ""], "list"),
+        (
+            ["completion", "--shell", "words", "--", "deploy", "plan", "--save-"],
+            "--save-to",
+        ),
+        (["completion", "--shell", "words", "--", "models", "--out"], "--output"),
+    ],
+)
+def test_completion_command(argv, needle):
+    code, out, _e, _ = _run(argv)
+    assert code == 0 and needle in out
 
 
-class IntegratedFakeModelsClient:
-    def __init__(self, owner: IntegratedFakeClient) -> None:
-        self.owner = owner
-        self.get_counts: dict[int, int] = {}
-        self.last_update_payload: dict | None = None
-
-    def list(self, params: dict | None = None, use_cache: bool = False) -> dict:
-        items = deepcopy(self.owner.created_models)
-        params = params or {}
-        search = params.get("search")
-        if isinstance(search, str) and search:
-            items = [item for item in items if search.lower() in item["name"].lower()]
-        state = params.get("state")
-        if state:
-            items = [item for item in items if item.get("state") == state]
-        cluster_id = params.get("cluster_id")
-        if cluster_id is not None:
-            items = [
-                item for item in items if item.get("cluster_id") == int(cluster_id)
-            ]
-        backend = params.get("backend")
-        if backend:
-            items = [item for item in items if item.get("backend") == backend]
-        return {"items": items, "pagination": {"totalPage": 1, "total": len(items)}}
-
-    def get(self, item_id: int, use_cache: bool = False) -> dict:
-        for item in self.owner.created_models:
-            if item["id"] == item_id:
-                count = self.get_counts.get(item_id, 0) + 1
-                self.get_counts[item_id] = count
-                ready_after_gets = self.owner.deploy_wait_ready_after_gets
-                if ready_after_gets is not None and count >= ready_after_gets:
-                    item["ready_replicas"] = item["replicas"]
-                    item["updated_at"] = "2026-05-18T10:00:01Z"
-                return deepcopy(item)
-        raise AssertionError(item_id)
-
-    def create(self, payload: object) -> dict:
-        content = json.loads(payload.model_dump_json())
-        model_id = 100 + len(self.owner.created_models)
-        model_name = content["name"]
-        created = {
-            **content,
-            "id": model_id,
-            "name": model_name,
-            "source": content["source"],
-            "cluster_id": content["cluster_id"],
-            "replicas": content["replicas"],
-            "ready_replicas": 0,
-            "backend": content["backend"],
-            "created_at": "2026-05-18T10:00:00Z",
-            "updated_at": "2026-05-18T10:00:00Z",
-        }
-        route_name = model_name
-        route_id = 300 + len(self.owner.routes_data) + 1
-        self.owner.created_models.append(created)
-        self.owner.route_targets_data.append(
-            {
-                "id": 500 + len(self.owner.route_targets_data) + 1,
-                "name": f"{model_name}-deployment",
-                "route_id": route_id,
-                "route_name": route_name,
-                "model_id": model_id,
-                "weight": 100,
-                "state": "active",
-                "fallback_status_codes": None,
-            }
-        )
-        self.owner.routes_data.append(
-            {
-                "id": route_id,
-                "name": route_name,
-                "effective_name": f"team-a/{route_name}",
-                "targets": 1,
-                "ready_targets": 1,
-                "access_policy": "org",
-                "owner_principal_id": 9,
-            }
-        )
-        return deepcopy(created)
-
-    def update(self, item_id: int, payload: object) -> dict:
-        content = json.loads(payload.model_dump_json())
-        self.last_update_payload = deepcopy(content)
-        for item in self.owner.created_models:
-            if item["id"] == item_id:
-                item.update(content)
-                return deepcopy(item)
-        raise AssertionError(item_id)
-
-
-class IntegratedFakeRouteTargetsClient:
-    def __init__(self, owner: IntegratedFakeClient) -> None:
-        self.owner = owner
-        self.list_calls = 0
-
-    def list(self, params: dict | None = None, use_cache: bool = False) -> dict:
-        self.list_calls += 1
-        items = deepcopy(self.owner.route_targets_data)
-        ready_after_lists = self.owner.deploy_wait_route_after_lists
-        if ready_after_lists is not None and self.list_calls < ready_after_lists:
-            items = []
-        if params and params.get("model_id") is not None:
-            items = [item for item in items if item["model_id"] == params["model_id"]]
-        if params and params.get("route_name") is not None:
-            items = [
-                item for item in items if item["route_name"] == params["route_name"]
-            ]
-        return {"items": items, "pagination": {"totalPage": 1, "total": len(items)}}
-
-
-class StaticListClient:
-    def __init__(self, items: list[dict]) -> None:
-        self._items = deepcopy(items)
-
-    def list(self, params: dict | None = None, use_cache: bool = False) -> dict:
-        return {
-            "items": deepcopy(self._items),
-            "pagination": {"totalPage": 1, "total": len(self._items)},
-        }
-
-
-class IntegratedFakeHTTPClient:
-    def __init__(self, client: IntegratedFakeHTTPXClient) -> None:
-        self._client = client
-
-    def get_httpx_client(self) -> IntegratedFakeHTTPXClient:
-        return self._client
-
-
-class IntegratedFakeHTTPXClient:
-    def stream(self, method, url, **kwargs):
-        if method == "GET":
-            return nullcontext(self.get(str(url), params=kwargs.get("params")))
-        self.owner.http_requests.append((method, str(url), {}))
-        return evaluation_stream(method, url, **kwargs)
-
-    def __init__(self, owner: IntegratedFakeClient) -> None:
-        self.owner = owner
-
-    def get(self, path: str, params: dict | None = None) -> FakeHTTPResponse:
-        return self.request("GET", path, params=params or {})
-
-    def request(self, method: str, path: str, **kwargs: object) -> FakeHTTPResponse:
-        normalized_path = urlsplit(path).path if "://" in path else path
-        self.owner.http_requests.append(
-            (method, normalized_path, deepcopy(kwargs.get("params") or {}))
-        )
-        if method == "GET":
-            params = kwargs.get("params") or {}
-            if normalized_path == "/v2/inference-backends":
-                return FakeHTTPResponse(
-                    self.owner.inference_backends.list(params=params, use_cache=False)
-                )
-            if normalized_path == "/v2/api-keys":
-                items = [
-                    {key: value for key, value in item.items() if key != "value"}
-                    for item in self.owner.api_keys_data
-                ]
-                return FakeHTTPResponse(
-                    {
-                        "items": items,
-                        "pagination": {"totalPage": 1, "total": len(items)},
-                    }
-                )
-            if normalized_path == "/v2/models":
-                items = deepcopy(self.owner.created_models)
-                search = params.get("search")
-                if isinstance(search, str) and search:
-                    items = [
-                        item for item in items if search.lower() in item["name"].lower()
-                    ]
-                state = params.get("state")
-                if state:
-                    items = [item for item in items if item.get("state") == state]
-                cluster_id = params.get("cluster_id")
-                if cluster_id is not None:
-                    items = [
-                        item
-                        for item in items
-                        if item.get("cluster_id") == int(cluster_id)
-                    ]
-                backend = params.get("backend")
-                if backend:
-                    items = [item for item in items if item.get("backend") == backend]
-                return FakeHTTPResponse(
-                    {
-                        "items": items,
-                        "pagination": {"totalPage": 1, "total": len(items)},
-                    }
-                )
-            if normalized_path in {"/clusters", "/v2/clusters"}:
-                return FakeHTTPResponse(self.owner.cluster_payload)
-            if normalized_path == "/openapi.json":
-                return FakeHTTPResponse(self.owner.openapi_document)
-            if normalized_path == "/model-sets":
-                search = str(params.get("search") or "").lower()
-                items = deepcopy(self.owner.catalog_model_sets)
-                if search:
-                    items = [
-                        item
-                        for item in items
-                        if search in str(item.get("name", "")).lower()
-                    ]
-                return FakeHTTPResponse(
-                    {
-                        "items": items,
-                        "pagination": {"totalPage": 1, "total": len(items)},
-                    }
-                )
-            if normalized_path.startswith("/model-sets/") and normalized_path.endswith(
-                "/specs"
-            ):
-                model_set_id = int(normalized_path.split("/")[2])
-                cluster_id = params.get("cluster_id")
-                cluster_key = cluster_id if isinstance(cluster_id, int) else None
-                items = deepcopy(
-                    self.owner.catalog_specs.get((model_set_id, cluster_key), [])
-                )
-                return FakeHTTPResponse(
-                    {
-                        "items": items,
-                        "pagination": {"totalPage": 1, "total": len(items)},
-                    }
-                )
-            if normalized_path == "/v2/model-routes":
-                if not self.owner.expose_route_summary:
-                    return FakeHTTPResponse(
-                        {"items": [], "pagination": {"totalPage": 0, "total": 0}}
-                    )
-                route_name = params.get("name")
-                items = [
-                    item
-                    for item in self.owner.routes_data
-                    if item["name"] == route_name
-                ]
-                return FakeHTTPResponse(
-                    {
-                        "items": items,
-                        "pagination": {"totalPage": 1, "total": len(items)},
-                    }
-                )
-            if normalized_path == "/v2/model-instances":
-                return FakeHTTPResponse(
-                    self.owner.model_instances.list(params=params, use_cache=False)
-                )
-            if normalized_path == "/v2/model-route-targets":
-                if not self.owner.expose_route_targets:
-                    return FakeHTTPResponse({"detail": "Not Found"}, status_code=404)
-                route_name = params.get("route_name")
-                route_id = params.get("route_id")
-                model_id = params.get("model_id")
-                items = deepcopy(self.owner.route_targets_data)
-                if isinstance(route_name, str) and route_name:
-                    items = [item for item in items if item["route_name"] == route_name]
-                if route_id is not None:
-                    items = [
-                        item for item in items if item["route_id"] == int(route_id)
-                    ]
-                if model_id is not None:
-                    items = [
-                        item for item in items if item["model_id"] == int(model_id)
-                    ]
-                return FakeHTTPResponse(
-                    {
-                        "items": items,
-                        "pagination": {"totalPage": 1, "total": len(items)},
-                    }
-                )
-            if normalized_path.startswith("/v2/models/"):
-                model_id = int(normalized_path.rsplit("/", 1)[-1])
-                try:
-                    return FakeHTTPResponse(
-                        self.owner.models.get(model_id, use_cache=False)
-                    )
-                except AssertionError:
-                    return FakeHTTPResponse({"detail": "Not Found"}, status_code=404)
-            if normalized_path == "/model-route-targets":
-                return FakeHTTPResponse({"detail": "Not Found"}, status_code=404)
-            if normalized_path.startswith(
-                "/v2/model-routes/"
-            ) and normalized_path.endswith("/access"):
-                return FakeHTTPResponse(self.owner.route_access_payload)
-            if normalized_path.endswith("/v1/models"):
-                data = [
-                    {
-                        "id": f"team-a/{route['name']}",
-                        "object": "model",
-                    }
-                    for route in self.owner.routes_data
-                ]
-                return FakeHTTPResponse({"object": "list", "data": data})
-            raise AssertionError(path)
-
-        if method == "PUT":
-            if normalized_path.startswith("/v2/models/"):
-                content = kwargs.get("content")
-                if not isinstance(content, str):
-                    raise AssertionError("PUT content missing")
-                payload = json.loads(content)
-                model_id = int(normalized_path.rsplit("/", 1)[-1])
-                self.owner.models.last_update_payload = deepcopy(payload)
-                for item in self.owner.created_models:
-                    if item["id"] == model_id:
-                        item.update(payload)
-                        return FakeHTTPResponse(item)
-                return FakeHTTPResponse({"detail": "Not Found"}, status_code=404)
-            if not normalized_path.startswith("/v2/model-routes/"):
-                raise AssertionError(path)
-            content = kwargs.get("content")
-            if not isinstance(content, str):
-                raise AssertionError("PUT content missing")
-            payload = json.loads(content)
-            route_id = int(normalized_path.rsplit("/", 1)[-1])
-            route_name = payload["name"]
-            for route in self.owner.routes_data:
-                if route["id"] == route_id:
-                    route["name"] = route_name
-                    route["effective_name"] = f"team-a/{route_name}"
-            for target in self.owner.route_targets_data:
-                if target["route_id"] == route_id:
-                    target["route_name"] = route_name
-            return FakeHTTPResponse({"id": route_id, "name": route_name})
-
-        if method == "POST":
-            if normalized_path != "/v2/api-keys":
-                raise AssertionError(path)
-            content = kwargs.get("content")
-            if not isinstance(content, str):
-                raise AssertionError("POST content missing")
-            payload = json.loads(content)
-            api_key = {
-                "id": 700 + len(self.owner.api_keys_data) + 1,
-                "name": payload["name"],
-                "description": payload.get("description"),
-                "value": f"gsk_access_{len(self.owner.api_keys_data) + 1}",
-                "masked_value": "gsk_****",
-                "scope": payload["scope"],
-                "allowed_model_names": payload["allowed_model_names"],
-                "created_at": "2026-05-18T10:00:00Z",
-                "updated_at": "2026-05-18T10:00:00Z",
-                "expires_at": None,
-            }
-            self.owner.api_keys_data.append(api_key)
-            return FakeHTTPResponse(api_key)
-
-        if method == "DELETE":
-            if not normalized_path.startswith("/v2/api-keys/"):
-                raise AssertionError(path)
-            key_id = int(normalized_path.rsplit("/", 1)[-1])
-            self.owner.api_keys_data = [
-                item for item in self.owner.api_keys_data if item["id"] != key_id
-            ]
-            return FakeHTTPResponse({})
-
-        raise AssertionError(method)
-
-
-class FakeHTTPResponse:
-    def __init__(self, payload: dict, *, status_code: int = 200) -> None:
-        self.status_code = status_code
-        self._payload = deepcopy(payload)
-        self.text = json.dumps(payload)
-        self.headers: dict[str, str] = {}
-        self.content = self.text.encode("utf-8")
-
-    def iter_bytes(self):
-        return iter([self.content])
-
-    def json(self) -> dict:
-        return deepcopy(self._payload)
-
-
-class TTYStringIO(StringIO):
-    def isatty(self) -> bool:
-        return True
-
-
-class InterruptingTTY(TTYStringIO):
-    def readline(self, *args: object, **kwargs: object) -> str:
-        raise KeyboardInterrupt
-
-
-def _build_model_metadata() -> ModelMetadata:
-    return ModelMetadata(
-        source="huggingface",
-        model_id="Qwen/Qwen3-8B",
-        canonical_model_id="Qwen/Qwen3-8B",
-        revision="main",
-        private=False,
-        gated=False,
-        license="apache-2.0",
-        pipeline_tag="text-generation",
-        tasks=["text-generation"],
-        architectures=["Qwen3ForCausalLM"],
-        model_types=["qwen3"],
-        libraries=["transformers"],
-        backend_candidates=["vllm"],
-        tensor_types=["BF16"],
-        quantizations=[],
-        context_window=32768,
-        file_count=8,
-        download_count=1000,
-        like_count=100,
-        tags=["text-generation"],
-        warnings=[],
-        raw={},
+def test_completion_direct_helpers(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    sv = fakes.FakeGPUStackService()
+    save_config_profile(
+        profile="demo", settings=fakes.make_settings(url=sv.base_url, api_key="k")
     )
-
-
-def _build_modelscope_metadata() -> ModelMetadata:
-    return ModelMetadata(
-        source="modelscope",
-        model_id="Qwen/Qwen3-8B",
-        canonical_model_id="Qwen/Qwen3-8B",
-        revision="catalog-resolved-sha",
-        private=None,
-        gated=None,
-        license="apache-2.0",
-        pipeline_tag="text-generation",
-        source_url="https://modelscope.cn/models/Qwen/Qwen3-8B",
-        parameter_count=8_000_000_000,
-        weight_bytes=16_000_000_000,
-        dtypes=["BF16"],
-        tasks=["text-generation"],
-        architectures=["Qwen3ForCausalLM"],
-        model_types=["qwen3"],
-        libraries=["transformers"],
-        backend_candidates=["vllm", "sglang"],
-        tensor_types=["BF16"],
-        quantizations=[],
-        context_window=32768,
-        file_count=8,
-        download_count=1000,
-        like_count=100,
-        tags=["text-generation"],
-        warnings=[],
-        raw={"upstream": "excluded"},
+    p, cw = cli.build_parser(), completion.completion_words
+    assert "models" in cw(p, ["m"]) and "list" in cw(p, ["models", "l"])
+    assert "list" in cw(p, ["models", "--output", "json", "l"])
+    assert "json" in cw(p, ["models", "list", "--output", "j"])
+    assert "--output=json" in cw(p, ["models", "list", "--output=j"])
+    assert "--output=json" in cw(p, ["models", "list", "--output=json", "--output=j"])
+    assert "demo" in cw(p, ["config", "use", "d"])
+    assert "bash" in cw(p, ["completion", "b"]) and "bash" in cw(
+        p, ["completion", "--shell", "b"]
     )
+    assert (
+        cw(p, ["--", "m"]) == []
+        and cw(p, ["--bogus=1"]) == []
+        and cw(p, ["bogus", "x"]) == []
+    )
+    assert any(o.startswith("--") for o in cw(p, ["models", "--"]))
+    assert list(completion.iter_parsers(p))
+    for sh, ws in (
+        ("bash", ["models"]),
+        (None, ["a", "b"]),
+        (None, ["tcsh"]),
+        ("bash", ["zsh"]),
+        (None, []),
+    ):
+        with _BAD(CLIError):
+            completion.validate_arguments(_NS(shell=sh, words=ws))
 
 
-def _launch_resolution() -> dict:
-    return {
-        "query": "qwen3 8b",
-        "sources": ["huggingface"],
-        "recommended_candidate_id": None,
-        "candidates": [
-            {
-                "candidate_id": "huggingface:Qwen/Qwen3-8B",
-                "source": "huggingface",
-                "display_name": "Qwen/Qwen3-8B",
-                "confidence": "medium",
-                "reason": "remote_search_token_match",
-            }
-        ],
-    }
+def test_configuration_lifecycle_and_errors(monkeypatch, tmp_path):
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    for k in ("GPUSTACK_URL", "GPUSTACK_API_KEY", "GPUSTACK_CTL_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
 
+    sv = fakes.FakeGPUStackService()
+    for args, key in [
+        ("status -o json", "healthy"),
+        ("status --cluster-id 1 -o json", "clusters"),
+    ]:
+        c, _o, _e, p = _run(args, service=sv)
+        assert c == 0 and key in p["data"]
+    assert _run("status -o pretty", service=sv)[0] == 0
 
-def _launch_catalog_resolution() -> dict:
-    return {
-        "query": "qwen3 8b",
-        "sources": ["catalog"],
-        "recommended_candidate_id": "catalog:8",
-        "candidates": [
-            {
-                "candidate_id": "catalog:8",
-                "source": "catalog",
-                "display_name": "Qwen3-8B",
-                "confidence": "high",
-                "reason": "catalog_model_set_match",
-            }
-        ],
-    }
+    sv.status_overrides[("GET", "/v2/clusters")] = 404
+    assert (
+        "clusters" in _run("status -o json", service=sv)[3]["data"]["degraded_sections"]
+    )
+    sv.status_overrides.clear()
+    sv.clusters[1]["state"] = "not_ready"
+    assert "attention" in _run("status -o json", service=sv)[3]["summary"]
+    sv.clusters[1]["state"] = "ready"
 
+    assert _run("configure --no-input -o json", service=sv)[0] != 0
+    cmd_w = f"configure --url {sv.base_url} --api-key-stdin --profile work --no-input --check-tenant -o json"
+    assert _run(cmd_w, service=sv, stdin_text="mgmt-secret-key\n")[0] == 0
 
-def _plan_without_identity(plan: dict) -> dict:
-    payload = deepcopy(plan)
-    for field in ("created_at", "expires_at", "plan_hash", "plan_id"):
-        payload.pop(field, None)
-    payload.get("evaluation", {}).pop("freshness", None)
-    return payload
+    kf = tmp_path / "api.key"
+    kf.write_text("file-secret-key\n", encoding="utf-8")
+    kf.chmod(0o600)
+    cmd_s = f"configure --url {sv.base_url} --api-key-file {kf} --profile stage --no-input -o json"
+    assert _run(cmd_s, service=sv)[0] == 0
 
+    sv.status_overrides[("GET", "/v2/clusters")] = 401
+    cmd_bc = f"configure --url {sv.base_url} --api-key-file {kf} --profile badchk --no-input --check -o json"
+    c_f, _o, _e, p_f = _run(cmd_bc, service=sv)
+    assert c_f != 0 and "saved_profile" in p_f["data"]
+    sv.status_overrides.clear()
 
-def _build_expired_plan_payload() -> dict:
-    from tests.unit.test_deploy_apply import _build_plan
+    class _TTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
 
-    payload = _build_plan(expires_at="2020-01-01T00:00:00Z")
-    payload["environment"]["url"] = "https://gpustack.example.com"
-    payload["evaluation"]["context"]["server_url"] = "https://gpustack.example.com"
-    payload["plan_hash"] = compute_plan_hash(payload)
-    payload["plan_id"] = f"plan-{payload['plan_hash'][:12]}"
-    return payload
+    vals = iter(["interactive", "", sv.base_url])
+    monkeypatch.setattr("builtins.input", lambda: next(vals))
+    monkeypatch.setattr("getpass.getpass", lambda _p, stream=None: "prompt-key")
+    with monkeypatch.context() as mp:
+        mp.setattr(fakes, "StringIO", _TTY)
+        assert _run("configure --profile interactive -o json", service=sv)[0] == 0
+        monkeypatch.setattr("builtins.input", lambda: (_ for _ in ()).throw(EOFError()))
+        assert _run("configure -o json", service=sv)[0] != 0
 
+    for sub in (
+        "config list -o json",
+        "config list -o pretty",
+        "config get --profile work --organization-id 2 -o json",
+        "config use work -o json",
+        "config clear-key work --dry-run -o json",
+        "config clear-key work --yes -o json",
+        "config clear-key work --yes -o json",
+        "config delete stage --dry-run -o json",
+        "config delete stage --yes -o json",
+        "config delete badchk --dry-run -o json",
+    ):
+        assert _run(sub)[0] == 0, sub
+    for bad in (
+        "config get --profile miss -o json",
+        "config use miss -o json",
+        "config use work --profile stage -o json",
+        "config clear-key work --profile stage --yes -o json",
+        "config clear-key miss --yes -o json",
+        "config delete miss --yes -o json",
+    ):
+        assert _run(bad)[0] != 0, bad
 
-if __name__ == "__main__":
-    unittest.main()
+    cfg_f = xdg / "gpustackctl" / "config.toml"
+    cfg_f.chmod(0o644)
+    monkeypatch.setenv("GPUSTACK_URL", sv.base_url)
+    monkeypatch.setenv("GPUSTACK_API_KEY", "k")
+    _, _, _, p_pure = _run("config get -o json")
+    assert p_pure["warnings"]
+    cfg_f.chmod(0o600)
+    monkeypatch.delenv("GPUSTACK_URL")
+    monkeypatch.delenv("GPUSTACK_API_KEY")
+
+    st_w = fakes.make_settings(url=sv.base_url, api_key="k", profile="work")
+    save_config_profile(profile="work", settings=st_w)
+    for ok_cmd in (
+        "config check --profile work -o json",
+        "config check --profile work -o pretty",
+        "config whoami --profile work -o json",
+        "config whoami --profile work -o pretty",
+    ):
+        assert _run(ok_cmd, service=sv)[0] == 0
+    assert _run("config delete work --yes -o json")[0] == 0

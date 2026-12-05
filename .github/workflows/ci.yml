@@ -65,35 +65,21 @@ jobs:
       - name: Run pure-Python unit tests on Python 3.13
         run: >-
           uv run --locked --group dev --no-sync pytest -m ""
-          tests/unit/test_release_delivery.py
-          tests/unit/test_runtime_dependency_contract.py
           tests/unit/test_architecture_contracts.py
-          tests/unit/test_ux_rendering_and_help.py
-          tests/unit/test_cli_interaction_contract.py
-          tests/unit/test_cli_command_hierarchy.py
-          tests/unit/test_cli_command_usability.py
-          tests/unit/test_cli_help.py
-          tests/unit/test_cli_contracts.py
-          tests/unit/test_cli_output_regressions.py
-          tests/unit/test_cli_ux_dogfood_fixes.py
-          tests/unit/test_cli_ux_fixes.py
-          tests/unit/test_argument_suggestions.py
-          tests/unit/test_capabilities.py
-          tests/unit/test_config.py
-          tests/unit/test_config_check.py
-          tests/unit/test_errors.py
-          tests/unit/test_read_deadline_cleanup.py
-          tests/unit/test_shell_completion.py
-          tests/unit/test_native_restart.py
-          tests/unit/test_readiness_route_identity_cli.py
-          tests/unit/test_approved_release_contract.py
-          tests/unit/test_watch_stream.py
+          tests/unit/test_core_foundation.py
+          tests/unit/test_security_redaction.py
           tests/unit/test_structured_input.py
-          tests/unit/test_control_http.py
-          tests/unit/test_cli_schema_introspection.py
-          tests/unit/test_api_surface_skill.py
-          tests/unit/test_m3_fleet_alignment_and_usability.py
-          tests/unit/test_m4_models_deploy_alignment_and_usability.py
+          tests/unit/test_clients_and_watch.py
+          tests/unit/test_output_and_pretty.py
+          tests/unit/test_cli_contracts.py
+          tests/unit/test_resources_management.py
+          tests/unit/test_docs_and_release_contracts.py
+          tests/unit/test_models_observation_and_management.py
+          tests/unit/test_models_updates_and_snapshots.py
+          tests/unit/test_models_logs_and_discovery.py
+          tests/unit/test_deploy_workflows.py
+          tests/unit/test_runtime_rollout.py
+          tests/unit/test_inference_smoke_and_benchmark.py
           -v --junitxml=${{ runner.temp }}/gpustack-pure-3.13.xml
       - uses: actions/upload-artifact@v6
         if: always()
@@ -118,8 +104,8 @@ jobs:
           set -euo pipefail
           for py in 3.11 3.12; do
             export UV_PROJECT_ENVIRONMENT="${{ runner.temp }}/deadline-venv-${py}"
-            uv sync --locked --only-dev --no-install-project --python "$py"
-            uv run --locked --only-dev --no-sync --python "$py" pytest tests/unit/test_read_deadline_cleanup.py -m "" \
+            uv sync --locked --group dev --python "$py"
+            uv run --locked --group dev --no-sync --python "$py" pytest tests/unit/test_core_foundation.py tests/unit/test_clients_and_watch.py -m "" \
               -v --junitxml="${{ runner.temp }}/deadline-${{ matrix.os }}-${py}.xml"
           done
       - uses: actions/upload-artifact@v6
@@ -168,32 +154,17 @@ jobs:
       - name: Exercise installed commands against local fixtures
         run: >-
           uv run --locked --group upstream pytest -m ""
-          tests/unit/test_approved_release_contract.py
-          tests/unit/test_cli_interaction_contract.py
-          tests/unit/test_cli_output_regressions.py
-          tests/unit/test_cli_schema_introspection.py
-          tests/unit/test_agent_eval_harness.py
-          tests/unit/test_update_wait_cli.py
-          tests/unit/test_documented_cli_workflows.py
-          tests/unit/test_deployment_acceptance_cli.py
-          tests/unit/test_server_led_deployment_cli.py
-          tests/unit/test_key_lifecycle_verification.py
-          tests/unit/test_strict_key_contract_cli.py
-          tests/unit/test_model_evaluation_boundaries_cli.py
-          tests/unit/test_cli_runtime_diagnostics.py
-          tests/unit/test_read_deadline_cleanup.py
-          tests/unit/test_readiness_route_identity_cli.py
-          tests/unit/test_verified_creation_cli.py
-          tests/unit/test_native_target_denials_cli.py
-          tests/unit/test_query_read_budgets_cli.py
-          tests/unit/test_capability_discovery_cli.py::test_discovery_crosses_subprocess_and_http
-          tests/unit/test_update_receipt_cli.py::test_environment_receipt_crosses_subprocess_and_http
-          tests/unit/test_update_receipt_cli.py::test_upstream_normalized_updates_cross_subprocess_and_http
-          tests/unit/test_update_receipt_cli.py::test_replica_receipts_cross_subprocess_and_http
-          tests/unit/test_download_diagnosis_cli.py::test_hccl_notice_crosses_subprocess_and_http_without_download_diagnosis
-          tests/unit/test_upstream_observation_regressions.py::test_alias_wait_and_restart_choice_through_subprocess_and_http
-          tests/unit/test_cli_policy_contract.py::test_policy_write_requires_matching_readback
-          tests/unit/test_control_http.py::test_retained_fleet_commands_cross_subprocess_and_http
+          tests/unit/test_cli_contracts.py
+          tests/unit/test_resources_management.py
+          tests/unit/test_output_and_pretty.py
+          tests/unit/test_docs_and_release_contracts.py
+          tests/unit/test_models_observation_and_management.py
+          tests/unit/test_models_updates_and_snapshots.py
+          tests/unit/test_models_logs_and_discovery.py
+          tests/unit/test_deploy_workflows.py
+          tests/unit/test_runtime_rollout.py
+          tests/unit/test_inference_smoke_and_benchmark.py
+          tests/unit/test_e2e_http_and_openapi.py
           -v --junitxml=${{ runner.temp }}/gpustack-candidate/installed-cli.xml
       - uses: actions/upload-artifact@v6
         if: always()
