@@ -341,13 +341,13 @@ def test_context_and_control_input() -> None:
 
     closed: list[str] = []
     ns_c = SimpleNamespace(output="pretty", debug=True)
-    ctx_cm = context.create_context(
-        ns_c, command="test", version="0.1", require_settings=True
-    )
     with (
         patch("gpustack_ctl.core.context.load_required_settings", return_value=st),
-        ctx_cm as ctx,
+        context.create_context(
+            ns_c, command="test", version="0.1", require_settings=True
+        ) as ctx,
     ):
+        assert ctx.settings is st
         ctx.track_client(SimpleNamespace(close=lambda: closed.append("c1")))
         ctx.track_client(
             SimpleNamespace(close=lambda: (_ for _ in ()).throw(RuntimeError("x")))
