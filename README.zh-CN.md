@@ -35,6 +35,8 @@ npx skills add alexcodelf/gpustack-control
 
 在未安装 Node.js 的 Claude Code 环境中，可执行 `/plugin marketplace add alexcodelf/gpustack-control` 与 `/plugin install gpustack-model-ops@gpustack-control`。非交互参数与手动复制路径见[快速上手](docs/guides/quickstart.zh-CN.md)。
 
+可选在线调优增强：配置官方 Hugging Face MCP（`https://huggingface.co/mcp`）/ `huggingface/skills`（`hf-cli`），或国内直连的 ModelScope MCP（`modelscope-mcp-server`）/ `ms-hub`。未安装任何外部 MCP 时，CLI 内置的 `models inspect --include-source-response`、支持离线的 GPUStack Server 线索（`backends catalog`、`models catalog`、`deploy evaluate`）和 [tuning-clues.md](skills/gpustack-model-ops/references/tuning-clues.md) 仍可开箱使用。
+
 ## 快速开始
 
 1. 保存连接配置（或设置 `GPUSTACK_URL` 与 `GPUSTACK_API_KEY`）并查看集群概览：

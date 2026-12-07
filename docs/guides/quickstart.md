@@ -24,6 +24,8 @@ In Claude Code without Node.js, run `/plugin marketplace add alexcodelf/gpustack
 
 Replace the entire directory on upgrade and store private task records outside it. See [execution.md](../../skills/gpustack-model-ops/references/execution.md) for host checks.
 
+For online model-card and `config.json` inspection during tuning, users can optionally enable the official Hugging Face MCP server (`https://huggingface.co/mcp`) / `huggingface/skills` (`hf-cli`), or ModelScope MCP (`modelscope-mcp-server`) / `modelscope/modelscope-skills` (`ms-hub`) on China networks. When no external MCP is configured, built-in `gpustackctl models inspect --include-source-response` and offline GPUStack Server catalog clues still work out of the box (see [tuning-clues.md](../../skills/gpustack-model-ops/references/tuning-clues.md)).
+
 ## 2. Install `gpustackctl`
 
 ```bash

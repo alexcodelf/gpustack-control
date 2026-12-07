@@ -21,6 +21,7 @@ Read the guide matching the task before acting (status or log checks skip deploy
 - New deployments, hardware/network paths, `deploy plan`/`apply`/`evaluate`, and startup diagnosis: [deployment.md](references/deployment.md)
 - Model discovery (`resolve`/`inspect`/`files`), status, wait, logs, lifecycle writes, and `smoke`/`benchmark`: [models-and-logs.md](references/models-and-logs.md)
 - Snapshots, rollouts, runtime verification, attributed trials, and recovery: [tuning.md](references/tuning.md)
+- GPUStack Server tuning clues, `models inspect --include-source-response` / Hugging Face & ModelScope lookup, and multi-backend knobs: [tuning-clues.md](references/tuning-clues.md)
 
 ## Before the first call
 

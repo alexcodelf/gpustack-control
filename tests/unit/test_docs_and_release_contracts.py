@@ -60,7 +60,7 @@ def test_markdown_links_and_public_privacy():
 
 
 def test_required_oss_agents_and_skill_verification(monkeypatch):
-    req = "LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md CONTEXT.md AGENTS.md pyproject.toml constraints/mvp.txt scripts/verify_skills.py scripts/verify_wheel_install.py docs/agents/domain.md docs/agents/issue-tracker.md docs/agents/triage-labels.md docs/adr/0013-agent-led-tuning-and-cli-primitives.md skills/gpustack-model-ops/references/tuning.md"
+    req = "LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md CONTEXT.md AGENTS.md pyproject.toml constraints/mvp.txt scripts/verify_skills.py scripts/verify_wheel_install.py docs/agents/domain.md docs/agents/issue-tracker.md docs/agents/triage-labels.md docs/adr/0013-agent-led-tuning-and-cli-primitives.md skills/gpustack-model-ops/references/tuning.md skills/gpustack-model-ops/references/tuning-clues.md"
     for rel in req.split():
         assert (ROOT / rel).is_file(), rel
 
@@ -338,3 +338,65 @@ def test_multi_backend_and_safe_run_command_doc_contracts():
     assert "custom" in cli_help._OPTION_HELP["backend"]
     rep = verify_skills.verify_skill(ROOT / "skills/gpustack-model-ops")
     assert rep["entry_characters"] <= 6000
+
+
+def test_tuning_clues_skill_and_companion_docs():
+    clues = (ROOT / "skills/gpustack-model-ops/references/tuning-clues.md").read_text(
+        encoding="utf-8"
+    )
+    tun_md = (ROOT / "skills/gpustack-model-ops/references/tuning.md").read_text(
+        encoding="utf-8"
+    )
+    skill_md = (ROOT / "skills/gpustack-model-ops/SKILL.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs/guides/model-ops-guide.md").read_text(encoding="utf-8")
+
+    rep = verify_skills.verify_skill(ROOT / "skills/gpustack-model-ops")
+    assert rep["max_hop_depth"] == 1
+    assert rep["entry_characters"] <= 6000
+    assert "references/tuning-clues.md" in rep["files"]
+    assert "tuning-clues.md" in skill_md and "tuning-clues.md" in guide
+
+    for cmd_tok in (
+        "backends catalog",
+        "models catalog",
+        "models draft-models",
+        "models pd-modes",
+        "deploy evaluate",
+        "clusters topology",
+        "route-targets list",
+        "models runtime observe",
+    ):
+        assert cmd_tok in clues, cmd_tok
+        assert cmd_tok in tun_md, cmd_tok
+
+    for mcp_tok in (
+        "huggingface.co/mcp",
+        "hub_repo_details",
+        "hf-cli",
+        "modelscope-mcp-server",
+        "ms-hub",
+        "--include-source-response",
+    ):
+        assert mcp_tok in clues, mcp_tok
+        assert mcp_tok in tun_md, mcp_tok
+    assert "--include-source-response" in skill_md
+
+    for bk_tok in ("vllm", "sglang", "ascend_mindie", "custom", "run_command"):
+        assert bk_tok in clues, bk_tok
+
+    for rel in (
+        "docs/guides/quickstart.md",
+        "docs/guides/quickstart.zh-CN.md",
+        "README.md",
+        "README.zh-CN.md",
+    ):
+        doc = (ROOT / rel).read_text(encoding="utf-8")
+        for tok in (
+            "huggingface.co/mcp",
+            "hf-cli",
+            "modelscope-mcp-server",
+            "ms-hub",
+            "--include-source-response",
+            "tuning-clues.md",
+        ):
+            assert tok in doc, (rel, tok)

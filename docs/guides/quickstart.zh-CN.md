@@ -24,6 +24,8 @@ npx skills add alexcodelf/gpustack-control --skill gpustack-model-ops --agent cl
 
 升级时整目录替换，私人操作记录保存在目录外。宿主校验细节见 [execution.md](../../skills/gpustack-model-ops/references/execution.md)。
 
+联网环境下做部署与调优时，可选配置官方 Hugging Face MCP（`https://huggingface.co/mcp`）/ `huggingface/skills`（`hf-cli`），或面向国内直连网络的 ModelScope MCP（`modelscope-mcp-server`）/ `modelscope/modelscope-skills`（`ms-hub`）读取 Model Card 与仓库细节。未安装任何外部 MCP 时，仍可直接使用 CLI 内置的 `gpustackctl models inspect --include-source-response` 以及支持离线的 GPUStack Server 线索（见 [tuning-clues.md](../../skills/gpustack-model-ops/references/tuning-clues.md)）。
+
 ## 2. 安装 `gpustackctl`
 
 ```bash

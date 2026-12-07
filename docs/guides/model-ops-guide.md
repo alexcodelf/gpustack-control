@@ -18,6 +18,7 @@ agent -> SKILL.md / references -> gpustackctl CLI -> GPUStack Server
 | Deploy a model and diagnose startup | [`deployment.md`](../../skills/gpustack-model-ops/references/deployment.md) | `deploy`, `deploy plan`, `deploy apply`, `deploy evaluate` |
 | Inspect models, files, logs, and lifecycle | [`models-and-logs.md`](../../skills/gpustack-model-ops/references/models-and-logs.md) | `models {resolve,inspect,list,status,wait,logs,smoke}`, `instances` |
 | Measure, tune, verify, or recover | [`tuning.md`](../../skills/gpustack-model-ops/references/tuning.md) | `models {snapshot,restore-plan,rollout,runtime,benchmark,restore-verify}` |
+| Gather Server clues, HF metadata, and backend knobs | [`tuning-clues.md`](../../skills/gpustack-model-ops/references/tuning-clues.md) | `backends catalog`, `models {catalog,draft-models,pd-modes}`, `deploy evaluate`, `clusters topology`, `route-targets list` |
 
 ## Safe Deployment Workflow
 

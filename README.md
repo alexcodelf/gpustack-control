@@ -35,6 +35,8 @@ npx skills add alexcodelf/gpustack-control
 
 In Claude Code without Node.js, run `/plugin marketplace add alexcodelf/gpustack-control` and `/plugin install gpustack-model-ops@gpustack-control`. See [Quickstart](docs/guides/quickstart.md) for CI flags and manual copy paths.
 
+Optional companion setup for online tuning: connect the official Hugging Face MCP (`https://huggingface.co/mcp`) / `huggingface/skills` (`hf-cli`), or ModelScope MCP (`modelscope-mcp-server`) / `ms-hub` for domestic networks. Even without any external MCP, built-in `models inspect --include-source-response`, GPUStack Server catalog clues (`backends catalog`, `models catalog`, `deploy evaluate`), and [tuning-clues.md](skills/gpustack-model-ops/references/tuning-clues.md) work out of the box.
+
 ## Quickstart
 
 1. Save a connection profile (or set `GPUSTACK_URL` and `GPUSTACK_API_KEY`) and inspect the fleet:
