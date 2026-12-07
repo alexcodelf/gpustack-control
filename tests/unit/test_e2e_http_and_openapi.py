@@ -130,7 +130,7 @@ class _HTTPBridge:
 
 
 def _subcli(url: str, tmp: Path, *args: str) -> tuple[int, dict[str, Any]]:
-    cli_bin = os.environ.get("GPUSTACK_TEST_CLI_BIN")
+    cli_bin = os.environ.get("GPUSTACK_TEST_CLI_BIN", "").strip()
     cmd = [cli_bin] if cli_bin else [sys.executable, "-B", "-m", "gpustack_ctl"]
     env = {
         k: v
@@ -140,7 +140,10 @@ def _subcli(url: str, tmp: Path, *args: str) -> tuple[int, dict[str, Any]]:
     env |= {"GPUSTACK_URL": url, "GPUSTACK_API_KEY": "mgmt-secret-key"}
     env |= {"XDG_CONFIG_HOME": str(tmp / "xdg"), "HOME": str(tmp / "home")}
     env |= {"GPUSTACKCTL_STATE_DIR": str(tmp / "state"), "NO_PROXY": "127.0.0.1"}
-    env["PYTHONPATH"] = str(_ROOT / "src")
+    if cli_bin:
+        env.pop("PYTHONPATH", None)
+    else:
+        env["PYTHONPATH"] = str(_ROOT / "src")
     rk = {"cwd": _ROOT, "env": env, "capture_output": True, "text": True, "timeout": 30}
     p = subprocess.run([*cmd, *args, "--output", "json"], **rk, check=False)
     assert p.stdout.strip(), f"empty stdout for {args}: stderr={p.stderr!r}"

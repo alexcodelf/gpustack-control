@@ -16,7 +16,7 @@ Detailed standalone ADRs remain for active structural contracts ([ADR-0013](0013
 | `0010` | Experiment business outcomes: `trials-v2` truncation checks (`attribution="inconclusive"` on `truncated_samples_only`). | Experiment layer retired by ADR-0013 |
 | `0011` | Same-deployment acceptance: Requires ready model/route, restricted `models smoke` on the created target, and cleanup of test-owned resources. | Active |
 | `0012` | Recovery obligations across replanning: Original baseline, receipts, and rollout journals stay authoritative; a no-op plan never proves runtime activation. | Task 19 executor cancelled by ADR-0013 |
-| `0013` | [Agent-led tuning and deterministic CLI](0013-agent-led-tuning-and-cli-primitives.md): Removes `models experiment`/`tuning-session`; Agents own tuning choices, CLI owns deterministic ops. | Active (local ranking superseded by ADR-0017) |
+| `0013` | [Agent-led tuning and deterministic CLI](0013-agent-led-tuning-and-cli-primitives.md): Removes `models experiment`/`tuning-session`; Agents own tuning choices, CLI owns deterministic ops, multi-backend generation checks, and safe `run_command`. | Active (local ranking superseded by ADR-0017) |
 | `0014` | Operation facts and preflight handoffs: `runtime verify` and `restore-verify` retain partial phase, request count, and `remote_consumption_unknown` facts on error. | Active |
 | `0015` | Supervised tuning scope: Targets fixed single-turn text benchmarks under an identified operator with explicit impact and recovery scope. | Active |
 | `0016` | Consistent server integration: Preserves proxy mounts without duplicating `/v2`, separates `requested_organization_id` from `owner_principal_id`, and avoids 404 fallback writes. | Active |

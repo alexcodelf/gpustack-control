@@ -365,3 +365,424 @@ def test_benchmark_route_only_trials_and_cli(tmp_path: Path) -> None:
         "models benchmark --route demo --trials 2",
     ):
         assert _ic(s, bad_bm, stdin_text="")[0] != 0
+
+
+def test_reasoning_only_smoke_and_benchmark_ceilings() -> None:
+    s = _svc()
+
+    def _reasoning_chat(req: httpx.Request) -> httpx.Response:
+        if json.loads(req.content or b"{}").get("stream"):
+            c0 = 'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n'
+            c1 = 'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":12}}\n\n'
+            return httpx.Response(200, text=f"{c0}{c1}data: [DONE]\n\n")
+        msg = {
+            "message": {"content": "", "reasoning_content": "step 1"},
+            "finish_reason": "length",
+        }
+        return httpx.Response(
+            200, json={"choices": [msg], "usage": {"completion_tokens": 12}}
+        )
+
+    s.status_overrides[("POST", "/v1/chat/completions")] = _reasoning_chat
+    r_ns, _ = _smk(s, max_tokens=1024, stream=False)
+    assert r_ns["smoke_success"] and r_ns["reasoning_present"]
+    assert not r_ns["final_text_present"] and r_ns["finish_reason"] == "length"
+    r_st, _ = _smk(s, max_tokens=1024, stream=True)
+    assert r_st["smoke_success"] and r_st["reasoning_present"]
+    assert not r_st["final_text_present"] and r_st["finish_reason"] == "length"
+    err = _fail(_A, _smk, s, max_tokens=1024, stream=False, allow_reasoning_only=False)
+    assert err.details["remote_error"]["validation_reason"] == "empty_text"
+
+    assert (bm.MAX_ITERATIONS, bm.MAX_CONCURRENCY, bm.MAX_REQUESTS) == (
+        10_000,
+        256,
+        10_000,
+    )
+    assert not ie._bad_timeout(7200) and ie._bad_timeout(86401)
+    s_fast = _svc()
+    res_big, _ = bm.run_benchmark(
+        s_fast.client,
+        route_name="demo",
+        management_base_url=s_fast.base_url,
+        api_key="inf-secret",
+        prompts=["hi"],
+        dataset_digest="sha256:" + "a" * 64,
+        iterations=2000,
+        concurrency=64,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=7200.0,
+        max_duration_seconds=7200.0,
+    )
+    assert res_big["benchmark_success"] and res_big["counts"]["sent"] == 2000
+
+
+def test_load_inference_key_precedence_and_profile_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli_f = tmp_path / "cli.key"
+    env_f = tmp_path / "env.key"
+    prof_f = tmp_path / "prof.key"
+    for fp, val in ((cli_f, "k-cli"), (env_f, "k-env-file"), (prof_f, "k-prof")):
+        fp.write_text(f"{val}\n", encoding="utf-8")
+        fp.chmod(0o600)
+
+    # Strict 5-level precedence; management GPUSTACK_API_KEY never selected
+    env_full = {
+        "GPUSTACK_API_KEY": "k-mgmt-never",
+        "GPUSTACK_INFERENCE_API_KEY": "k-env-val",
+        "GPUSTACK_INFERENCE_API_KEY_FILE": str(env_f),
+    }
+    monkeypatch.setattr(
+        "sys.stdin",
+        SimpleNamespace(
+            isatty=lambda: False, buffer=SimpleNamespace(read=lambda _n: b"k-stdin\n")
+        ),
+    )
+    assert ismk.load_inference_key(
+        use_stdin=True,
+        key_file=str(cli_f),
+        profile_key_file=str(prof_f),
+        env=env_full,
+    ) == ("k-stdin", "stdin")
+    assert ismk.load_inference_key(
+        key_file=str(cli_f), profile_key_file=str(prof_f), env=env_full
+    ) == ("k-cli", "file")
+    assert ismk.load_inference_key(profile_key_file=str(prof_f), env=env_full) == (
+        "k-env-file",
+        "env_file",
+    )
+    assert ismk.load_inference_key(
+        profile_key_file=str(prof_f),
+        env={"GPUSTACK_INFERENCE_API_KEY": "k-env-val"},
+    ) == ("k-env-val", "environment")
+    assert ismk.load_inference_key(
+        profile_key_file=str(prof_f), env={"GPUSTACK_API_KEY": "k-mgmt-never"}
+    ) == ("k-prof", "profile_file")
+    _fail(_V, ismk.load_inference_key, env={"GPUSTACK_API_KEY": "k-mgmt-never"})
+
+    # End-to-end profile inference_api_key_file reuse in CLI models smoke
+    s = _svc()
+    seen_auth: list[str | None] = []
+    orig_chat = s.status_overrides[("POST", "/v1/chat/completions")]
+
+    def _capture_auth(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization"))
+        return orig_chat(req)
+
+    s.status_overrides[("POST", "/v1/chat/completions")] = _capture_auth
+    st = _f.make_settings(
+        url=s.base_url,
+        api_key="mgmt-secret",
+        gpustack_inference_api_key_file=str(prof_f),
+    )
+    c, _, _, p = _f.invoke_cli(
+        ["models", "smoke", "--route", "demo", "--output", "json"],
+        settings=st,
+        service=s,
+    )
+    assert c == 0 and p["data"]["credential_source"] == "profile_file"
+    assert seen_auth == ["Bearer k-prof"]
+
+    # Bad permissions on profile_key_file fails safely when smoke tries to read it
+    prof_f.chmod(0o644)
+    c_bad, _, _, _ = _f.invoke_cli(
+        ["models", "smoke", "--route", "demo", "--output", "json"],
+        settings=st,
+        service=s,
+    )
+    assert c_bad != 0
+    prof_f.chmod(0o600)
+
+
+def test_run_trials_budget_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _svc()
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+    sp = tmp_path / "snap.json"
+    cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )
+    snap = cs.load_snapshot(sp)
+
+    base_kw = dict(
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        snapshot=snap,
+    )
+
+    _, ok_warns = bm.run_trials(
+        s.client, **base_kw, trials=2, trial_seconds=5.0, max_duration_seconds=30.0
+    )
+    assert not any(
+        w.get("code") == "trial_budget_exceeds_max_duration" for w in ok_warns
+    )
+
+    res_w, over_warns = bm.run_trials(
+        s.client, **base_kw, trials=2, trial_seconds=20.0, max_duration_seconds=30.0
+    )
+    assert res_w["trial_success"] is True
+    cap_w = [
+        w for w in over_warns if w.get("code") == "trial_budget_exceeds_max_duration"
+    ]
+    assert len(cap_w) == 1
+    assert cap_w[0]["details"]["requested_trial_budget_seconds"] == 40.0
+    assert cap_w[0]["details"]["max_duration_seconds"] == 30.0
+
+    # Warning is preserved on CLIError if the outer deadline fires
+    fake_t = [0.0]
+    monkeypatch.setattr(bm.time, "monotonic", lambda: fake_t[0])
+    orig_sv = bm._server_version
+
+    def _advancing_sv(client: Any, deadline: float) -> dict[str, Any]:
+        res = orig_sv(client, deadline)
+        fake_t[0] += 1.5
+        return res
+
+    monkeypatch.setattr(bm, "_server_version", _advancing_sv)
+    err_to = _fail(
+        _U,
+        bm.run_trials,
+        s.client,
+        **base_kw,
+        trials=2,
+        trial_seconds=5.0,
+        max_duration_seconds=1.0,
+    )
+    assert err_to.details["reason"] == "trial_deadline"
+    assert any(
+        w.get("code") == "trial_budget_exceeds_max_duration" for w in err_to.warnings
+    )
+    monkeypatch.undo()
+
+    c_cli, p_cli = _ic(
+        s,
+        f"models benchmark --snapshot-file {sp} --trials 2 --trial-seconds 20 --max-duration 30 -f {pfile} --api-key-stdin",
+    )
+    assert c_cli == 0
+    assert any(
+        w.get("code") == "trial_budget_exceeds_max_duration" for w in p_cli["warnings"]
+    )
+
+
+def test_benchmark_plan_and_receipt_aliases(tmp_path: Path) -> None:
+    # Alias parity (--plan-file / --receipt-file) wired in commands/models.py
+    from gpustack_ctl.core.file_input import write_private_file_atomic
+
+    s = _svc()
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\n", encoding="utf-8")
+    chg = {"backend_parameters": ["--max-model-len=131072", "--kv-cache-dtype=fp8"]}
+    cplan = dc.build_model_change_plan(
+        s.client,
+        selector=mo.ModelSelector(model_id=10),
+        changes=chg,
+        server_url=s.base_url,
+        organization_id=None,
+    )[0]
+    crcpt = dc.apply_model_change_plan(
+        s.client, plan=cplan, confirmed=True, expected_url=s.base_url
+    )[0]
+    pf, af, rf = tmp_path / "p.json", tmp_path / "a.json", tmp_path / "r.json"
+    write_private_file_atomic(pf, json.dumps(cplan) + "\n", label="plan")
+    write_private_file_atomic(af, json.dumps(crcpt) + "\n", label="apply")
+    write_private_file_atomic(
+        rf, json.dumps({**crcpt, "source_plan_file": str(pf)}) + "\n", label="rcpt"
+    )
+    c_al1, p_al1 = _ic(
+        s,
+        f"models benchmark -f {pfile} --plan-file {pf} --apply-result-file {af} --trials 2 --api-key-stdin",
+    )
+    assert c_al1 == 0 and p_al1["data"]["source_plan_id"] == cplan["plan_id"]
+    c_al2, p_al2 = _ic(
+        s,
+        f"models benchmark -f {pfile} --receipt-file {rf} --trials 2 --api-key-stdin",
+    )
+    assert c_al2 == 0 and p_al2["data"]["source_plan_id"] == cplan["plan_id"]
+
+
+def test_multi_backend_benchmark_trials_and_generation_attribution(
+    tmp_path: Path,
+) -> None:
+    from gpustack_ctl.core.file_input import write_private_file_atomic
+
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\nPrompt 2\n", encoding="utf-8")
+
+    # SGLang, ascend_mindie, and custom (with run_command) plan/receipt benchmark --trials
+    cases = [
+        (
+            "sglang",
+            "0.4.6",
+            {"api_detected_backend_version": "0.4.6"},
+            {"backend_parameters": ["--mem-fraction-static=0.88"]},
+            "0.4.6",
+            "instance.api_detected_backend_version",
+        ),
+        (
+            "ascend_mindie",
+            "2.1.0",
+            {"backend_version": "2.1.0"},
+            {"env": {"ATB_LLM_ENABLE_AUTO_TRANSPOSE": "1"}},
+            "2.1.0",
+            "instance.backend_version",
+        ),
+        (
+            "custom",
+            None,
+            {},
+            {"run_command": "python3 -m custom_srv --port {{port}}"},
+            None,
+            "instance_metadata",
+        ),
+    ]
+    reports: dict[str, dict[str, Any]] = {}
+    for bk, cfg_bv, inst_over, chg, exp_bv, exp_src in cases:
+        sv = _svc()
+        sv.models[10]["backend"] = bk
+        sv.models[10]["backend_version"] = cfg_bv
+        sv.instances[20].update(inst_over)
+        sv.logs_by_instance[20] = f"{bk} started\n"
+        plan = dc.build_model_change_plan(
+            sv.client,
+            selector=mo.ModelSelector(model_id=10),
+            changes=chg,
+            server_url=sv.base_url,
+            organization_id=None,
+        )[0]
+        rcpt = dc.apply_model_change_plan(
+            sv.client, plan=plan, confirmed=True, expected_url=sv.base_url
+        )[0]
+        pf = tmp_path / f"{bk}-plan.json"
+        rf = tmp_path / f"{bk}-rcpt.json"
+        write_private_file_atomic(pf, json.dumps(plan) + "\n", label="plan")
+        write_private_file_atomic(
+            rf, json.dumps({**rcpt, "source_plan_file": str(pf)}) + "\n", label="rcpt"
+        )
+        ro_f = tmp_path / f"{bk}-rollout.json"
+        from gpustack_ctl.runtime import instance_rollout as ir
+
+        ir.prepare_rollout(sv.client, plan=plan, applied_result=rcpt, path=str(ro_f))
+
+        def _swap_trial(
+            _r: httpx.Request, s_x=sv, ov=inst_over, b=bk
+        ) -> httpx.Response:
+            s_x.instances.clear()
+            s_x.instances[21] = _f.make_instance(
+                id=21, name="demo-inst-21", state="running", **ov
+            )
+            s_x.logs_by_instance[21] = f"{b} ready\n"
+            return httpx.Response(204)
+
+        sv.status_overrides[("DELETE", "/v2/model-instances/20")] = _swap_trial
+        ir.execute_rollout(
+            sv.client,
+            path=str(ro_f),
+            confirmed=True,
+            allow_downtime=True,
+            timeout_seconds=5.0,
+            interval_seconds=0.01,
+            inference_api_key="inf-secret",
+        )
+
+        c_t, p_t = _ic(
+            sv,
+            f"models benchmark -f {pfile} --receipt-file {rf} --rollout-file {ro_f} --trials 2 --api-key-stdin",
+        )
+        assert c_t == 0, (bk, p_t)
+        rep = p_t["data"]
+        reports[bk] = rep
+        assert rep["trial_success"] is True
+        assert rep["attribution"] == "verified_single_target"
+        assert rep["environment"]["backend"] == bk
+        assert rep["environment"]["backend_version"] == exp_bv
+        assert rep["environment"]["backend_version_source"] == exp_src
+        if exp_bv is None:
+            assert "backend_version_unobserved_or_mixed" in rep["comparison"]["reasons"]
+        rt0 = rep["trials"][0]["runtime_before"]
+        assert rt0["status"] == "generation_verified"
+        assert rt0["scope"] == "configuration_and_instance_generation"
+        assert bm.complete_trial_evidence(rep) is True
+
+    # Negative attribution checks on SGLang trial report
+    sg_rep = reports["sglang"]
+    bad_unv = json.loads(json.dumps(sg_rep))
+    bad_unv["trials"][0]["runtime_before"]["unverified_runtime_fields"] = []
+    assert bm.complete_trial_evidence(bad_unv) is False
+
+    bad_status = json.loads(json.dumps(sg_rep))
+    bad_status["trials"][0]["runtime_before"]["status"] = "matched"
+    assert bm.complete_trial_evidence(bad_status) is False
+
+    bad_chk = json.loads(json.dumps(sg_rep))
+    bad_chk["trials"][0]["runtime_before"]["instances"][0]["checks"] = [
+        {
+            "field": "instance_state",
+            "status": "generation_verified",
+            "source": "current_instance_generation",
+        }
+    ]
+    assert bm.complete_trial_evidence(bad_chk) is False
+
+    bad_bve = json.loads(json.dumps(sg_rep))
+    bad_bve["trials"][0]["runtime_before"]["instances"][0][
+        "backend_version_evidence"
+    ] = {
+        "status": "mismatched",
+        "source": "instance_metadata",
+        "version": None,
+        "build_identity": "unknown",
+    }
+    assert bm.complete_trial_evidence(bad_bve) is False
+
+    # Contradictory backend_version on instance aborts run_trials before inference
+    s_bad = _svc()
+    s_bad.models[10]["backend"] = "sglang"
+    s_bad.models[10]["backend_version"] = "0.4.6"
+    s_bad.instances[20]["api_detected_backend_version"] = "0.4.5"
+    sp_bad = tmp_path / "sg-bad-snap.json"
+    snap_bad = cs.create_snapshot(
+        s_bad.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s_bad.base_url,
+        organization_id=None,
+        path=sp_bad,
+    )[0]["snapshot"]
+    prompts, dig = bm.load_prompts_file(str(pfile))
+    err_bv = _fail(
+        _U,
+        bm.run_trials,
+        s_bad.client,
+        snapshot=snap_bad,
+        route_name="demo",
+        management_base_url=s_bad.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+    )
+    assert err_bv.details["reason"] == "runtime_configuration_mismatched"

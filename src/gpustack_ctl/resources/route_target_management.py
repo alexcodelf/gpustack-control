@@ -237,7 +237,11 @@ def delete_target(client: Any, target_id: int, yes: bool = False, **kw_o: Any) -
     path = f"/v2/model-route-targets/{target_id}"
     if dry_run:
         return WW.dry_p("route-targets delete", "DELETE", path, None, target_id)
-    kw: dict[str, Any] = {"resource": _RTG, "item_id": target_id}
+    kw: dict[str, Any] = {
+        "resource": _RTG,
+        "item_id": target_id,
+        "url": kw_o.get("url", ""),
+    }
     if rid is not None:
         kw["before_write"] = lambda: _parent_scope(adp, rid)
     kw["write"] = lambda: adp.delete_item(_MRT, target_id, resource_name=_E["rn"])

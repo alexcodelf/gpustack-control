@@ -27,7 +27,7 @@ _STATE_SET, CATALOG_SPECULATIVE_CONFIG_FIELDS = frozenset(_T1[5]), frozenset(_T2
 _SC_INTS, _OPAQUE_BACKEND = _T2[0][3:], frozenset(_T2[1])
 _PARAM_FIELDS, _PROV_DROP, _KEY_DROP = (frozenset(_T2[i]) for i in (2, 3, 4))
 _BS_DISP = "custom:Custom lmdeploy:LMDeploy mindie:MindIE ollama:Ollama sglang:SGLang tgi:TGI vllm:vLLM vox-box:VoxBox"
-_BS_ALI = "ascend-mindie:mindie ascend_mindie:mindie custom:custom lmdeploy:lmdeploy lmdeploy_turbomind:lmdeploy mindie:mindie ollama:ollama sglang:sglang text-generation-inference:tgi tgi:tgi vllm:vllm vox-box:vox-box vox_box:vox-box voxbox:vox-box"
+_BS_ALI = "ascend-mindie:mindie ascend_mindie:mindie custom:custom lmdeploy:lmdeploy lmdeploy-turbomind:lmdeploy lmdeploy_turbomind:lmdeploy mindie:mindie ollama:ollama sglang:sglang text-generation-inference:tgi tgi:tgi vllm:vllm vox-box:vox-box vox_box:vox-box voxbox:vox-box"
 _SRC_FS = "huggingface:huggingface_repo_id modelscope:model_scope_model_id local_path:local_path"
 _SRC_AS = "huggingface:huggingface hugging_face:huggingface modelscope:modelscope model_scope:modelscope local_path:local_path"
 _BACKEND_DISP = dict(p.split(":") for p in _BS_DISP.split())
@@ -51,21 +51,31 @@ def _iid(val, lbl="Model instance ID", f="id"):
 
 def runtime_verification_scope(backend: str | None) -> str | None:
     """Return the runtime verification scope identifier for supported backends."""
-    if canonicalize_backend_name(backend) == "vllm":
+    can = canonicalize_backend_name(backend)
+    if can == "vllm":
         return "explicit_vllm_backend_parameters_and_speculation"
+    if can:
+        return "configuration_and_instance_generation"
     return None
 
 
 def canonicalize_backend_name(value: str | None) -> str | None:
     """Map backend names from metadata and GPUStack into a stable canonical form."""
-    low = value.strip().lower() if value else ""
-    return _BACKEND_ALIAS.get(low, low) if low else None
+    if not isinstance(value, str):
+        return None
+    low = " ".join(value.strip().lower().split())
+    if not low:
+        return None
+    return _BACKEND_ALIAS.get(low, _BACKEND_ALIAS.get(low.replace(" ", "-"), low))
 
 
 def display_backend_name(value: str | None) -> str | None:
     """Return a stable display label for a canonical or raw backend name."""
     can = canonicalize_backend_name(value)
-    return _BACKEND_DISP.get(can, value) if can is not None else None
+    if can is None:
+        return None
+    raw = value.strip() if isinstance(value, str) else value
+    return _BACKEND_DISP.get(can, raw)
 
 
 def find_catalog_model_set(adapter: Any, model_set_id: int) -> dict | None:
@@ -753,4 +763,4 @@ def delete_key(client: Any, key_id: int, yes: bool = False, **opts: Any) -> dict
         p = f"/v2/api-keys/{key_id}"
         return WW.dry_p("api-keys delete", "DELETE", p, None, key_id)
     WW.chk_yes(dry_run, yes, _E["ak_dy"])
-    return AM.delete_api_key_once(_adapt(client), key_id)
+    return AM.delete_api_key_once(_adapt(client), key_id, url=opts.get("url", ""))

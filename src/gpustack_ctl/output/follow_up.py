@@ -8,7 +8,7 @@ from ..core.api_surface import public_api_surface
 from .rendering import as_dict as _d
 
 _PREFIX = ContextVar("gpustack_follow_up_prefix", default=("gpustackctl",))
-_G = "access show|config get|config list|models snapshot show;;access create|workers update|configure|config use|config clear-key|config delete;;server_url profile requested_organization_id organization_id model_id model_name cluster_id route_id route_name effective_name;;plan_file:plan source_plan_file:source_plan snapshot_file:snapshot rollout_file:rollout result_file:result;;suggested_commands recovery_commands continuation_commands recovery_command next_action help_command;;model:model_id:cluster_id route:route_id:route_id cluster:cluster_id:;;list get status wait logs files;;--profile --organization-id --output -o;;--no-input --pretty --debug;;--profile= --organization-id= --output=;;command commands;;not_sent succeeded failed unknown;;| || && ; > >> <"
+_G = "access show|config get|config list|models snapshot show;;access create|workers update|configure|config use|config clear-key|config delete;;server_url profile requested_organization_id organization_id model_id model_name cluster_id route_id route_name effective_name instance_id worker_id target_id;;plan_file:plan source_plan_file:source_plan snapshot_file:snapshot rollout_file:rollout result_file:result save_to:plan apply_result_file:apply_result;;suggested_commands recovery_commands continuation_commands recovery_command next_action help_command;;model:model_id:cluster_id instance:instance_id: route:route_id:route_id cluster:cluster_id:;;list get status wait logs files;;--profile --organization-id --output -o --jq;;--no-input --pretty --debug --compact --wide;;--profile= --organization-id= --output= --jq=;;command commands;;not_sent succeeded failed unknown;;| || && ; > >> <"
 _T = [tuple(x.split("|" if i < 2 else None)) for i, x in enumerate(_G.split(";;"))]
 _RO, _WO, _TS, _ARTS, _CMDS, _RES, _RDS, _O2, _O1, _OP, _NQ, _V, _BAD = _T
 _FX: dict[str, str] = {}
@@ -65,7 +65,12 @@ def attach_follow_up(payload: dict, *, prefix: tuple[str, ...] | None = None) ->
     e0 = _d(errs[0]) if isinstance(errs := payload.get("errors"), list) and errs else {}
     det, tg, arts, acts, its = _d(e0.get("details")), {}, {}, {}, []
     p1 = (_d(meta.get("follow_up")).get("target"), meta.get("environment"))
-    p2 = (d.get("target_identity"), d.get("identity"), det.get("identity"))
+    p2 = (
+        d.get("target_identity"),
+        d.get("identity"),
+        det.get("identity"),
+        det,
+    )
     sn, pl = _d(d.get("snapshot")).get("identity"), _d(d.get("plan"))
     rl = _d(_d(d.get("rollout")).get("spec")).get("identity")
     for src in (*p1, *p2, sn, pl.get("target_identity"), rl):
@@ -73,11 +78,30 @@ def attach_follow_up(payload: dict, *, prefix: tuple[str, ...] | None = None) ->
     rs = _d(d.get("restart"))
     rm = _d(rs.get("resumed") or rs.get("stopped"))
     fb = _d(d.get("model_after")) or _d(rm.get("model_after"))
+    sel_i = _d(d.get("selected_instance")) or _d(
+        _d(det.get("diagnostics")).get("selected_instance")
+    )
+    rd_res = _d(d.get("resource"))
+    if isinstance(rid_ := rd_res.get("route_id"), int) and "route_id" not in tg:
+        tg["route_id"] = rid_
+    if isinstance(wid_ := rd_res.get("worker_id") or sel_i.get("worker_id"), int):
+        tg.setdefault("worker_id", wid_)
+    if isinstance(iid_ := sel_i.get("id"), int):
+        tg.setdefault("instance_id", iid_)
+    if isinstance(rtg_id := _d(d.get("route_target")).get("id"), int):
+        tg.setdefault("target_id", rtg_id)
     for r, ik, ek in (s.split(":") for s in _RES):
         it = _d(d.get(r)) or (fb if r == "model" else {})
+        if r == "model" and not it and "name" in rd_res and "replicas" in rd_res:
+            it = rd_res
         for sk, tk in (("id", ik), (ek, ek), ("name", f"{r}_name")):
             if sk and type(v := it.get(sk)) is (str if sk == "name" else int):
                 tg.setdefault(tk, v)
+    if isinstance(sp_dl := _d(d.get("download")).get("saved_to"), str) and sp_dl:
+        arts.setdefault(
+            ("download", sp_dl),
+            {"kind": "download", "path": sp_dl, "source": "data.download.saved_to"},
+        )
     for key, src in (("meta", meta), ("data", d), ("errors[0].details", det)):
         for f, k in (x.split(":") for x in _ARTS):
             if isinstance(p := src.get(f), str) and p:

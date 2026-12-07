@@ -58,6 +58,8 @@ def test_log_validation_grep_and_worker_source_resolution() -> None:
     for kw in (
         {"download_to": " ", "source": None},
         {"download_to": "/tmp/a.log", "grep": "x"},
+        {"download_to": "/tmp/a.log", "tail": 5},
+        {"download_to": "/tmp/a.log", "tail": -99},
         {"download_to": "/tmp/a.log", "worker_id": 11, "source": None},
     ):
         _fail(_V, vd, **kw)
@@ -480,3 +482,227 @@ def test_models_logs_and_discovery_cli_handlers(tmp_path: Path) -> None:
     with redirect_stdout(io.StringIO()):
         cmd_w = ["models", "my-models", "--watch", "--max-events", "1"]
         assert _f.invoke_cli(cmd_w, service=s)[0] == 0
+
+    me._validate_evaluation_spec(
+        {
+            "source": "huggingface",
+            "huggingface_repo_id": "Qwen/Qwen4",
+            "description": "See https://huggingface.co/Qwen/Qwen4?tab=model#usage",
+        }
+    )
+    _fail(
+        _C,
+        me._validate_evaluation_spec,
+        {
+            "source": "huggingface",
+            "huggingface_repo_id": "Qwen/Qwen4",
+            "description": "Leaked https://huggingface.co/Qwen/Qwen4?token=secret",
+        },
+    )
+    from gpustack_ctl.runtime.runtime_evidence import analyze_runtime_evidence
+
+    s.logs_by_instance[20] = "ValueError: HuggingFace token missing or invalid\n"
+    fetched, _ = ml.get_model_logs(s.client, selector=mo.ModelSelector(model_id=10))
+    assert "token missing" in fetched["logs"]["text"]
+    assert any(
+        c["code"] == "model_source_auth_failed"
+        for c in analyze_runtime_evidence(
+            log_text=fetched["logs"]["text"],
+            selected_instance=fetched["selected_instance"],
+        )["probable_causes"]
+    )
+
+
+def test_download_to_rejects_tail_options(tmp_path: Path) -> None:
+    s = _svc()
+    for tail_val in ("5", "-99"):
+        dest = tmp_path / f"tail_{tail_val}.log"
+        calls_before = len(s.calls)
+        c, _, _, p = _f.invoke_cli(
+            [
+                "models",
+                "logs",
+                "--id",
+                "10",
+                "--download-to",
+                str(dest),
+                "--tail",
+                tail_val,
+                "--output",
+                "json",
+            ],
+            service=s,
+        )
+        assert c == 2
+        assert p["errors"][0]["details"]["reason"] == "conflicting_log_download_options"
+        assert "--tail" in p["errors"][0]["message"]
+        assert not dest.exists()
+        assert len(s.calls) == calls_before
+
+    err = _fail(
+        _V,
+        ml.download_model_logs,
+        s.client,
+        selector=mo.ModelSelector(model_id=10),
+        download_to=str(tmp_path / "direct.log"),
+        tail=5,
+    )
+    assert err.details["reason"] == "conflicting_log_download_options"
+    assert not (tmp_path / "direct.log").exists()
+
+
+def test_log_running_state_source_previous_and_404_hints() -> None:
+    # 1. Running instance preserves analysis without promoting failure cause into res["reason"]
+    s_run = _svc()
+    s_run.instances[20]["state"] = "running"
+    s_run.logs_by_instance[20] = "RuntimeError: CUDA out of memory\n"
+    fetched_run, _ = ml.get_model_logs(
+        s_run.client, selector=mo.ModelSelector(model_id=10)
+    )
+    assert fetched_run["analysis"]["probable_causes"][0]["code"] == "insufficient_vram"
+    assert fetched_run.get("reason") != "insufficient_vram"
+    assert all(e.get("source") != "logs" for e in fetched_run["evidence"])
+
+    # Failed instance STILL promotes blocked cause into res["reason"] and res["evidence"]
+    s_run.instances[20]["state"] = "error"
+    fetched_err, _ = ml.get_model_logs(
+        s_run.client, selector=mo.ModelSelector(model_id=10)
+    )
+    assert fetched_err["reason"] == "insufficient_vram"
+    assert fetched_err["evidence"]
+
+    # 2. --source + --previous validated via log_options; --source + --container rejected
+    s_sp = _svc()
+    lo_sp = {
+        "main_worker_id": 11,
+        "workers": [
+            {
+                "worker_id": 11,
+                "restarts": [
+                    {
+                        "previous": False,
+                        "containers": ["serve"],
+                        "sources": [{"id": "main", "available": True}],
+                    },
+                    {
+                        "previous": True,
+                        "containers": ["serve"],
+                        "sources": [{"id": "prev-main", "available": True}],
+                    },
+                ],
+            }
+        ],
+    }
+    s_sp.status_overrides[("GET", "/v2/model-instances/20/log-options")] = (
+        httpx.Response(200, json=lo_sp)
+    )
+    seen_params: list[dict[str, str]] = []
+
+    def _sp_logs(req: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(req.url.params))
+        return httpx.Response(200, text="previous crash line\n")
+
+    s_sp.status_overrides[("GET", "/v2/model-instances/20/logs")] = _sp_logs
+    c_ok, _, _, p_ok = _f.invoke_cli(
+        [
+            "models",
+            "logs",
+            "--id",
+            "10",
+            "--source",
+            "prev-main",
+            "--previous",
+            "--output",
+            "json",
+        ],
+        service=s_sp,
+    )
+    assert c_ok == 0, p_ok
+    assert seen_params[-1]["source"] == "prev-main"
+    assert seen_params[-1]["previous"] == "true"
+
+    # Reject --source + --previous when source only exists under previous=false
+    c_cfl, _, _, p_cfl = _f.invoke_cli(
+        [
+            "models",
+            "logs",
+            "--id",
+            "10",
+            "--source",
+            "main",
+            "--previous",
+            "--output",
+            "json",
+        ],
+        service=s_sp,
+    )
+    assert c_cfl == 2
+    assert p_cfl["errors"][0]["details"]["reason"] == "conflicting_log_source_options"
+
+    # Reject --source + --container upfront
+    c_cnt, _, _, p_cnt = _f.invoke_cli(
+        [
+            "models",
+            "logs",
+            "--id",
+            "10",
+            "--source",
+            "main",
+            "--container",
+            "serve",
+            "--output",
+            "json",
+        ],
+        service=s_sp,
+    )
+    assert c_cnt == 2
+    assert p_cnt["errors"][0]["details"]["reason"] == "conflicting_log_source_options"
+
+    # Reject --source + --previous when no matching previous=true source exists
+    err_nf = _fail(
+        _C,
+        ml.resolve_log_worker_and_source,
+        lo_sp,
+        worker_id=None,
+        source="missing-prev",
+        previous=True,
+    )
+    assert err_nf.details["reason"] == "invalid_log_source"
+
+    # 3. 404 (remote_not_found) attaches scrubbed available_sources and suggested_commands
+    s_404 = _svc()
+    s_404.instances[20]["restart_count"] = 2
+    lo_404 = {
+        "main_worker_id": 11,
+        "workers": [
+            {
+                "worker_id": 11,
+                "restarts": [
+                    {
+                        "previous": False,
+                        "sources": [
+                            {"id": "serve", "available": True},
+                            {"id": "unavailable-src", "available": False},
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    s_404.status_overrides[("GET", "/v2/model-instances/20/log-options")] = (
+        httpx.Response(200, json=lo_404)
+    )
+    s_404.status_overrides[("GET", "/v2/model-instances/20/logs")] = 404
+    err_404 = _fail(
+        _A, ml.get_model_logs, s_404.client, selector=mo.ModelSelector(model_id=10)
+    )
+    assert err_404.code == "remote_not_found"
+    assert err_404.details["available_sources"] == ["serve"]
+    assert (
+        "gpustackctl models logs --id 10 --instance-id 20 --previous"
+        in err_404.details["suggested_commands"]
+    )
+    assert (
+        "gpustackctl models logs --id 10 --instance-id 20 --source serve"
+        in err_404.details["suggested_commands"]
+    )

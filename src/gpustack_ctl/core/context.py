@@ -96,9 +96,9 @@ def follow_up_prefix(args: Any, settings: Settings | None) -> tuple[str, ...]:
     pfx = ["gpustackctl"]
     if getattr(args, "no_input", False):
         pfx.append("--no-input")
-    if args.profile is not None:
-        pfx.extend(("--profile", args.profile))
-    org = args.organization_id
+    if (prof := getattr(args, "profile", None)) is not None:
+        pfx.extend(("--profile", str(prof)))
+    org = getattr(args, "organization_id", None)
     if org is None and settings is not None:
         org = settings.gpustack_organization_id
     if org is not None:

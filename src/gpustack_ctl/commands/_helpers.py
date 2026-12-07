@@ -21,7 +21,7 @@ _CH = ("auto", "plain", "jsonl", "quiet")
 _MSH = "Numeric deployment ID or exact deployment name; use --name for purely numeric names, or --route."
 _RS = {"0": False, "N": None}
 _ERR = dict(A=_e.ArgumentError, V=_e.ValidationError, U=_e.UserActionRequiredError)
-_NA = {"@rt": register_read_timeout, "@dry": _ci.register_dry_run_option}
+_NA = {"@dry": _ci.register_dry_run_option}
 _NA |= {"@yes": _ci.register_write_confirmation, "@evid": _ci.register_apply_evidence}
 
 
@@ -39,14 +39,16 @@ def add_selector(p: Any, **opt: Any) -> None:
 
 def register_progress_option(p: Any, *, dest: str = "progress") -> None:
     """Register progress display option without importing output."""
-    h = "Wait progress on stderr (default: auto for pretty, quiet for JSON)."
+    h = "Wait progress on stderr (default: auto; plain on non-TTY/JSON, pass quiet to silence)."
     p.add_argument("--progress", dest=dest, choices=_CH, help=h)
 
 
 def _macro(tgt: Any, line: str) -> None:
     ps = [p.strip() for p in line.split(";;")]
     cmd, *r = ps[0].split()
-    if fn := _NA.get(cmd):
+    if cmd == "@rt":
+        register_read_timeout(tgt, default=float(r[0]) if r else 30.0)
+    elif fn := _NA.get(cmd):
         fn(tgt)
     elif cmd == "@watch":
         register_watch_options(tgt)

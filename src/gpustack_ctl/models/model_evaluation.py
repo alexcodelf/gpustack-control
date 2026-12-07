@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
+from contextlib import suppress
 from datetime import UTC, datetime
 from math import isfinite
+from urllib.parse import parse_qsl, urlsplit
 
 from ..clients.gpustack_adapter import adapt_client
 from ..core import errors as _er
@@ -126,11 +129,36 @@ def evaluate_model(client, *, request, server_url, **kw):
     return rep
 
 
-def _has_cred_url(value):
+_SENS_Q = re.compile(
+    r"(?:^|[_-])(tok|token|key|sig|signature|sec|secret|pass|password|auth|cred|credential|x-amz-)",
+    re.I,
+)
+_DESC_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'\\\x00-\x1f\x7f]+")
+
+
+def _desc_has_secret_query(text: str) -> bool:
+    for m in _DESC_URL.finditer(text):
+        p = None
+        with suppress(ValueError):
+            p = urlsplit(m[0])
+        if p is not None and p.query:
+            for k, _ in parse_qsl(p.query, keep_blank_values=True):
+                if _rd.is_sensitive_field(k) or _SENS_Q.search(k):
+                    return True
+    return False
+
+
+def _has_cred_url(value, *, key: str | None = None):
     if isinstance(value, str):
+        if key == "description":
+            return _rd.has_credential_url(
+                value, include_query=False
+            ) or _desc_has_secret_query(value)
         return _rd.has_credential_url(value)
     if isinstance(value, dict):
-        return any(_has_cred_url(k) or _has_cred_url(v) for k, v in value.items())
+        return any(
+            _has_cred_url(k) or _has_cred_url(v, key=str(k)) for k, v in value.items()
+        )
     return isinstance(value, list) and any(_has_cred_url(item) for item in value)
 
 

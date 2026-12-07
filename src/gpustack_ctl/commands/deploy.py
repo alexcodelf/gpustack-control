@@ -12,8 +12,13 @@ from . import _helpers as _h
 
 _CN = "source candidate_id spec_file model model_set_id model_set_name cluster catalog_spec_index name backend replicas distributed_across_workers scheduling_preference"
 _DEPLOY_OPTS = "@grp Interactive deployment ;; Enter a model, then review and confirm. Extra choices appear only when the target is unclear. || @mx || --model ;; dest=deploy_model mv=QUERY ;; Model search query, exact reference or absolute Worker model path. || --spec-file -f ;; dest=deploy_spec_file mv=PATH ;; Native ModelSpec JSON or YAML file for advanced settings; reviewed before creation. || @mx0 || --cluster-id ;; dest=deploy_cluster_id mv=ID ;; Exact numeric cluster ID; omitted uses the only visible cluster, or prompts when several are visible. || @out --result-file ;; --output-file ;; deploy_result_file ;; Private success, cancellation or failure receipt; never overwrite. || --dry-run ;; dest=deploy_dry_run act=bool def=NONE ;; Preview the Server-assessed deployment plan without creating a model; no write is sent. || --yes --confirm ;; dest=deploy_yes act=bool def=NONE ;; Confirm deployment and skip the final action menu when the plan is ready (required in --no-input, non-TTY, or --spec-file - mode unless --dry-run is set). || @grp Model-reference options ;; Optional overrides for --model; put settings in the file when using --spec-file. || --sources ;; dest=deploy_sources mv=SOURCES ;; Comma-separated sources: catalog,huggingface,modelscope,local_path. || --backend ;; dest=deploy_backend mv=NAME ;; Explicit backend, assessed by Server. || --replicas ;; dest=deploy_replicas mv=COUNT t=int ;; New deployment replicas; at least 1. Omitted keeps the specification's value, or 1 if absent. || --catalog-spec-index ;; dest=deploy_catalog_spec_index mv=INDEX t=int ;; Zero-based Catalog specification index; omitted prompts when multiple choices remain. || --distributed-across-workers ;; dest=deploy_distributed_across_workers ch=auto,true,false ;; Allow inference across Workers; omitted preserves the specification or Server default. || --placement-strategy --scheduling-preference ;; dest=deploy_placement_strategy ch=auto,binpack,spread ;; Placement preference; omitted preserves the specification or Server default. || @grp Readiness wait || --wait-timeout ;; dest=deploy_wait_timeout mv=SECONDS t=float ;; Maximum readiness wait in seconds; omitted: 300. Timeout does not undo creation. || --wait-interval ;; dest=deploy_wait_interval mv=SECONDS t=float ;; Readiness polling interval in seconds; omitted: 2. || @prog deploy_progress"
-_EVAL_OPTS = "--body-file -f ;; req=1 ;; JSON or YAML file with a positive cluster_id and 1-20 model_specs entries, or '-' for stdin. || --timeout ;; t=float def=60.0 || @out --result-file ;; --output-file ;; result_file ;; Save a private result without overwriting; failures retain evidence."
-_TREE = "+ plan ;; Save a plan for a new deployment or existing-model changes. ;; handle_plan ;; usage=%(prog)s [OPTIONS] || @grp Plan input ;; New deployment: --source, --candidate-id or --spec-file. Existing-model change: --model-id or --baseline-snapshot. || --file -f ;; dest=plan_input_file mv=PATH ;; ModelSpec JSON or YAML file (or '-' for stdin); with --model-id or --baseline-snapshot, a change object instead. || @mx || --source ;; ch=catalog,huggingface,modelscope,local_path ;; New deployment: pair with --model, or with --model-set-id for catalog. || --candidate-id ;; ;; New deployment: full candidate_id from models resolve; replaces --source and model-reference fields. || --model-id --id ;; dest=model_id t=int ;; Existing-model change: exact model ID; supply --change-file or --change-json. || --spec-file ;; ;; New deployment: private native ModelSpec JSON for advanced settings; supply --cluster-id separately. || @grp New deployment ;; Always supply --cluster-id. With --spec-file, put backend, replicas and placement in the file. || --model ;; ;; Exact reference for huggingface/modelscope, or absolute Worker path for local_path; requires --source. || --model-set-id ;; ;; Positive Catalog model-set ID; use with --source catalog. || --model-set-name ;; ;; Optional Catalog name check for the selected model-set ID; does not select by name. || --cluster-id ;; dest=cluster ;; Required positive numeric cluster ID for a new deployment. || --catalog-spec-index ;; t=int ;; Zero-based index in the selected cluster/backend's Catalog specs; no inferred ranking. || --name ;; ;; New deployment and route name; must match any name already in --spec-file. || --backend ;; ;; Select an exact GPUStack backend, for example vllm or sglang. || --replicas ;; t=int ;; New deployment replicas; at least 1. Omitted: selected specification's value, or 1 if absent. || --distributed-across-workers ;; ch=auto,true,false ;; Allow inference across Workers; auto preserves the selected specification or Server default. || --placement-strategy --scheduling-preference ;; dest=scheduling_preference ch=auto,binpack,spread ;; Placement preference; auto preserves the selected specification or Server default. || @grp Existing-model change ;; Select --model-id or --baseline-snapshot and supply a change object; new-deployment options do not apply. || --route-id ;; t=int ;; Pin an existing model change to one of its routes; requires --model-id. || --change-json ;; ;; Existing-model changes as an allowlisted JSON object; requires --model-id. Choose this or --change-file. || --change-file ;; ;; File containing an allowlisted change object; requires --model-id. Choose this or --change-json. || --baseline-snapshot ;; ;; Bind a change to a recovery snapshot and require runtime preflight. Omitted model and route IDs come from this snapshot. || @grp Plan file and validity || --plan-ttl ;; t=int def=900 ;; Plan lifetime in seconds (1 to 3600). || @out --save-to ;; --output-file ;; save_to ;; Private plan file; never overwrite. Omit for a timestamped file under the state directory.\n+ apply ;; Execute a reviewed deployment, change, or restore plan. ;; handle_apply ;; req=0 ;; usage=%(prog)s [OPTIONS] || @grp Reviewed plan ;; Choose one input; review the plan before confirming. || @mx! || --plan-file -f ;; ;; Saved successful plan JSON; use - to read it from stdin. || --plan-json ;; ;; Reviewed plan JSON supplied inline instead of --plan-file. || @grp Execution and receipt || @out --result-file ;; --output-file ;; result_file ;; Private JSON receipt, including failures. Omit for a timestamped file under the state directory. || --confirm --yes ;; dest=confirm act=bool ;; Confirm the exact reviewed deployment, change, or restore plan (--yes is accepted as an alias). || @dry || @grp Wait for readiness ;; Used with --wait; waiting sends no inference. || --wait ;; act=bool ;; Wait for readiness after applying the plan. || --wait-timeout ;; t=float def=300.0 ;; Maximum readiness wait in seconds; timeout does not undo the write. || --wait-interval ;; t=float def=2.0 ;; Readiness polling interval in seconds. || @end || @prog"
+_EVAL_OPTS = "--body-file -f ;; req=1 ;; JSON or YAML file with a positive cluster_id and 1-20 model_specs entries, or '-' for stdin. || --timeout --read-timeout ;; dest=timeout t=float def=60.0 || @out --result-file ;; --output-file ;; result_file ;; Save a private result without overwriting; failures retain evidence."
+_TREE = "+ plan ;; Save a plan for a new deployment or existing-model changes. ;; handle_plan ;; usage=%(prog)s [OPTIONS] || @grp Plan input ;; New deployment: --source, --candidate-id or --spec-file. Existing-model change: --model-id or --baseline-snapshot. || --file -f ;; dest=plan_input_file mv=PATH ;; ModelSpec JSON or YAML file (or '-' for stdin); with --model-id or --baseline-snapshot, a change object instead. || @mx || --source ;; ch=catalog,huggingface,modelscope,local_path ;; New deployment: pair with --model, or with --model-set-id for catalog. || --candidate-id ;; ;; New deployment: full candidate_id from models resolve; replaces --source and model-reference fields. || --model-id --id ;; dest=model_id t=int ;; Existing-model change: exact model ID; supply --change-file, --change-json, or incremental change flags. || --spec-file ;; ;; New deployment: private native ModelSpec JSON for advanced settings; supply --cluster-id separately. || @grp New deployment ;; Always supply --cluster-id. With --spec-file, put backend, replicas and placement in the file. || --model ;; ;; Exact reference for huggingface/modelscope, or absolute Worker path for local_path; requires --source. || --model-set-id ;; ;; Positive Catalog model-set ID; use with --source catalog. || --model-set-name ;; ;; Optional Catalog name check for the selected model-set ID; does not select by name. || --cluster-id ;; dest=cluster ;; Required positive numeric cluster ID for a new deployment. || --catalog-spec-index ;; t=int ;; Zero-based index in the selected cluster/backend's Catalog specs; no inferred ranking. || --name ;; ;; New deployment and route name; must match any name already in --spec-file. || --backend ;; ;; Select an exact GPUStack backend, for example vllm or sglang. || --replicas ;; t=int ;; New deployment replicas; at least 1. Omitted: selected specification's value, or 1 if absent. || --distributed-across-workers ;; ch=auto,true,false ;; Allow inference across Workers; auto preserves the selected specification or Server default. || --placement-strategy --scheduling-preference ;; dest=scheduling_preference ch=auto,binpack,spread ;; Placement preference; auto preserves the selected specification or Server default. || @grp Existing-model change ;; Select --model-id or --baseline-snapshot and supply a change object or incremental flags; new-deployment options do not apply. || --route-id ;; t=int ;; Pin an existing model change to one of its routes; requires --model-id. || --change-json ;; ;; Existing-model changes as an allowlisted JSON object; requires --model-id. Choose this or --change-file. || --change-file ;; ;; File containing an allowlisted change object; requires --model-id. Choose this or --change-json. || --set-backend-parameter ;; dest=set_backend_parameters act=app mv=ENTRY ;; Add or replace one backend parameter while preserving others; repeat for multiple entries and use --set-backend-parameter=--flag for values starting with '--'. || --remove-backend-parameter ;; dest=remove_backend_parameters act=app mv=FLAG ;; Remove one backend parameter by flag name ('--flag') or exact entry ('--flag=VALUE'); repeat for multiple removals and use --remove-backend-parameter=--flag. || --set-env ;; dest=set_env act=app mv=KEY=VALUE ;; Set one environment variable as KEY=VALUE while preserving others; repeat for multiple keys. || --unset-env ;; dest=unset_env act=app mv=KEY ;; Remove one environment variable by KEY while preserving others; repeat for multiple keys. || --baseline-snapshot ;; ;; Bind a change to a recovery snapshot and require runtime preflight. Omitted model and route IDs come from this snapshot. || @grp Plan file and validity || --plan-ttl ;; t=int def=900 ;; Plan lifetime in seconds (1 to 86400). || @out --save-to ;; --output-file ;; save_to ;; Private plan file; never overwrite. Omit for a timestamped file under the state directory.\n+ apply ;; Execute a reviewed deployment, change, or restore plan. ;; handle_apply ;; req=_apply_req ;; usage=%(prog)s [OPTIONS] || @grp Reviewed plan ;; Choose one input; review the plan before confirming. || @mx! || --plan-file -f ;; ;; Saved successful plan JSON; use - to read it from stdin. || --plan-json ;; ;; Reviewed plan JSON supplied inline instead of --plan-file. || @grp Execution and receipt || @out --result-file ;; --output-file ;; result_file ;; Private JSON receipt, including failures. Omit for a timestamped file under the state directory. || --confirm --yes ;; dest=confirm act=bool ;; Confirm the exact reviewed deployment, change, or restore plan (--yes is accepted as an alias). || @dry || @grp Wait for readiness ;; Used with --wait; waiting sends no inference. || --wait ;; act=bool ;; Wait for readiness after applying the plan. || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 ;; Maximum readiness wait in seconds; timeout does not undo the write. || --wait-interval ;; t=float def=2.0 ;; Readiness polling interval in seconds. || @end || @prog"
+
+
+def _apply_req(a: Namespace) -> bool:
+    return not getattr(a, "dry_run", False)
+
 
 _DOCS_S = "eval|1000000|Unable to read the evaluation request file.|evaluation_spec_invalid|Evaluation request must be a JSON or YAML mapping object. ;; spec|1000000|Unable to read the model specification file.|spec_input_invalid|Model specification must be a JSON or YAML mapping object. ;; chg||Existing-model changes must be bounded, unambiguous JSON or YAML.|change_input_invalid|Existing-model changes must be a JSON or YAML mapping object."
 _DOCS = dict(x.split("|", 1) for x in _DOCS_S.split(" ;; "))
@@ -118,7 +123,17 @@ def handle_plan(a: Namespace, ctx: Any) -> dict[str, Any]:
     if rid is not None and (mid is None or rid <= 0):
         m = "--route-id requires an existing model or baseline and a positive route id."
         _h.fail("V", m)
-    if mid is not None or a.change_json is not None or a.change_file is not None:
+    sbp = getattr(a, "set_backend_parameters", None) or ()
+    rbp = getattr(a, "remove_backend_parameters", None) or ()
+    senv_raw = getattr(a, "set_env", None)
+    uenv = getattr(a, "unset_env", None) or ()
+    has_inc = bool(sbp or rbp or senv_raw or uenv)
+    if (
+        mid is not None
+        or a.change_json is not None
+        or a.change_file is not None
+        or has_inc
+    ):
         if mid is None:
             _h.fail("V", "Existing-model change plans require --model-id.")
         if opts := [
@@ -126,11 +141,23 @@ def handle_plan(a: Namespace, ctx: Any) -> dict[str, Any]:
             for n in _CN.split()
             if getattr(a, n) is not None
         ]:
-            m = "Existing-model plans accept changes only through --change-json or --change-file; new-deployment options are not applicable."
+            m = "Existing-model plans accept changes only through --change-json, --change-file, or incremental change flags; new-deployment options are not applicable."
             _h.fail("V", m, "change_options_conflict", details={"options": opts})
         sel = _h.imp("models.model_observation").ModelSelector(model_id=mid)
+        senv = (
+            _h.imp("models.model_update_payload").parse_set_env_entries(senv_raw)
+            if senv_raw
+            else {}
+        )
         kw = {"selector": sel, "changes": _load_changes(a), "ttl_seconds": a.plan_ttl}
         kw |= _h.org_kw(ctx)
+        if has_inc:
+            kw |= {
+                "set_backend_parameters": sbp,
+                "remove_backend_parameters": rbp,
+                "set_env": senv,
+                "unset_env": uenv,
+            }
         if rid is not None:
             kw["route_id"] = rid
         if bsnap is not None:
@@ -246,8 +273,9 @@ def handle_apply(a: Namespace, ctx: Any) -> dict[str, Any]:
         pkw = {"expected_url": url, "expected_organization_id": oid}
         m = "Dry-run preview for deployment plan; no changes were written."
         return _h.ok(m, de.preview_deployment_plan(raw_plan, **pkw))
-    st = ctx.settings = cx.load_required_settings(a)
+    st = ctx.settings = ctx.settings or cx.load_required_settings(a)
     c = ctx.client_builder(st)
+    spf = _abs(a.plan_file) if a.plan_file is not None and a.plan_file != "-" else None
     saved = _abs(_h.state_path(a.result_file, "receipts", "apply-result"))
     with rec.private_result_file(saved) as stream:
         pfx, eid = cx.follow_up_prefix(a, st), cx.environment_identity(st)
@@ -261,19 +289,78 @@ def handle_apply(a: Namespace, ctx: Any) -> dict[str, Any]:
                 res, warns = de.apply_deployment_plan(c, **akw)
             except err.CLIError as exc:
                 exc.details["result_file"] = saved
+                if spf is not None:
+                    exc.details["source_plan_file"] = spf
+                if isinstance(exc.data, dict):
+                    _apply_follow_ups(
+                        exc.data, saved=saved, pfx=pfx, source_plan_file=spf
+                    )
                 raise
-        if a.plan_file is not None and a.plan_file != "-":
-            res["source_plan_file"] = _abs(a.plan_file)
-            c1 = (*pfx, "models", "rollout", "plan", "-f", saved)
-            c2 = (*pfx, "models", "runtime", "verify", "-f", saved)
-            cont, nas = {"rollout_plan": c1, "runtime_verify": c2}, []
-            for act in res.get("next_actions", []):
-                cmd = cont.get(act.get("action"))
-                nas.append({**act, "command": shlex.join(cmd)} if cmd else act)
-            res["next_actions"] = nas
+        _apply_follow_ups(res, saved=saved, pfx=pfx, source_plan_file=spf)
         pl = _h.ok(_apply_summary(res), res, warns, meta={"result_file": saved})
         rec.write_operation_result(stream, pl)
         return pl
+
+
+def _apply_follow_ups(
+    res: dict[str, Any],
+    *,
+    saved: str,
+    pfx: tuple[str, ...],
+    source_plan_file: str | None,
+) -> None:
+    is_rst = bool((res.get("verification") or {}).get("restore_verification_required"))
+    rec_flag = ("--purpose", "recovery") if is_rst else ()
+    if source_plan_file is not None:
+        res["source_plan_file"] = source_plan_file
+        c1 = (*pfx, "models", "rollout", "plan", *rec_flag, "-f", saved)
+        c2 = (*pfx, "models", "runtime", "verify", "-f", saved)
+        c3 = (*pfx, "models", "restore-verify", "-f", saved)
+    else:
+        c1 = (
+            *pfx,
+            "models",
+            "rollout",
+            "plan",
+            *rec_flag,
+            "--plan-file",
+            "PLAN",
+            "--apply-result-file",
+            saved,
+            "--save-to",
+            "rollout.json",
+        )
+        c2 = (
+            *pfx,
+            "models",
+            "runtime",
+            "verify",
+            "--plan-file",
+            "PLAN",
+            "--apply-result-file",
+            saved,
+            "--api-key-file",
+            "KEYFILE",
+        )
+        c3 = (
+            *pfx,
+            "models",
+            "restore-verify",
+            "--plan-file",
+            "PLAN",
+            "--apply-result-file",
+            saved,
+            "--api-key-file",
+            "KEYFILE",
+        )
+    cont = {"rollout_plan": c1, "runtime_verify": c2, "restore_verify": c3}
+    if isinstance(raw_nas := res.get("next_actions"), list):
+        res["next_actions"] = [
+            {**act, "command": shlex.join(cmd)}
+            if isinstance(act, dict) and (cmd := cont.get(act.get("action")))
+            else act
+            for act in raw_nas
+        ]
 
 
 def _read_stdin_text(a: Namespace) -> str:

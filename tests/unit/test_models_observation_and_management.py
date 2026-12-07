@@ -156,7 +156,9 @@ def test_reset_model_file_paths() -> None:
     s.model_files[1]["state"] = "error"
     s.status_overrides[rp] = 500
     err = _fail(_C, mo.reset_model_file, s.client, file_id=1, yes=True)
-    assert "gpustackctl models files" in err.details.get("recovery_command", "")
+    assert "gpustackctl models file-get --id 1" in err.details.get(
+        "recovery_command", ""
+    )
 
 
 def test_wait_progress_modes() -> None:
@@ -188,6 +190,13 @@ def test_wait_progress_modes() -> None:
         pp({**e1, "elapsed_seconds": 5.0})
         pp({**e1, "elapsed_seconds": 40.0})
     assert pbuf.getvalue().count("[deploy] downloading") == 2
+    dbuf, qbuf = _tty(tty=True), io.StringIO()
+    with mo.WaitProgress(None, pretty=False, stream=dbuf) as dp:
+        dp(e1)
+    assert "[deploy] downloading" in dbuf.getvalue() and "\x1b[" not in dbuf.getvalue()
+    with mo.WaitProgress("quiet", pretty=False, stream=qbuf) as qp:
+        qp(e1)
+    assert qbuf.getvalue() == ""
 
 
 def test_scale_stop_update_runtime_and_error_mapping() -> None:
@@ -462,3 +471,268 @@ def test_models_obs_and_mgmt_cli_handlers(monkeypatch: pytest.MonkeyPatch) -> No
             )[0]
             == 0
         )
+
+
+def test_wave2_wait_progress_restarts_and_logs_ambiguity() -> None:
+    buf = io.StringIO()
+    with mo.WaitProgress(
+        "plain", pretty=False, stream=buf, identity={"model_id": 138}
+    ) as wp:
+        wp(
+            {
+                "phase": "downloading",
+                "download_progress": None,
+                "ready_replicas": 0,
+                "expected_replicas": 1,
+                "elapsed_seconds": 1.0,
+                "instances": [
+                    {"id": 359, "state": "downloading", "download_progress": 56.66}
+                ],
+            }
+        )
+        wp(
+            {
+                "phase": "starting",
+                "download_progress": 100.0,
+                "ready_replicas": 0,
+                "expected_replicas": 1,
+                "elapsed_seconds": 5.0,
+                "instances": [
+                    {
+                        "id": 359,
+                        "state": "starting",
+                        "download_progress": 100.0,
+                        "restart_count": 3,
+                    }
+                ],
+            }
+        )
+    out = buf.getvalue()
+    assert "download progress unavailable" not in out
+    assert "instance 359: downloading 56.66%" in out
+    assert "restarts=3; inspect models logs --id 138 --previous" in out
+    assert "instance 359: starting (files 100.00%, restarts=3)" in out
+
+    s = _svc()
+    s.instances[21] = _f.make_instance(
+        id=21, model_id=10, name="demo-2", state="running"
+    )
+    c_l, p_l = _cli(s, "models logs --id 10")
+    assert c_l != 0
+    d_l = p_l["errors"][0]["details"]
+    assert d_l["model_id"] == 10
+    assert any("--instance-id 20" in cmd for cmd in d_l["suggested_commands"])
+
+
+def test_scale_and_stop_wait_modes_and_gpu_snapshot(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from gpustack_ctl.deploy import deployment_readiness as dr
+
+    # 1. Default non-blocking behavior on models stop & models scale remains unchanged
+    s_def = _svc()
+    c_ds, p_ds = _cli(s_def, "models scale --id 10 --replicas 2 --yes")
+    assert c_ds == 0
+    assert p_ds["data"]["verification"]["replica_convergence"] == "not_checked"
+    assert "wait" not in p_ds["data"] and "gpu_devices" not in p_ds["data"]
+
+    c_dst, p_dst = _cli(s_def, "models stop --id 10 --yes")
+    assert c_dst == 0
+    assert p_dst["data"]["verification"]["replica_convergence"] == "not_checked"
+    assert "wait" not in p_dst["data"] and "gpu_devices" not in p_dst["data"]
+
+    # 2. --wait combined with --dry-run rejects cleanly as ArgumentError (no PUT)
+    puts0 = sum(1 for r in s_def.calls if r.method == "PUT")
+    for cmd in (
+        "models stop --id 10 --dry-run --wait",
+        "models scale --id 10 --replicas 2 --dry-run --wait",
+    ):
+        c_dw, p_dw = _cli(s_def, cmd)
+        assert c_dw == 2
+        assert p_dw["errors"][0]["details"]["reason"] == "dry_run_conflicts_with_wait"
+    with pytest.raises(_V) as ei_py:
+        mm.stop_model(
+            s_def.client,
+            selector=mo.ModelSelector(model_id=10),
+            dry_run=True,
+            wait=True,
+        )
+    assert ei_py.value.details["reason"] == "dry_run_conflicts_with_wait"
+    assert sum(1 for r in s_def.calls if r.method == "PUT") == puts0
+
+    # 3. models stop --wait polls until instances stop, tracks WaitProgress, and projects gpu_devices
+    s = _svc()
+    s.models[10]["cluster_id"] = 1
+    s.gpu_devices["other-cluster"] = _f.make_gpu_device(
+        id="99-0", cluster_id=99, worker_id=99, index=0, name="Other GPU"
+    )
+    seen = {"polls": 0}
+    orig_lmi = dr.list_model_instances
+
+    def _two_poll_lmi(client: Any, model_id: int) -> list[dict[str, Any]]:
+        seen["polls"] += 1
+        if seen["polls"] >= 2:
+            s.instances[20]["state"] = "stopped"
+        return orig_lmi(client, model_id)
+
+    monkeypatch.setattr(dr, "list_model_instances", _two_poll_lmi)
+    c_sw, _, err_sw, p_sw = _f.invoke_cli(
+        [
+            "models",
+            "stop",
+            "--id",
+            "10",
+            "--wait",
+            "--wait-timeout",
+            "5",
+            "--wait-interval",
+            "0.005",
+            "--progress",
+            "jsonl",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_sw == 0
+    assert p_sw["data"]["wait"]["requested"] is True
+    assert p_sw["data"]["wait"]["completed"] is True
+    assert p_sw["data"]["wait"]["stopped"] is True
+    assert p_sw["data"]["wait"]["attempts"] == 2
+    assert p_sw["data"]["verification"]["replica_convergence"] == "stopped"
+    assert p_sw["data"]["gpu_devices"] == [
+        {
+            "worker_id": 11,
+            "index": 0,
+            "name": "NVIDIA L40S",
+            "memory_used": 8589934592,
+            "memory_total": 51539607552,
+        }
+    ]
+    assert '"phase": "stopping"' in err_sw
+
+    # 4. models scale --replicas 0 --wait suppresses 403/404 from /v2/gpu-devices cleanly
+    monkeypatch.setattr(dr, "list_model_instances", orig_lmi)
+    for code in (403, 404):
+        s_deg = _svc()
+        s_deg.models[10]["replicas"] = 1
+        s_deg.instances[20]["state"] = "stopped"
+        s_deg.status_overrides[("GET", "/v2/gpu-devices")] = httpx.Response(
+            code, json={"message": f"http {code}"}
+        )
+        c_deg, p_deg = _cli(
+            s_deg,
+            "models scale --id 10 --replicas 0 --wait --wait-timeout 2 --wait-interval 0.005 --yes",
+        )
+        assert c_deg == 0
+        assert p_deg["data"]["wait"]["stopped"] is True
+        assert p_deg["data"]["verification"]["replica_convergence"] == "stopped"
+        assert "gpu_devices" not in p_deg["data"]
+        assert p_deg["warnings"] == []
+
+    # 5. models stop --wait timeout retains partial receipt & write_performed
+    s_to = _svc()
+    c_to, p_to = _cli(
+        s_to,
+        "models stop --id 10 --wait --wait-timeout 0.01 --wait-interval 0.005 --yes",
+    )
+    assert c_to != 0
+    assert p_to["errors"][0]["details"]["write_performed"] is True
+    assert p_to["errors"][0]["details"]["model_id"] == 10
+    assert p_to["errors"][0]["details"]["saved_replicas"] == 0
+    assert p_to["data"]["request_outcome"] == "succeeded"
+    assert p_to["data"]["wait"]["stopped"] is False
+
+    # 6. models scale --replicas > 0 --wait waits for existing model readiness
+    s_rdy = _svc()
+    s_rdy.models[10]["ready_replicas"] = 2
+    s_rdy.instances[21] = _f.make_instance(
+        id=21, model_id=10, name="demo-2", state="running"
+    )
+    s_rdy.routes[7]["targets"] = s_rdy.routes[7]["ready_targets"] = 2
+    c_rdy, p_rdy = _cli(
+        s_rdy,
+        "models scale --id 10 --replicas 2 --wait --timeout 2 --wait-interval 0.005 --yes",
+    )
+    assert c_rdy == 0
+    assert p_rdy["data"]["wait"]["completed"] is True
+    assert p_rdy["data"]["wait"]["ready"] is True
+    assert p_rdy["data"]["verification"]["replica_convergence"] == "ready"
+
+    # Wait timeout on replicas > 0 retains partial write receipt
+    s_rto = _svc()
+    s_rto.instances[20]["state"] = "downloading"
+    s_rto.models[10]["ready_replicas"] = 0
+    s_rto.routes[7]["ready_targets"] = 0
+    c_rto, p_rto = _cli(
+        s_rto,
+        "models scale --id 10 --replicas 2 --wait --wait-timeout 0.01 --wait-interval 0.005 --yes",
+    )
+    assert c_rto != 0
+    assert p_rto["errors"][0]["details"]["write_performed"] is True
+    assert p_rto["errors"][0]["details"]["model_id"] == 10
+    assert p_rto["data"]["wait"]["ready"] is False
+
+
+def test_models_benchmark_plan_file_and_receipt_file_aliases(tmp_path: Any) -> None:
+    s = _svc()
+    s.models[10].update({"backend": "vllm", "owner_principal_id": 1, "cluster_id": 1})
+    s.routes[7]["owner_principal_id"] = s.clusters[1]["owner_principal_id"] = 1
+    s.backends[1]["version_configs"] = {"0.11.0": {}, "default": {}}
+    s.logs_by_instance[20] = (
+        "INFO 2026-09-20 00:00:00 [api_server.py:1] non-default args: "
+        "{'max_model_len': 131072, 'kv_cache_dtype': 'fp8'}\n"
+        "INFO 2026-09-20 00:00:01 [llm_engine.py:2] Initializing a V1 LLM engine "
+        "(v0.11.0) with config: max_seq_len=131072, kv_cache_dtype=fp8, "
+        "enforce_eager=False, speculative_config=None\n"
+    )
+    sse = (
+        'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],'
+        '"usage":{"completion_tokens":1}}\n\ndata: [DONE]\n\n'
+    )
+    s.status_overrides[("POST", "/v1/chat/completions")] = httpx.Response(200, text=sse)
+    pf = tmp_path / "bench-plan.json"
+    c_p, _, _, p_p = _f.invoke_cli(
+        [
+            "deploy",
+            "plan",
+            "--model-id",
+            "10",
+            "--change-json",
+            '{"backend_parameters": ["--max-model-len=131072", "--kv-cache-dtype=fp8"]}',
+            "--save-to",
+            str(pf),
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_p == 0
+    rf = tmp_path / "bench-apply.json"
+    c_a, _ = _cli(s, f"deploy apply -f {pf} --confirm --result-file {rf}")
+    assert c_a == 0
+
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("Hello world\n", encoding="utf-8")
+    out1 = tmp_path / "bench1.json"
+    c_b1, p_b1 = _cli(
+        s,
+        f"models benchmark --route demo --plan-file {pf} --apply-result-file {rf} "
+        f"-f {prompts} --trials 2 --iterations 1 --api-key-stdin --result-file {out1}",
+        stdin_text="test-key\n",
+    )
+    assert c_b1 == 0
+    assert p_b1["data"]["source_plan_id"] == p_p["data"]["plan_id"]
+    assert p_b1["data"]["trial_success"] is True
+
+    out2 = tmp_path / "bench2.json"
+    c_b2, p_b2 = _cli(
+        s,
+        f"models benchmark --receipt-file {rf} "
+        f"-f {prompts} --trials 2 --iterations 1 --api-key-stdin --result-file {out2}",
+        stdin_text="test-key\n",
+    )
+    assert c_b2 == 0
+    assert p_b2["data"]["source_plan_id"] == p_p["data"]["plan_id"]
+    assert p_b2["data"]["trial_success"] is True

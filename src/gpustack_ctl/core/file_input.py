@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shlex
 import stat
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NoReturn
 
 from .errors import ArgumentError, CLIError, ValidationError
 from .redaction import object_contains_secrets
@@ -67,26 +68,73 @@ def _open_ro(path: Path) -> Any:
         raise
 
 
+def _cred_fail(cause: str, **extra: Any) -> NoReturn:
+    det: dict[str, Any] = {"reason": "credential_input_invalid", "cause": cause}
+    for k, v in extra.items():
+        if v is not None:
+            det[k] = v
+    raise ValidationError(_CRED_MSG, details=det)
+
+
 def read_credential_file_bytes(path: str | Path, *, max_bytes: int = 8192) -> bytes:
     """Read one private regular credential file or Kubernetes Secret mount."""
     entry, uids = Path(path).expanduser(), {os.getuid(), 0}
-    link = stat.S_ISLNK(os.lstat(entry).st_mode)
-    tgt = _resolve_k8s_secret(entry, uids) if link else entry
-    with _open_ro(tgt) as st:
+    try:
+        st_entry = os.lstat(entry)
+    except OSError as exc:
+        _cred_fail("missing_file", path=str(entry), os_error=type(exc).__name__)
+    link = stat.S_ISLNK(st_entry.st_mode)
+    if link:
+        try:
+            tgt = _resolve_k8s_secret(entry, uids)
+        except OSError as exc:
+            c = (
+                "symlink_rejected"
+                if exc.errno == errno.ELOOP
+                else "missing_file"
+                if exc.errno == errno.ENOENT
+                else "unreadable_file"
+            )
+            _cred_fail(c, path=str(entry), os_error=type(exc).__name__)
+    else:
+        tgt = entry
+    try:
+        cm = _open_ro(tgt)
+    except OSError as exc:
+        c = "symlink_rejected" if exc.errno == errno.ELOOP else "unreadable_file"
+        _cred_fail(c, path=str(entry), os_error=type(exc).__name__)
+    with cm as st:
         i = os.fstat(st.fileno())
         if not stat.S_ISREG(i.st_mode) or i.st_nlink != 1:
-            _cerr("Credential input must be a regular file with one link.")
+            _cred_fail("not_regular_file", path=str(entry))
         ro = i.st_uid in uids and (i.st_mode & 0o222) == 0
         priv = i.st_uid == os.getuid() and (i.st_mode & 0o077) == 0
         if link and not ro:
             m = "Mounted credential file must be read-only and owned by root or caller."
-            _cerr(m)
+            raise ValidationError(
+                m,
+                details={
+                    "reason": "credential_input_invalid",
+                    "cause": "unsafe_permissions",
+                    "path": str(entry),
+                    "mode": oct(stat.S_IMODE(i.st_mode)),
+                },
+            )
         if not link and not priv and not (ro and _safe_dir(os.stat(tgt.parent), uids)):
-            m = "Credential file permissions or parent directory permissions are unsafe."
-            _cerr(m)
+            p_str = str(entry)
+            raise ValidationError(
+                "Credential file permissions or parent directory permissions are unsafe.",
+                details={
+                    "reason": "credential_input_invalid",
+                    "cause": "unsafe_permissions",
+                    "path": p_str,
+                    "mode": oct(stat.S_IMODE(i.st_mode)),
+                    "suggested_commands": [f"chmod 600 {shlex.quote(p_str)}"],
+                },
+            )
         data = st.read(max_bytes + 1)
     if len(data) > max_bytes:
-        raise ValueError("credential too large")
+        _cred_fail("too_large", path=str(entry))
     return data
 
 
@@ -99,21 +147,49 @@ def read_credential(
         raise ArgumentError(m)
     if value is None and path is None and not use_stdin:
         return None
+    src = "file" if path is not None else "stdin" if use_stdin else "value"
+    p_str = str(Path(path).expanduser()) if path is not None else None
     try:
         if path is not None:
             value = read_credential_file_bytes(path, max_bytes=8192).decode("utf-8")
         elif use_stdin:
             value = read_stdin_bytes(max_bytes=MAX_CREDENTIAL_BYTES).decode("utf-8")
         value = (value or "").strip() if value is not None else ""
-        if (
-            not value
-            or len(value.encode("utf-8")) > MAX_CREDENTIAL_BYTES
-            or any(not c.isprintable() or c.isspace() for c in value)
-        ):
-            raise ValueError("credential must be a single nonempty token")
-    except (OSError, UnicodeError, ValueError, CLIError):
-        det = {"reason": "credential_input_invalid"}
-        raise ArgumentError(_CRED_MSG, details=det) from None
+        if not value:
+            raise ValueError("empty_or_whitespace")
+        if len(value.encode("utf-8")) > MAX_CREDENTIAL_BYTES:
+            raise ValueError("too_large")
+        if any(not c.isprintable() or c.isspace() for c in value):
+            raise ValueError("invalid_characters")
+    except (OSError, UnicodeError, ValueError, CLIError) as exc:
+        det: dict[str, Any] = {"reason": "credential_input_invalid", "source": src}
+        if p_str is not None:
+            det["path"] = p_str
+        msg = _CRED_MSG
+        if isinstance(exc, CLIError) and isinstance(exc.details, dict):
+            for k in ("cause", "mode", "suggested_commands", "os_error"):
+                if k in exc.details:
+                    det[k] = exc.details[k]
+            if cmds := exc.details.get("suggested_commands"):
+                msg = f"{_CRED_MSG} Run '{cmds[0]}' if permissions are too open."
+        elif isinstance(exc, ValueError):
+            s = str(exc)
+            if "pipe, not a terminal" in s:
+                det["cause"] = "tty_stdin"
+            elif "too large" in s:
+                det["cause"] = "too_large"
+            elif s in {"empty_or_whitespace", "invalid_characters"}:
+                det["cause"] = s
+            else:
+                det["cause"] = "invalid_credential"
+        elif isinstance(exc, UnicodeError):
+            det["cause"] = "invalid_utf8"
+        elif isinstance(exc, OSError):
+            det["cause"] = (
+                "symlink_rejected" if exc.errno == errno.ELOOP else "io_error"
+            )
+            det["os_error"] = type(exc).__name__
+        raise ArgumentError(msg, details=det) from None
     return value
 
 
@@ -121,7 +197,8 @@ def read_record_bytes_with_privacy(
     path: str | Path, require_private: bool = False, max_bytes: int = 8_000_000
 ) -> tuple[bytes, bool]:
     """Open a regular file without following symlinks; return (bytes, is_private)."""
-    with _open_ro(Path(path).expanduser()) as st:
+    p = Path(path).expanduser()
+    with _open_ro(p) as st:
         i = os.fstat(st.fileno())
         reg = stat.S_ISREG(i.st_mode)
         own = i.st_uid == os.getuid() and (i.st_mode & 0o077) == 0
@@ -129,7 +206,17 @@ def read_record_bytes_with_privacy(
         if not reg or (require_private and not priv):
             rp = "verification_record_not_private"
             r = rp if require_private else "verification_record_not_regular"
-            raise _verr(_PRIV_ERR, {}, r)
+            p_str = str(p)
+            det: dict[str, Any] = {
+                "path": p_str,
+                "mode": oct(stat.S_IMODE(i.st_mode)),
+            }
+            msg = _PRIV_ERR
+            if require_private and reg:
+                cmd = f"chmod 600 {shlex.quote(p_str)}"
+                det["suggested_commands"] = [cmd]
+                msg = f"{_PRIV_ERR} Run '{cmd}' and retry."
+            raise _verr(msg, det, r)
         data = st.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError("record too large")
@@ -272,7 +359,8 @@ def reserve_private_file(
     un_r = kw.get("unavailable_reason", "destination_unavailable")
     inv = kw.get("invalid_path_reason", "invalid_output_path")
     bad_r, extra = (un_r if inv is None else inv), dict(kw.get("error_details") or {})
-    st = str(path).strip() if isinstance(path, (str, Path)) else ""
+    raw_p = str(path) if isinstance(path, (str, Path)) else ""
+    st = raw_p.strip()
     if not st or (kw.get("reject_stdio", True) and st == "-"):
         tl = (
             "must name a local file path, not stdout."
@@ -280,7 +368,9 @@ def reserve_private_file(
             else "cannot be empty."
         )
         raise _verr(f"{lbl} {tl}", extra, bad_r)
-    dest = Path(str(path)).expanduser()
+    if any(c in raw_p for c in "\n\r\x00"):
+        raise _verr(f"{lbl} destination must be a single-line file path.", extra, bad_r)
+    dest = Path(st).expanduser()
     pd = {**extra, "path": str(dest)}
     ex_m = f"{lbl} destination already exists; choose a new path."
     if dest.exists() or os.path.lexists(dest):

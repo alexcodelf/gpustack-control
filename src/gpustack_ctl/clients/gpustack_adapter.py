@@ -631,15 +631,15 @@ class GPUStackAdapter:
         return {"bytes_written": n, "content_type": media, "archive_format": fmt}
 
     def read_runtime_logs(
-        self, instance_id: int, *, tail: int = 2000, max_bytes: int = 2_000_000
+        self, instance_id: int, *, tail: int = 2000, max_bytes: int = 4_000_000
     ):
-        ok_t = type(tail) is int and 1 <= tail <= 10_000
-        if not (ok_t and type(max_bytes) is int and 1 <= max_bytes <= 2_000_000):
+        ok_t = type(tail) is int and 1 <= tail <= 50_000
+        if not (ok_t and type(max_bytes) is int and 1 <= max_bytes <= 4_000_000):
             raise errors.ValidationError("Runtime log bounds invalid.")
         c, path = self._get_httpx_client(), f"/v2/model-instances/{instance_id}/logs"
         url, chunks = f"{self.connection_identity()['server_url']}{path}", bytearray()
         p = {"tail": tail, "follow": "false", "previous": "false"}
-        kw = {"params": p, "headers": _ID_HDR, "timeout": 5.0}
+        kw = {"params": p, "headers": _ID_HDR, "timeout": 15.0}
         kw["follow_redirects"] = False
         try:
             with c.stream("GET", url, **kw) as resp:

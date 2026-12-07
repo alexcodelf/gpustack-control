@@ -54,9 +54,9 @@ k rt_w :: target_id=@tid route_id=@rid fallback_status_codes=@fsc sibling_target
 k vrep :: configuration runtime replica_convergence capacity_released resource scope
 == model-providers list :: Model providers listed. ;; tbl! items | ID NAME TYPE=config.type MODELS=@msum:models TOKENS=@tc:_ TIMEOUT=timeout OWNER=owner_principal_id | No model providers matched the requested filters.
 == model-providers get :: Model provider retrieved. ;; @in:resource kv Provider | resource | id name type=config.type description timeout proxy_url=@pub:proxy_url proxy_timeout api_token_count=@tc:_ owner_principal_id created_at updated_at ;; @in:resource kv Config | @cfg:resource.config | * ;; @in:resource bl Token hashes: | @hashes:resource.api_tokens | * ;; @in:resource tbl resource.models | NAME CATEGORY=@nv:category |
-== configure :: Configuration ;; kv Configuration | . | config_file config_exists profile default_profile ;; kvc Saved profile | values | url api_key_set organization_id ;; kvc Stored profile | profile_values | url api_key_set organization_id ;; kvc Configuration sources | sources | url api_key_set organization_id ;; bl Checks: | check | *
-== config get|config use :: Configuration ;; kv Configuration | . | config_file config_exists profile default_profile ;; kvc Effective values | values | url api_key_set organization_id ;; kvc Stored profile | profile_values | url api_key_set organization_id ;; kvc Configuration sources | sources | url api_key_set organization_id ;; bl Checks: | check | *
-== config list :: ;; tbl? profiles | NAME DEFAULT=@flag:default:*:- URL API_KEY=@flag:api_key_set:set:missing ORGANIZATION_ID=organization_id | No configured profiles.
+== configure :: Configuration ;; kv Configuration | . | config_file config_exists profile default_profile ;; kvc Saved profile | values | url api_key_set organization_id inference_api_key_file ;; kvc Stored profile | profile_values | url api_key_set organization_id inference_api_key_file ;; kvc Configuration sources | sources | url api_key_set organization_id inference_api_key_file ;; bl Checks: | check | *
+== config get|config use :: Configuration ;; kv Configuration | . | config_file config_exists profile default_profile ;; kvc Effective values | values | url api_key_set organization_id inference_api_key_file ;; kvc Stored profile | profile_values | url api_key_set organization_id inference_api_key_file ;; kvc Configuration sources | sources | url api_key_set organization_id inference_api_key_file ;; bl Checks: | check | *
+== config list :: ;; tbl? profiles | NAME DEFAULT=@flag:default:*:- URL API_KEY=@flag:api_key_set:set:missing ORGANIZATION_ID=organization_id ?INFERENCE_KEY_FILE=inference_api_key_file | No configured profiles.
 == config whoami :: GPUStack identity. ;; kv Identity | . | username=@principal.username user_id=@principal.id is_admin=@principal.is_admin profile server_url requested_organization_id organization_count ;; @nz:organizations tbl organizations | ID NAME ROLE PERSONAL=is_personal | | Organizations: ;; @em:organizations say No visible organizations. ;; @nl:organizations say Visible organizations unavailable.
 == config clear-key :: Local profile key cleared. ;; kv Local credentials | . | config_file profile changed api_key_set remote_write remote_revocation
 == config delete :: Local profile deleted. ;; kv Local profile | . | config_file profile deleted default_profile remaining_profiles=@jn:remaining_profiles remote_write remote_revocation
@@ -103,7 +103,7 @@ k vrep :: configuration runtime replica_convergence capacity_released resource s
 == config check :: Configuration check completed. ;; chk
 == models restore-plan :: Restoration plan generated; no remote write. ;; rplan
 == models benchmark :: - ;; bmk
-== access show|access create :: +Access info generated. ;; kv Route | route | name id effective_name categories access_policy ready_targets bound_models=@bfm:bound_models/id:name:0 bound_providers=@bfm:bound_providers/provider_id:provider_name:1 ;; kv Access | access | url=access_url model scope=@jn:scope api_key=@ak:_ ;; @nz:api_key kv API key | api_key | id name scope=@jn:scope allowed_model_names=@jn:allowed_model_names expires_at=@nvr:expires_at value ;; @nz:api_key say Store this secret securely; it cannot be retrieved later. ;; kv Snippets | snippets | openai.base_url=@openai.base_url openai.model=@openai.model openclaw.api_base_url=@openclaw.api_base_url openclaw.model_id=@openclaw.model_id endpoint_example.url=@endpoint_example.url ;; acc_curl
+== access show|access create :: +*Access info generated.|Access create dry-run preview. ;; ?kv Route | route | name id effective_name categories access_policy ready_targets bound_models=@bfm:bound_models/id:name:0 bound_providers=@bfm:bound_providers/provider_id:provider_name:1 ;; ?kv Preview | . | operation method=@planned_request.method|method path=@planned_request.path|path access_url name=@planned_request.payload.name scope=@planned_request.payload.scope allowed_model_names=@planned_request.payload.allowed_model_names expires_in=@planned_request.payload.expires_in save_key_to request_outcome ;; kv Route | route | name id effective_name categories access_policy ready_targets bound_models=@bfm:bound_models/id:name:0 bound_providers=@bfm:bound_providers/provider_id:provider_name:1 ;; kv Access | access | url=access_url model scope=@jn:scope api_key=@ak:_ ;; @nz:api_key kv API key | api_key | id name scope=@jn:scope allowed_model_names=@jn:allowed_model_names expires_at=@nvr:expires_at value saved_to ;; @nz:api_key say Store this secret securely; it cannot be retrieved later. ;; kv Snippets | snippets | openai.base_url=@openai.base_url openai.model=@openai.model openclaw.api_base_url=@openclaw.api_base_url openclaw.model_id=@openclaw.model_id endpoint_example.url=@endpoint_example.url ;; acc_curl
 == capabilities :: !GPUStack capabilities. ;; say ;; kv Versions | versions | cli server ;; cap ;; @nz:backends.items bl Backends: | @bks:backends.items | * ;; @nz:collections bl Collections: | @cols:collections | *
 == instances log-options :: Model instance log options retrieved. ;; ilo
 == route-targets set-fallback :: *Updated route target fallback. ;; rtfb
@@ -417,7 +417,17 @@ def print_change_summary_fields(stream, fields: list[dict]) -> None:
             _W(stream, f"- {nm}: unchanged (value already matched)")
             continue
         if ent.get("values_projected"):
-            _W(stream, f"- {nm}: changed (full values hidden)")
+            rk, ak = _L(ent.get("removed_keys")), _L(ent.get("added_keys"))
+            ck = _L(ent.get("changed_keys"))
+            ps_k = ((rk, "removed"), (ak, "added"), (ck, "updated"))
+            sfx_k = "".join(f", {len(x)} {w}" for x, w in ps_k if x)
+            _W(stream, f"- {nm}: changed (full values hidden{sfx_k})")
+            for x in rk:
+                _W(stream, f"    removed: {_tv(x)}")
+            for x in ak:
+                _W(stream, f"    added: {_tv(x)} (value hidden)")
+            for x in ck:
+                _W(stream, f"    updated: {_tv(x)} (value hidden)")
             continue
         rem, add = _L(ent.get("removed")), _L(ent.get("added"))
         ok_av = isinstance(bv, dict) and isinstance(av, (dict, type(None)))

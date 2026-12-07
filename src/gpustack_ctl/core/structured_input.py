@@ -317,8 +317,11 @@ def load_structured_file_or_stdin(path: str, **kw: Any) -> Any:
             rd = _fi.read_record_or_stdin_bytes_with_privacy
             mb = kw.get("max_bytes", _fi.MAX_RECORD_BYTES)
             raw, priv = rd(path, allow_stdin=allow, require_private=req_p, max_bytes=mb)
-        except (OSError, ValueError):
-            raise _ve(msg, rsn) from None
+        except (OSError, ValueError) as exc:
+            det = {"reason": rsn, "cause": type(exc).__name__}
+            if src is not None:
+                det["path"] = str(Path(path).expanduser())
+            raise _er.ValidationError(msg, details=det) from None
         parsed = parse_structured_bytes(raw, source_name=src, **kw)
         if kw.get("require_private_if_secrets", True) and not req_p and src:
             _fi.enforce_private_if_secret_bearing(parsed, Path(path).expanduser(), priv)

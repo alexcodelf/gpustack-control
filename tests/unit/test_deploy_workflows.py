@@ -533,3 +533,759 @@ def test_executor_readiness_planner_and_verification_edge_cases(
     cat_q = dict(source="catalog", model_set_id=5, model_set_name="qwen")
     cat_q |= dict(catalog_spec_index=1, cluster=1)
     assert "--catalog-spec-index 1" in dr.build_replan_command(cat_q)
+
+
+def test_launch_interactive_quiet_and_jsonl_preserve_prompts_and_menus() -> None:
+    rld = ld.run_launch_deployment
+    for mode in ("quiet", "jsonl"):
+        s = _svc()
+        s.clusters[2] = dict(
+            id=2, name="c2", state="ready", provider="Docker", owner_principal_id=1
+        )
+        s.model_sets = {
+            1: {"id": 1, "name": "qwen-set"},
+            2: {"id": 2, "name": "qwen-alt"},
+        }
+        sp0 = dict(
+            name="s0", backend="vllm", source="local_path", local_path="/models/demo"
+        )
+        sp1 = dict(
+            name="s1", backend="sglang", source="local_path", local_path="/models/demo"
+        )
+        s.model_set_specs = {1: [sp0, sp1], 2: [sp0, sp1]}
+        err = io.StringIO()
+        req = _lreq(
+            query=None,
+            sources=("catalog",),
+            explicit_sources=True,
+            cluster=None,
+            no_input=False,
+            progress_mode=mode,
+        )
+        inp = _TTY("qwen\n1\n1\n0\n2\n1\n")
+        res = rld(s.client, req, stdin=inp, stderr=err, environment_url=s.base_url)[0]
+        assert res["phase"] == "complete"
+        out = err.getvalue()
+        for expected in (
+            "Model reference or search query",
+            "1. prod (cluster ID 1)",
+            "Select deployment cluster 1-2",
+            "Model candidates:",
+            "Select model candidate 1-2",
+            "Catalog specification 0:",
+            "Select a listed Catalog specification index",
+            "Server-assessed deployment",
+            "Exact reviewed specification",
+            "Choose an action:",
+            "1. Apply reviewed plan and wait",
+        ):
+            assert expected in out
+        for suppressed in (
+            "No GPUStack resources will change",
+            "Effective target:",
+            "Resolving model candidates...",
+            "Requesting Server assessment",
+            "Refreshing GPUStack resources",
+            "Applying the confirmed plan",
+            "Route is ready.",
+        ):
+            assert suppressed not in out
+        prog_lines = [
+            json.loads(ln[ln.index("{") :])
+            for ln in out.splitlines()
+            if '"type": "progress"' in ln
+        ]
+        assert bool(prog_lines) is (mode == "jsonl")
+        if mode == "jsonl":
+            assert prog_lines[0]["type"] == "progress"
+            assert prog_lines[0]["data"]["phase"] == "ready"
+
+    s_auto = _svc()
+    err_auto = io.StringIO()
+    req_auto = _lreq(
+        query="/models/demo",
+        cluster=None,
+        backend="vllm",
+        no_input=False,
+        progress_mode="quiet",
+    )
+    res_auto = rld(
+        s_auto.client,
+        req_auto,
+        stdin=_TTY("1\n"),
+        stderr=err_auto,
+        environment_url=s_auto.base_url,
+    )[0]
+    assert res_auto["phase"] == "complete"
+    out_auto = err_auto.getvalue()
+    assert "Exact reviewed specification" in out_auto
+    assert "Choose an action:" in out_auto
+    for suppressed in (
+        "Using the only visible cluster",
+        "Using the only explicit model match",
+        "Model candidates:",
+        "Resolving model candidates...",
+        "Requesting Server assessment",
+        "Route is ready.",
+    ):
+        assert suppressed not in out_auto
+
+    s_cfm = _svc()
+    err_cfm = io.StringIO()
+    req_cfm = _lreq(
+        query="/models/demo-cfm",
+        cluster=1,
+        backend="vllm",
+        confirmed=True,
+        no_input=False,
+        progress_mode="quiet",
+    )
+    assert (
+        rld(
+            s_cfm.client,
+            req_cfm,
+            stdin=_TTY(""),
+            stderr=err_cfm,
+            environment_url=s_cfm.base_url,
+        )[0]["phase"]
+        == "complete"
+    )
+    assert err_cfm.getvalue() == ""
+
+    err_blk = io.StringIO()
+    req_blk = _lreq(
+        query="/models/demo-blk",
+        cluster=1,
+        backend=None,
+        confirmed=True,
+        no_input=False,
+        progress_mode="quiet",
+    )
+    _fail(
+        _U,
+        rld,
+        s_cfm.client,
+        req_blk,
+        stdin=_TTY("3\n"),
+        stderr=err_blk,
+        environment_url=s_cfm.base_url,
+    )
+    assert "Execution blockers:" in err_blk.getvalue()
+    assert "Choose an action:" in err_blk.getvalue()
+    assert "Requesting Server assessment" not in err_blk.getvalue()
+
+    s_hd = _svc()
+    err_hd = io.StringIO()
+    req_hd = _lreq(
+        query="/models/demo-hd",
+        cluster=None,
+        backend="vllm",
+        confirmed=True,
+        no_input=True,
+        progress_mode="quiet",
+    )
+    assert (
+        rld(
+            s_hd.client,
+            req_hd,
+            stdin=io.StringIO(),
+            stderr=err_hd,
+            environment_url=s_hd.base_url,
+        )[0]["phase"]
+        == "complete"
+    )
+    assert err_hd.getvalue() == ""
+
+    s_hd.clusters[2] = dict(
+        id=2, name="c2", state="ready", provider="Docker", owner_principal_id=1
+    )
+    err_mc = io.StringIO()
+    _fail(
+        _U,
+        rld,
+        s_hd.client,
+        req_hd,
+        stdin=io.StringIO(),
+        stderr=err_mc,
+        environment_url=s_hd.base_url,
+    )
+    assert err_mc.getvalue() == ""
+
+    s_hd.model_sets = {
+        1: {"id": 1, "name": "qwen-set"},
+        2: {"id": 2, "name": "qwen-alt"},
+    }
+    err_amb = io.StringIO()
+    req_amb = _lreq(
+        query="qwen",
+        sources=("catalog",),
+        explicit_sources=True,
+        cluster=1,
+        confirmed=True,
+        no_input=True,
+        progress_mode="quiet",
+    )
+    _fail(
+        _U,
+        rld,
+        s_hd.client,
+        req_amb,
+        stdin=io.StringIO(),
+        stderr=err_amb,
+        environment_url=s_hd.base_url,
+    )
+    assert err_amb.getvalue() == ""
+
+
+def test_deploy_apply_next_actions_saved_vs_inline_plan(tmp_path: Path) -> None:
+    cases = [
+        (
+            "rollout_plan",
+            '{"backend_parameters":["--max-model-len=4096"]}',
+            "models rollout plan",
+            "--save-to rollout.json",
+        ),
+        (
+            "runtime_verify",
+            '{"replicas":1}',
+            "models runtime verify",
+            "--api-key-file KEYFILE",
+        ),
+    ]
+    for idx, (action, chg_json, subcmd, tail) in enumerate(cases):
+        s_plan = _svc()
+        pf = tmp_path / f"chg-plan-{idx}.json"
+        c_p, _ = _cli(
+            s_plan,
+            "deploy plan --model-id 10 --change-json",
+            chg_json,
+            "--save-to",
+            str(pf),
+        )
+        assert c_p == 0
+        raw_plan = pf.read_text()
+
+        rf_saved = tmp_path / f"rcpt-saved-{idx}.json"
+        s_saved = _svc()
+        c_s, p_s = _cli(
+            s_saved, f"deploy apply -f {pf} --confirm --result-file {rf_saved}"
+        )
+        assert c_s == 0
+        d_s = p_s["data"]
+        assert d_s["source_plan_file"] == str(pf.absolute())
+        cmd_s = next(a["command"] for a in d_s["next_actions"] if a["action"] == action)
+        assert cmd_s == f"gpustackctl {subcmd} -f {rf_saved}"
+        assert "--plan-file PLAN" not in cmd_s
+        saved_doc = json.loads(rf_saved.read_text())["data"]
+        assert saved_doc["source_plan_file"] == str(pf.absolute())
+        assert saved_doc["next_actions"] == d_s["next_actions"]
+        if action == "rollout_plan":
+            ro_s = tmp_path / f"rollout-saved-{idx}.json"
+            assert (
+                _cli(s_saved, f"models rollout plan -f {rf_saved} --save-to {ro_s}")[0]
+                == 0
+            )
+
+        for mode_idx, (extra, stdin_txt) in enumerate(
+            [
+                (["--plan-json", raw_plan], ""),
+                (["-f", "-"], raw_plan),
+            ]
+        ):
+            rf_in = tmp_path / f"rcpt-inline-{idx}-{mode_idx}.json"
+            s_in = _svc()
+            c_i, p_i = _cli(
+                s_in,
+                f"deploy apply --confirm --result-file {rf_in}",
+                *extra,
+                stdin_text=stdin_txt,
+            )
+            assert c_i == 0
+            d_i = p_i["data"]
+            assert "source_plan_file" not in d_i
+            cmd_i = next(
+                a["command"] for a in d_i["next_actions"] if a["action"] == action
+            )
+            assert f"-f {rf_in}" not in cmd_i
+            expected_prefix = (
+                f"gpustackctl {subcmd} --plan-file PLAN --apply-result-file {rf_in}"
+            )
+            assert cmd_i.startswith(expected_prefix)
+            inline_doc = json.loads(rf_in.read_text())["data"]
+            assert "source_plan_file" not in inline_doc
+            cmd_disk = next(
+                a["command"]
+                for a in inline_doc["next_actions"]
+                if a["action"] == action
+            )
+            assert cmd_disk == f"{expected_prefix} {tail}"
+            if action == "rollout_plan":
+                ro_bad = tmp_path / f"rollout-bad-{idx}-{mode_idx}.json"
+                c_b, p_b = _cli(
+                    s_in, f"models rollout plan -f {rf_in} --save-to {ro_bad}"
+                )
+                assert c_b != 0
+                assert p_b["errors"][0]["details"]["reason"] == (
+                    "receipt_plan_reference_missing"
+                )
+                ro_ok = tmp_path / f"rollout-ok-{idx}-{mode_idx}.json"
+                c_ok, _ = _cli(
+                    s_in,
+                    f"models rollout plan --plan-file {pf} --apply-result-file {rf_in} --save-to {ro_ok}",
+                )
+                assert c_ok == 0
+
+
+def test_change_plan_allowed_fields_and_engine_category() -> None:
+    s = _svc()
+    assert "distributed_across_workers" not in dc.ALLOWED_CHANGE_FIELDS
+    for field in (
+        "distributed_inference_across_workers",
+        "env",
+        "image_name",
+        "extended_kv_cache",
+        "lora_list",
+    ):
+        assert field in dc.ALLOWED_CHANGE_FIELDS
+
+    bad_err = _fail(_C, _chg, s, {"distributed_across_workers": True})
+    assert bad_err.details["reason"] == "change_field_not_allowed"
+
+    engine_cases: list[dict[str, Any]] = [
+        {"distributed_inference_across_workers": True},
+        {"env": {"NEW_KEY": "val"}},
+        {"extended_kv_cache": {"enabled": True, "ram_size": 1024}},
+        {
+            "lora_list": [
+                {
+                    "lora_name": "adapter-1",
+                    "source": "local_path",
+                    "local_path": "/loras/a1",
+                }
+            ]
+        },
+        {"image_name": "custom/vllm:v1", "backend_version": None},
+    ]
+    for changes in engine_cases:
+        plan = _chg(s, changes)
+        assert plan["change_effect"]["category"] == "engine_activation", changes
+        assert plan["change_effect"]["instance_replacement_required"] is True, changes
+
+    dist_plan = _chg(s, {"distributed_inference_across_workers": True})
+    res, _ = _app(s, dist_plan, confirmed=True)
+    assert res["phase"] == "written"
+    assert s.models[10]["distributed_inference_across_workers"] is True
+
+
+def test_deploy_plan_incremental_flags_and_noop(tmp_path: Path) -> None:
+    s = _svc()
+    s.models[10]["backend_parameters"] = ["--tp=1", "--max-model-len", "4096"]
+    s.models[10]["env"] = {"KEEP": "1", "DROP": "old", "APP_MODE": "prod"}
+    pf = tmp_path / "inc-plan.json"
+    c, p = _cli(
+        s,
+        f"deploy plan --model-id 10 --save-to {pf}",
+        "--set-backend-parameter=--max-model-len=8192",
+        "--remove-backend-parameter=--tp=1",
+        "--set-env",
+        "ADDED=yes",
+        "--unset-env",
+        "DROP",
+    )
+    assert c == 0
+    pl = p["data"]
+    assert pl["plan_kind"] == "model_change"
+    assert pl["status"] == "ready"
+    assert pl["changes"]["backend_parameters"] == ["--max-model-len=8192"]
+    assert pl["changes"]["env"] == {
+        "KEEP": "1",
+        "APP_MODE": "prod",
+        "ADDED": "yes",
+    }
+
+    rf = tmp_path / "inc-apply.json"
+    c_app, p_app = _cli(s, f"deploy apply -f {pf} --confirm --result-file {rf}")
+    assert c_app == 0 and p_app["data"]["phase"] == "written"
+    assert s.models[10]["backend_parameters"] == ["--max-model-len=8192"]
+    assert s.models[10]["env"] == {
+        "KEEP": "1",
+        "APP_MODE": "prod",
+        "ADDED": "yes",
+    }
+
+    # Incremental flags alone with --baseline-snapshot
+    s_b = _svc()
+    sp = _snap(tmp_path, s_b)
+    pf_b = tmp_path / "inc-base-plan.json"
+    c_b, p_b = _cli(
+        s_b,
+        f"deploy plan --baseline-snapshot {sp} --save-to {pf_b}",
+        "--set-backend-parameter=--enforce-eager",
+    )
+    assert c_b == 0
+    assert p_b["data"]["baseline"]["snapshot_file"] == str(sp.resolve())
+    assert p_b["data"]["changes"]["backend_parameters"] == [
+        "--max-model-len=131072",
+        "--kv-cache-dtype=fp8",
+        "--enforce-eager",
+    ]
+
+    # Mixing incremental flags with non-conflicting --change-json
+    pf_mix = tmp_path / "inc-mix-plan.json"
+    c_mix, p_mix = _cli(
+        s,
+        f"deploy plan --model-id 10 --save-to {pf_mix}",
+        "--change-json",
+        '{"replicas": 2}',
+        "--set-backend-parameter=--enforce-eager",
+    )
+    assert c_mix == 0
+    assert p_mix["data"]["changes"] == {
+        "replicas": 2,
+        "backend_parameters": ["--max-model-len=8192", "--enforce-eager"],
+    }
+
+    # Partial no-op omits unchanged collection key from changes
+    c_pn, p_pn = _cli(
+        s,
+        "deploy plan --model-id 10",
+        "--change-json",
+        '{"replicas": 2}',
+        "--remove-backend-parameter=--missing",
+    )
+    assert c_pn == 0
+    assert p_pn["data"]["changes"] == {"replicas": 2}
+    assert any(w["code"] == "backend_parameter_not_found" for w in p_pn["warnings"])
+
+    # Pure no-op plan skips PUT on deploy apply
+    pf_noop = tmp_path / "inc-noop.json"
+    c_np, p_np = _cli(
+        s,
+        f"deploy plan --model-id 10 --save-to {pf_noop}",
+        "--remove-backend-parameter=--missing",
+        "--unset-env",
+        "MISSING_KEY",
+    )
+    assert c_np == 0
+    assert p_np["data"]["status"] == "no_changes"
+    assert p_np["data"]["changes"] == {}
+    assert {w["code"] for w in p_np["warnings"]} == {
+        "backend_parameter_not_found",
+        "env_key_not_found",
+    }
+    puts_before = sum(1 for r in s.calls if r.method == "PUT")
+    c_na, p_na = _cli(s, f"deploy apply -f {pf_noop} --confirm")
+    puts_after = sum(1 for r in s.calls if r.method == "PUT")
+    assert c_na == 0 and puts_after == puts_before
+    assert p_na["data"]["phase"] == "no_changes"
+    assert p_na["data"]["write_performed"] is False
+
+    # Conflict rejections
+    bad_cmds = [
+        (
+            ["--model-id", "10", "--set-backend-parameter=--tp=2", "--replicas", "2"],
+            ("reason", "change_options_conflict"),
+        ),
+        (
+            [
+                "--model-id",
+                "10",
+                "--change-json",
+                '{"backend_parameters": []}',
+                "--set-backend-parameter=--tp=2",
+            ],
+            ("field", "backend_parameters"),
+        ),
+        (
+            [
+                "--model-id",
+                "10",
+                "--change-json",
+                '{"env": {}}',
+                "--set-env",
+                "A=1",
+            ],
+            ("field", "env"),
+        ),
+    ]
+    for argv, (kind, expected) in bad_cmds:
+        c_bad, _, _, p_bad = _f.invoke_cli(
+            ["deploy", "plan", *argv, "--output", "json"], service=s
+        )
+        assert c_bad == 2
+        assert p_bad["errors"][0]["details"][kind] == expected
+
+
+def test_restore_apply_next_actions_and_wait_failure_receipts(tmp_path: Path) -> None:
+    # Provenance-only restore (instance_replacement_required=False) -> restore_verify + quoted smoke route
+    s = _svc()
+    s.models[10]["name"] = "demo model"
+    s.routes[7]["name"] = s.routes[7]["effective_name"] = "demo model"
+    sp = _snap(tmp_path, s)
+    s.models[10]["meta"]["gpustack_control_deployment_name"] = "drifted"
+    rp_non = tmp_path / "restore-non-eng.json"
+    c_rp, _ = _cli(s, f"models restore-plan --snapshot-file {sp} --save-to {rp_non}")
+    assert c_rp == 0
+
+    rf_non = tmp_path / "restore-non-eng-result.json"
+    c_rn, p_rn = _cli(s, f"deploy apply -f {rp_non} --confirm --result-file {rf_non}")
+    assert c_rn == 0
+    assert p_rn["data"]["verification"]["restore_verification_required"] is True
+    acts_rn = {a["action"]: a["command"] for a in p_rn["data"]["next_actions"]}
+    assert f"models restore-verify -f {rf_non.resolve()}" in acts_rn["restore_verify"]
+    assert acts_rn["smoke"] == "gpustackctl models smoke --route 'demo model'"
+
+    # Inline stdin restore also maps restore_verify properly
+    s.models[10]["meta"]["gpustack_control_deployment_name"] = "drifted"
+    c_ri, p_ri = _cli(
+        s,
+        "deploy apply -f - --confirm",
+        "--result-file",
+        str(tmp_path / "restore-inline-result.json"),
+        stdin_text=rp_non.read_text(),
+    )
+    assert c_ri == 0
+    acts_ri = {a["action"]: a["command"] for a in p_ri["data"]["next_actions"]}
+    assert (
+        "models restore-verify --plan-file PLAN --apply-result-file"
+        in acts_ri["restore_verify"]
+    )
+
+    # Engine restore (instance_replacement_required=True) -> rollout_plan includes --purpose recovery
+    s.models[10]["backend_parameters"] = ["--tp=4"]
+    rp_eng = tmp_path / "restore-eng.json"
+    c_re, _ = _cli(s, f"models restore-plan --snapshot-file {sp} --save-to {rp_eng}")
+    assert c_re == 0
+    rf_eng = tmp_path / "restore-eng-result.json"
+    c_ea, p_ea = _cli(s, f"deploy apply -f {rp_eng} --confirm --result-file {rf_eng}")
+    assert c_ea == 0
+    assert p_ea["data"]["verification"]["restore_verification_required"] is True
+    acts_ea = {a["action"]: a["command"] for a in p_ea["data"]["next_actions"]}
+    assert "restore_verify" not in acts_ea
+    assert "models rollout plan --purpose recovery -f" in acts_ea["rollout_plan"]
+    assert acts_ea["smoke"] == "gpustackctl models smoke --route 'demo model'"
+
+    s.models[10]["backend_parameters"] = ["--tp=4"]
+    c_ei, p_ei = _cli(
+        s,
+        "deploy apply -f - --confirm",
+        "--result-file",
+        str(tmp_path / "restore-eng-inline-result.json"),
+        stdin_text=rp_eng.read_text(),
+    )
+    assert c_ei == 0
+    acts_ei = {a["action"]: a["command"] for a in p_ei["data"]["next_actions"]}
+    assert (
+        "models rollout plan --purpose recovery --plan-file PLAN"
+        in acts_ei["rollout_plan"]
+    )
+
+    # --wait failure after PUT retains write_performed, model_id, source_plan_file & receipt
+    s_wt = _svc()
+    pf_wt = tmp_path / "change-wait-fail.json"
+    assert (
+        _cli(
+            s_wt,
+            f"deploy plan --model-id 10 --save-to {pf_wt}",
+            "--change-json",
+            '{"replicas": 2}',
+        )[0]
+        == 0
+    )
+    s_wt.instances[20]["state"] = "downloading"
+    s_wt.models[10]["ready_replicas"] = 0
+    s_wt.routes[7]["ready_targets"] = 0
+    rf_wt = tmp_path / "change-wait-fail-result.json"
+    c_wt, p_wt = _cli(
+        s_wt,
+        f"deploy apply -f {pf_wt} --confirm --wait --wait-timeout 0.01 --wait-interval 0.005 --result-file {rf_wt}",
+    )
+    assert c_wt != 0
+    det_wt = p_wt["errors"][0]["details"]
+    assert det_wt["write_performed"] is True
+    assert det_wt["model_id"] == 10
+    assert det_wt["source_plan_file"] == str(pf_wt.resolve())
+    assert p_wt["data"]["write_performed"] is True
+    assert p_wt["data"]["source_plan_file"] == str(pf_wt.resolve())
+    assert p_wt["data"]["wait"]["ready"] is False
+    saved_rcpt = json.loads(rf_wt.read_text())
+    assert saved_rcpt["data"]["source_plan_file"] == str(pf_wt.resolve())
+    assert saved_rcpt["errors"][0]["details"]["source_plan_file"] == str(
+        pf_wt.resolve()
+    )
+
+
+def test_multi_backend_deploy_plan_rollout_verify_and_restore(tmp_path: Path) -> None:
+    from gpustack_ctl.runtime import instance_rollout as ir
+
+    # deploy plan rejects unsafe/whitespace/secret run_command
+    s_bad = _svc()
+    s_bad.models[10]["backend"] = "custom"
+    s_bad.models[10]["backend_version"] = None
+    for bad_rc, rsn in (
+        ("python3 -m app --port {{port}}; rm -rf /", "unsafe_value"),
+        ("python3 -m app --api-key sk-secret123456", "redacted_secret"),
+        ("   ", "unsafe_value"),
+    ):
+        c_b, p_b = _cli(
+            s_bad,
+            "deploy plan --model-id 10",
+            "--change-json",
+            json.dumps({"run_command": bad_rc}),
+        )
+        assert c_b == 2, (bad_rc, p_b)
+        assert p_b["errors"][0]["details"]["reason"] == rsn
+
+    # SGLang and ascend_mindie: deploy plan -> apply -> rollout -> runtime verify
+    for bk, bv, chg, exp_unv in (
+        (
+            "sglang",
+            "0.4.6",
+            {"backend_parameters": ["--mem-fraction-static=0.88"]},
+            ["backend_parameters.mem-fraction-static"],
+        ),
+        (
+            "ascend_mindie",
+            "2.1.0",
+            {"env": {"ATB_LLM_ENABLE_AUTO_TRANSPOSE": "1"}},
+            ["env.ATB_LLM_ENABLE_AUTO_TRANSPOSE"],
+        ),
+    ):
+        sb = _svc()
+        sb.models[10]["backend"] = bk
+        sb.models[10]["backend_parameters"] = []
+        sb.models[10]["backend_version"] = bv
+        sb.instances[20]["backend_version"] = bv
+        sb.logs_by_instance[20] = f"{bk} started\n"
+        sb.api_keys[402] = _f.make_api_key(
+            id=402, name="inf", scope=["inference"], allowed_model_names=["demo"]
+        )
+        pf, rf, ro = (
+            tmp_path / f"{bk}-pl.json",
+            tmp_path / f"{bk}-rc.json",
+            tmp_path / f"{bk}-ro.json",
+        )
+        c_p, p_p = _cli(
+            sb,
+            f"deploy plan --model-id 10 --save-to {pf}",
+            "--change-json",
+            json.dumps(chg),
+        )
+        assert c_p == 0, p_p
+        rtv = p_p["data"]["follow_up"]["runtime_verification"]
+        assert rtv["status"] == "requires_observation"
+        assert rtv["scope"] == "configuration_and_instance_generation"
+        assert _cli(sb, f"deploy apply -f {pf} --confirm --result-file {rf}")[0] == 0
+        assert _cli(sb, f"models rollout plan -f {rf} --save-to {ro}")[0] == 0
+
+        def _swap_bk(_r: httpx.Request, sv=sb, ver=bv) -> httpx.Response:
+            sv.instances.clear()
+            sv.instances[21] = _f.make_instance(
+                id=21, name="demo-inst-21", state="running", backend_version=ver
+            )
+            sv.logs_by_instance[21] = "started\n"
+            return httpx.Response(204)
+
+        sb.status_overrides[("DELETE", "/v2/model-instances/20")] = _swap_bk
+        sb.status_overrides[("POST", "/v1/chat/completions")] = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]},
+        )
+        c_ex, p_ex = _cli(
+            sb,
+            f"models rollout apply -f {ro} --confirm --allow-downtime --wait-timeout 5 --wait-interval 0.01 --api-key-stdin",
+            stdin_text="inf-secret\n",
+        )
+        assert c_ex == 0, p_ex
+        vr = ir.verify_rollout_runtime(
+            sb.client,
+            path=str(ro),
+            plan=json.loads(pf.read_text()),
+            applied_result=json.loads(rf.read_text())["data"],
+        )
+        assert vr["status"] == "generation_verified"
+        assert vr["unverified_runtime_fields"] == exp_unv
+
+    # Custom backend: snapshot empty run_command -> deploy safe run_command -> rollout -> restore-plan -> restore-verify
+    sc = _svc()
+    sc.models[10]["backend"] = "custom"
+    sc.models[10]["backend_version"] = None
+    sc.logs_by_instance[20] = "custom started\n"
+    sc.api_keys[402] = _f.make_api_key(
+        id=402, name="inf", scope=["inference"], allowed_model_names=["demo"]
+    )
+    sc.status_overrides[("POST", "/v1/chat/completions")] = httpx.Response(
+        200, json={"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]}
+    )
+    sp = _snap(tmp_path, sc)
+    cmd = "python3 -m custom.server --model /models/demo --port {{port}}"
+    pf_c, rf_c, ro_c = (
+        tmp_path / "cu-p.json",
+        tmp_path / "cu-r.json",
+        tmp_path / "cu-ro.json",
+    )
+    c_cp, p_cp = _cli(
+        sc,
+        f"deploy plan --model-id 10 --save-to {pf_c}",
+        "--change-json",
+        json.dumps({"run_command": cmd}),
+    )
+    assert (
+        c_cp == 0
+        and p_cp["data"]["follow_up"]["runtime_verification"]["scope"]
+        == "configuration_and_instance_generation"
+    )
+    assert _cli(sc, f"deploy apply -f {pf_c} --confirm --result-file {rf_c}")[0] == 0
+    assert _cli(sc, f"models rollout plan -f {rf_c} --save-to {ro_c}")[0] == 0
+
+    def _swap_to_21(_r: httpx.Request) -> httpx.Response:
+        sc.instances.clear()
+        sc.instances[21] = _f.make_instance(id=21, name="demo-inst-21", state="running")
+        sc.logs_by_instance[21] = "custom started\n"
+        return httpx.Response(204)
+
+    sc.status_overrides[("DELETE", "/v2/model-instances/20")] = _swap_to_21
+    assert (
+        _cli(
+            sc,
+            f"models rollout apply -f {ro_c} --confirm --allow-downtime --wait-timeout 5 --wait-interval 0.01 --api-key-stdin",
+            stdin_text="inf-secret\n",
+        )[0]
+        == 0
+    )
+
+    rp, rr, rro = (
+        tmp_path / "cu-rp.json",
+        tmp_path / "cu-rr.json",
+        tmp_path / "cu-rro.json",
+    )
+    c_rp, p_rp = _cli(sc, f"models restore-plan --snapshot-file {sp} --save-to {rp}")
+    assert c_rp == 0, p_rp
+    assert json.loads(rp.read_text())["changes"] == {"run_command": ""}
+    assert _cli(sc, f"deploy apply -f {rp} --confirm --result-file {rr}")[0] == 0
+    assert (
+        _cli(sc, f"models rollout plan --purpose recovery -f {rr} --save-to {rro}")[0]
+        == 0
+    )
+
+    def _swap_to_22(_r: httpx.Request) -> httpx.Response:
+        sc.instances.clear()
+        sc.instances[22] = _f.make_instance(id=22, name="demo-inst-22", state="running")
+        sc.logs_by_instance[22] = "restored\n"
+        return httpx.Response(204)
+
+    sc.status_overrides[("DELETE", "/v2/model-instances/21")] = _swap_to_22
+    assert (
+        _cli(
+            sc,
+            f"models rollout apply -f {rro} --confirm --allow-downtime --wait-timeout 5 --wait-interval 0.01",
+        )[0]
+        == 0
+    )
+    c_rv, p_rv = _cli(
+        sc,
+        f"models restore-verify --plan-file {rp} --apply-result-file {rr} --rollout-file {rro} --api-key-stdin",
+        stdin_text="inf-secret\n",
+    )
+    assert c_rv == 0, p_rv
+    assert p_rv["data"]["runtime_configuration"]["status"] == "generation_verified"

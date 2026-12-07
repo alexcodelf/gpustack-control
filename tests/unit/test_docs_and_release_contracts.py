@@ -14,7 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from gpustack_ctl import cli
+from gpustack_ctl import cli, cli_help
+from gpustack_ctl.commands.completion import iter_parsers
+from gpustack_ctl.core import cli_schema
+from gpustack_ctl.inference import benchmark, inference_smoke
 from scripts import verify_skills
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -149,3 +152,189 @@ def test_spec_release_and_skill_contract_markers(rel, tokens_pipe):
     txt = (ROOT / rel).read_text(encoding="utf-8")
     for tok in tokens_pipe.split("|"):
         assert tok in txt, (rel, tok)
+
+
+def test_cli_bounds_and_surface_sync_in_docs():
+    parser = cli.build_parser()
+    cmds, _, _ = cli_schema.build_local_command_entries(
+        parser, iter_parsers_fn=iter_parsers, include_schema=True, full_schema=True
+    )
+    rt_defaults = {
+        c["command"]: o.get("default")
+        for c in cmds
+        for o in c.get("options", [])
+        if "--read-timeout" in o["flags"]
+    }
+    prog_cmds = {
+        c["command"]
+        for c in cmds
+        for o in c.get("options", [])
+        if "--progress" in o["flags"]
+    }
+    assert len(rt_defaults) == 44
+    assert rt_defaults["deploy evaluate"] == 60.0
+    assert rt_defaults["capabilities"] == 120.0
+    assert {
+        "models benchmark",
+        "models update",
+        "models stop",
+        "models scale",
+    } <= prog_cmds and len(prog_cmds) == 11
+
+    spec = (ROOT / "docs/specs/gpustack-cli-mvp-spec.md").read_text(encoding="utf-8")
+    cmd_c = (ROOT / "docs/contracts/cli-command-contract.md").read_text(
+        encoding="utf-8"
+    )
+    srv_c = (ROOT / "docs/contracts/server-integration-contract.md").read_text(
+        encoding="utf-8"
+    )
+    dep_md = (ROOT / "skills/gpustack-model-ops/references/deployment.md").read_text(
+        encoding="utf-8"
+    )
+    exe_md = (ROOT / "skills/gpustack-model-ops/references/execution.md").read_text(
+        encoding="utf-8"
+    )
+    tun_md = (ROOT / "skills/gpustack-model-ops/references/tuning.md").read_text(
+        encoding="utf-8"
+    )
+
+    plan_line = next(ln for ln in spec.splitlines() if ln.startswith("- `deploy plan`"))
+    assert "--wide" in spec and "1-86400s" in plan_line and "1-3600s" not in plan_line
+    assert f"1..{inference_smoke.MAX_SMOKE_TOKENS}" in spec
+    assert "--max-tokens <= 256" not in spec
+    assert f"1..{benchmark.MAX_REQUESTS}" in spec
+    assert f"1..{benchmark.MAX_CONCURRENCY}" in spec
+    prog_line = next(ln for ln in spec.splitlines() if "`--progress" in ln)
+    for cmd in sorted(prog_cmds):
+        assert cmd in prog_line, cmd
+
+    assert "1..86400" in dep_md and "1..3600" not in dep_md
+    assert "86400" in tun_md and "<= 3600s" not in tun_md
+    for doc in (cmd_c, exe_md):
+        for tok in ("keys_unsorted", "empty", "map(...)", "select(...)"):
+            assert tok in doc, tok
+    assert "compatible with --pretty" not in cmd_c and "indented JSON" in cmd_c
+    assert all(tok in cmd_c for tok in ("44", "60s", "120s", "deploy evaluate"))
+
+    ns_ak = parser.parse_args(
+        ["api-keys", "update", "--name", "demo-key", "--description", "d", "--dry-run"]
+    )
+    assert ns_ak.selector_name == "demo-key"
+    assert "--name is rejected" not in cli_help._NT_RAW
+    assert "`api-keys update --name` fails locally" not in srv_c
+    assert "api-keys {get,update,delete}" in cmd_c
+
+    ml_md = (
+        ROOT / "skills/gpustack-model-ops/references/models-and-logs.md"
+    ).read_text(encoding="utf-8")
+    skill_md = (ROOT / "skills/gpustack-model-ops/SKILL.md").read_text(encoding="utf-8")
+    for doc in (spec, cmd_c, tun_md):
+        for tok in (
+            "SGLang",
+            "unverified_runtime_fields",
+            "engine_facts",
+            "--result-file",
+            "--set-backend-parameter",
+            "--plan-file",
+            "--receipt-file",
+            "trial_budget_exceeds_max_duration",
+        ):
+            assert tok in doc, tok
+    assert all(
+        tok in exe_md
+        for tok in (
+            ".data.instance",
+            ".data.models",
+            ".data.logs.text",
+            ".meta.plan_file",
+            ".data.rollout_file",
+        )
+    )
+    assert all(
+        tok in ml_md
+        for tok in ("image_url", "reasoning_tokens", "409", "RemoteProtocolError")
+    )
+    assert all(tok in skill_md for tok in ("unverified_runtime_fields", "engine_facts"))
+
+
+def test_multi_backend_and_safe_run_command_doc_contracts():
+    adr_0013 = (
+        ROOT / "docs/adr/0013-agent-led-tuning-and-cli-primitives.md"
+    ).read_text(encoding="utf-8")
+    adr_idx = (ROOT / "docs/adr/README.md").read_text(encoding="utf-8")
+    spec = (ROOT / "docs/specs/gpustack-cli-mvp-spec.md").read_text(encoding="utf-8")
+    cmd_c = (ROOT / "docs/contracts/cli-command-contract.md").read_text(
+        encoding="utf-8"
+    )
+    skill_md = (ROOT / "skills/gpustack-model-ops/SKILL.md").read_text(encoding="utf-8")
+    dep_md = (ROOT / "skills/gpustack-model-ops/references/deployment.md").read_text(
+        encoding="utf-8"
+    )
+    tun_md = (ROOT / "skills/gpustack-model-ops/references/tuning.md").read_text(
+        encoding="utf-8"
+    )
+    usm = (ROOT / "docs/contracts/upstream-support-matrix.md").read_text(
+        encoding="utf-8"
+    )
+
+    for doc in (adr_0013, spec, cmd_c, skill_md, tun_md, usm, cli_help._NT_RAW):
+        assert "SGLang runtime startup verification stays unimplemented" not in doc
+        assert "SGLang runtime verification stays unimplemented" not in doc
+        assert "SGLang startup verification stays unimplemented" not in doc
+    assert "models benchmark --trials` block on SGLang" not in tun_md
+    for tok in (
+        "matched",
+        "generation_verified",
+        "configuration_and_instance_generation",
+        "unverified_runtime_fields",
+        "parse_startup",
+        "ascend_mindie",
+        "custom",
+        "run_command",
+    ):
+        assert tok in usm, tok
+
+    for tok in (
+        "explicit_vllm_backend_parameters_and_speculation",
+        "configuration_and_instance_generation",
+        "generation_verified",
+        "runtime_probe_unsupported",
+        "unverified_runtime_fields",
+        "SNAPSHOT_CONFIGURATION_FIELDS",
+        "ALLOWED_CHANGE_FIELDS",
+        "empty_external_fields",
+        "run_command",
+        "4096",
+        "{{port}}",
+        "no_changes",
+        "models experiment",
+    ):
+        assert tok in adr_0013, tok
+    assert "generation" in adr_idx and "run_command" in adr_idx
+
+    for doc in (spec, cmd_c, skill_md, tun_md, cli_help._NT_RAW):
+        for tok in (
+            "generation_verified",
+            "configuration_and_instance_generation",
+            "explicit_vllm_backend_parameters_and_speculation",
+            "unverified_runtime_fields",
+            "ascend_mindie",
+            "custom",
+        ):
+            assert tok in doc, tok
+
+    for doc in (spec, cmd_c, tun_md, cli_help._NT_RAW):
+        for tok in ("run_command", "empty_external_fields", '""'):
+            assert tok in doc, tok
+
+    for doc in (spec, cmd_c, dep_md, tun_md):
+        for tok in ("ALLOWED_CHANGE_FIELDS", "run_command", "4096", "{{port}}"):
+            assert tok in doc, tok
+
+    assert "4096" in cli_help._OPTION_HELP["run_command"]
+    assert "{{port}}" in cli_help._OPTION_HELP["run_command"]
+    assert '""' in cli_help._OPTION_HELP["run_command"]
+    assert "ascend_mindie" in cli_help._OPTION_HELP["backend"]
+    assert "custom" in cli_help._OPTION_HELP["backend"]
+    rep = verify_skills.verify_skill(ROOT / "skills/gpustack-model-ops")
+    assert rep["entry_characters"] <= 6000

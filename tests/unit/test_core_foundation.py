@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -204,6 +205,23 @@ def test_value_utils_json_and_summaries() -> None:
         summ["removed_entry_count"],
     ) == (2, 1, 1)
     assert "removed 1 collection entry" in value_utils.describe_update_changes(summ)
+
+    env_summ = value_utils.summarize_update_changes(
+        {"env": {"KEEP": "1", "SECRET": "s1", "OLD": "v1"}},
+        {"env": {"KEEP": "1", "SECRET": "s2", "NEW": "v2"}},
+        changed_fields=["env"],
+        public_before={"env": {"KEEP": "1", "OLD": "v1"}},
+        public_after={"env": {"KEEP": "1", "NEW": "v2"}},
+    )
+    ee = env_summ["fields"][0]
+    assert ee["values_projected"] is True
+    assert ee["added_keys"] == ["NEW"]
+    assert ee["removed_keys"] == ["OLD"]
+    assert ee["changed_keys"] == ["SECRET"]
+    assert env_summ["added_entry_count"] == 1
+    assert env_summ["removed_entry_count"] == 1
+    assert "removed 1 collection entry" in value_utils.describe_update_changes(env_summ)
+    assert "s1" not in str(env_summ) and "s2" not in str(env_summ)
 
 
 def test_config_profiles_persistence_and_security(tmp_path) -> None:
@@ -438,3 +456,111 @@ def test_read_deadline_runtime_and_expiry() -> None:
         assert read_deadline.bounded_read(1.0, lambda: 7) == 7
         with _BAD(read_deadline.ReadDeadlineExpired):
             read_deadline.bounded_read(0.0, lambda: 7)
+
+
+def test_inference_api_key_file_config_and_cross_server_isolation(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    inf_key = tmp_path / "inf.key"
+    inf_key.write_text("inf-secret-val\n", encoding="utf-8")
+    inf_key.chmod(0o600)
+
+    s_prod = make_settings(
+        url="https://a.example",
+        api_key="mgmt-a",
+        org_id="42",
+        gpustack_inference_api_key_file=str(inf_key),
+    )
+    config.save_config_profile(profile="prod", settings=s_prod, path=cfg_path)
+    loaded = config.load_settings(env={}, config_path=cfg_path)
+    assert loaded.gpustack_inference_api_key_file == str(inf_key)
+    assert loaded.sources["inference_api_key_file"] == "profile:prod"
+    assert loaded.gpustack_organization_id == "42"
+    assert loaded.sources["organization_id"] == "profile:prod"
+
+    env_file = str(tmp_path / "override.key")
+    st_env = config.load_settings(
+        env={"GPUSTACK_INFERENCE_API_KEY_FILE": env_file}, config_path=cfg_path
+    )
+    assert st_env.gpustack_inference_api_key_file == env_file
+    assert (
+        st_env.sources["inference_api_key_file"]
+        == "environment:GPUSTACK_INFERENCE_API_KEY_FILE"
+    )
+
+    # Cross-server URL override must NOT inherit inference_api_key_file or organization_id
+    st_other = config.load_settings(
+        env={"GPUSTACK_URL": "https://other.example", "GPUSTACK_API_KEY": "mgmt-b"},
+        config_path=cfg_path,
+    )
+    assert st_other.gpustack_inference_api_key_file is None
+    assert st_other.sources["inference_api_key_file"] == "unset"
+    assert st_other.gpustack_organization_id is None
+    assert st_other.sources["organization_id"] == "unset"
+
+    st_other_org = config.load_settings(
+        env={
+            "GPUSTACK_URL": "https://other.example",
+            "GPUSTACK_API_KEY": "mgmt-b",
+            "GPUSTACK_ORGANIZATION_ID": "99",
+        },
+        config_path=cfg_path,
+    )
+    assert st_other_org.gpustack_organization_id == "99"
+    assert (
+        st_other_org.sources["organization_id"]
+        == "environment:GPUSTACK_ORGANIZATION_ID"
+    )
+
+    for bad_inf in ("", "   ", "bad\npath"):
+        with _BAD(errors.ConfigError):
+            config.validate_settings(
+                make_settings(
+                    url="https://a.example",
+                    api_key="k",
+                    gpustack_inference_api_key_file=bad_inf,
+                )
+            )
+
+
+def test_load_settings_malformed_url_and_cli_schema_hints(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    config.save_config_profile(
+        profile="dev",
+        settings=make_settings(url="https://a.example", api_key="mgmt-a", org_id="12"),
+        path=cfg_path,
+    )
+    with _BAD(errors.ConfigError) as exc_mm:
+        config.load_settings(env={"GPUSTACK_URL": "http://[::1"}, config_path=cfg_path)
+    assert exc_mm.value.details["reason"] == "credential_server_mismatch"
+
+    st_bad = config.load_settings(
+        env={"GPUSTACK_URL": "http://[::1", "GPUSTACK_API_KEY": "k2"},
+        config_path=cfg_path,
+    )
+    assert st_bad.gpustack_url == "http://[::1"
+    assert st_bad.gpustack_organization_id is None
+    with _BAD(errors.ConfigError) as exc_inv:
+        config.validate_settings(st_bad)
+    assert exc_inv.value.details["reason"] == "server_url_invalid"
+
+    assert cli_schema._UPDATE_HINTS["cluster_id"]["x-value-type"] == "integer_or_null"
+    assert (
+        cli_schema._UPDATE_HINTS["revision_history_limit"]["x-value-type"] == "integer"
+    )
+    assert cli_schema._UPDATE_HINTS["placement_strategy"]["enum"] == [
+        "binpack",
+        "spread",
+    ]
+    assert cli_schema._UPDATE_HINTS["native_anthropic_api"] == {
+        "enum": ["true", "false"],
+        "x-value-type": "boolean",
+    }
+    assert cli_schema._UPDATE_HINTS["categories_json"] == {"x-value-type": "json_array"}
+    assert cli_schema._UPDATE_HINTS["access_policy"]["enum"] == [
+        "public",
+        "authed",
+        "allowed_users",
+        "allowed_principals",
+    ]

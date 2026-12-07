@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -31,9 +32,9 @@ LOG_ABNORMAL_STATE_PRIORITY = {s: i for i, s in enumerate(_STATES)}
 _RETRY_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _RD_S = "explicit_instance_id=Used the explicitly requested model instance.;;single_instance=Only one model instance is available.;;failed_instance=Selected the highest-priority failed instance.;;abnormal_instance=Selected the highest-priority abnormal non-running instance."
 _REASON_DETAILS = dict(p.split("=", 1) for p in _RD_S.split(";;"))
-_E_S = "dl_cfl=--download-to cannot be combined with --follow, --grep, --grep-context, --previous, --container, --offset, or --limit.;;inst_nf=The requested model instance was not found under the selected model.;;inst_run=Multiple running model instances are available; choose one with --instance-id.;;inst_cand=Multiple model instances are equally suitable for log inspection; choose one with --instance-id.;;opt_404=Current GPUStack service does not expose model instance log-options; continuing with direct log fetch.;;opt_fail=Failed to fetch model instance log options; continuing with direct log fetch.;;src_wid=Specify --worker-id with --source when model instance log-options are unavailable.;;src_nf=The requested log source was not found in model instance log-options.;;cnt_bad=The requested container name is not valid for the selected model instance worker.;;prev_fol=--previous cannot be combined with --follow; GPUStack Server does not support live-following previous container logs.;;cont_unk=The log API has no resume cursor; reconnected logs may contain gaps or duplicates.;;dl_empty=--download-to cannot be empty.;;no_inst=The selected model does not have any model instances yet.;;opt_no=GPUStack client does not expose http_client; log option metadata is omitted.;;wid_bad=The requested worker_id is not valid for the selected model instance.;;src_bad=The requested log source is not valid for the selected worker.;;src_amb=Multiple workers expose this log source; specify --worker-id.;;src_unavail=The requested log source is currently unavailable.;;too_big=Model instance log response exceeds the size limit.;;fol_no=GPUStack does not support continuous logs at this endpoint.;;fol_long=GPUStack requested a longer retry delay; retry the log command later.;;inst_gone=The followed instance no longer exists; select a new log source.;;inst_chg=The followed instance is no longer associated with the selected model.;;rng_cfl=--offset and --limit cannot be combined with --tail or --follow.;;lim_off=--limit requires --offset.;;bad_off=Log offset must be a non-negative integer.;;src_cfl=--source cannot be combined with --container or --previous.;;src_emp=--source cannot be empty.;;dl_wsrc=Specify --source when --worker-id is used with --download-to.;;dl_wr=Failed to write the downloaded log file.;;dl_sv=Failed to save the downloaded log file.;;gp_neg=Grep context must be zero or greater.;;gp_max=Grep context is too large.;;gp_pat=Grep context requires a grep pattern.;;gp_emp=Grep pattern must not be empty.;;gp_len=Grep pattern is too long.;;comp=Compressed responses are unsupported for bounded streaming.;;gp_re=Grep pattern is not a valid regular expression.;;fol_rst=The fixed instance restarted; log continuity is not guaranteed.;;fol_st=Following model {mid}, instance {iid}; waiting for logs. Ctrl+C stops following.;;tr_tail=The sample returned {n} lines, at or above --tail {t}; earlier lines may be omitted. Use a larger --tail or -1 for the whole log.;;tr_more=Returned {c} of {t} total lines from offset {o}; pass --offset {n} to read subsequent lines.;;tr_unk=The range returned {c} lines, at or above --limit {l}, and log window headers were unavailable; later lines may remain. Pass --offset {n} to continue."
+_E_S = "dl_cfl=--download-to cannot be combined with --follow, --grep, --grep-context, --previous, --container, --tail, --offset, or --limit.;;inst_nf=The requested model instance was not found under the selected model.;;inst_run=Multiple running model instances are available; choose one with --instance-id.;;inst_cand=Multiple model instances are equally suitable for log inspection; choose one with --instance-id.;;opt_404=Current GPUStack service does not expose model instance log-options; continuing with direct log fetch.;;opt_fail=Failed to fetch model instance log options; continuing with direct log fetch.;;src_wid=Specify --worker-id with --source when model instance log-options are unavailable.;;src_nf=The requested log source was not found in model instance log-options.;;cnt_bad=The requested container name is not valid for the selected model instance worker.;;prev_fol=--previous cannot be combined with --follow; GPUStack Server does not support live-following previous container logs.;;cont_unk=The log API has no resume cursor; reconnected logs may contain gaps or duplicates.;;dl_empty=--download-to cannot be empty.;;no_inst=The selected model does not have any model instances yet.;;opt_no=GPUStack client does not expose http_client; log option metadata is omitted.;;wid_bad=The requested worker_id is not valid for the selected model instance.;;src_bad=The requested log source is not valid for the selected worker.;;src_amb=Multiple workers expose this log source; specify --worker-id.;;src_unavail=The requested log source is currently unavailable.;;too_big=Model instance log response exceeds the size limit.;;fol_no=GPUStack does not support continuous logs at this endpoint.;;fol_long=GPUStack requested a longer retry delay; retry the log command later.;;inst_gone=The followed instance no longer exists; select a new log source.;;inst_chg=The followed instance is no longer associated with the selected model.;;rng_cfl=--offset and --limit cannot be combined with --tail or --follow.;;lim_off=--limit requires --offset.;;bad_off=Log offset must be a non-negative integer.;;src_cfl=--source cannot be combined with --container.;;src_prev_cfl=--source cannot be combined with --previous unless log options list that source under previous=true.;;src_emp=--source cannot be empty.;;dl_wsrc=Specify --source when --worker-id is used with --download-to.;;dl_wr=Failed to write the downloaded log file.;;dl_sv=Failed to save the downloaded log file.;;gp_neg=Grep context must be zero or greater.;;gp_max=Grep context is too large.;;gp_pat=Grep context requires a grep pattern.;;gp_emp=Grep pattern must not be empty.;;gp_len=Grep pattern is too long.;;comp=Compressed responses are unsupported for bounded streaming.;;gp_re=Grep pattern is not a valid regular expression.;;fol_rst=The fixed instance restarted; log continuity is not guaranteed.;;fol_st=Following model {mid}, instance {iid}; waiting for logs. Ctrl+C stops following.;;tr_tail=The sample returned {n} lines, at or above --tail {t}; earlier lines may be omitted. Use a larger --tail or -1 for the whole log.;;tr_more=Returned {c} of {t} total lines from offset {o}; pass --offset {n} to read subsequent lines.;;tr_unk=The range returned {c} lines, at or above --limit {l}, and log window headers were unavailable; later lines may remain. Pass --offset {n} to continue."
 _E = dict(p.split("=", 1) for p in _E_S.split(";;"))
-_RSN_S = "dl_cfl=conflicting_log_download_options;;dl_empty=invalid_log_download_path;;dl_wsrc=source_required_for_worker_download;;rng_cfl=conflicting_log_range_options;;lim_off=limit_requires_offset;;bad_off=invalid_log_offset;;src_cfl=conflicting_log_source_options;;src_emp=invalid_log_source;;src_bad=invalid_log_source;;src_wid=worker_id_required_for_source;;src_nf=invalid_log_source;;src_amb=log_source_worker_ambiguous;;src_unavail=log_source_unavailable;;prev_fol=previous_follow_incompatible;;fol_no=log_follow_unsupported;;inst_gone=log_instance_disappeared;;inst_chg=log_instance_identity_changed;;inst_run=running_instances_are_equally_healthy"
+_RSN_S = "dl_cfl=conflicting_log_download_options;;dl_empty=invalid_log_download_path;;dl_wsrc=source_required_for_worker_download;;rng_cfl=conflicting_log_range_options;;lim_off=limit_requires_offset;;bad_off=invalid_log_offset;;src_cfl=conflicting_log_source_options;;src_prev_cfl=conflicting_log_source_options;;src_emp=invalid_log_source;;src_bad=invalid_log_source;;src_wid=worker_id_required_for_source;;src_nf=invalid_log_source;;src_amb=log_source_worker_ambiguous;;src_unavail=log_source_unavailable;;prev_fol=previous_follow_incompatible;;fol_no=log_follow_unsupported;;inst_gone=log_instance_disappeared;;inst_chg=log_instance_identity_changed;;inst_run=running_instances_are_equally_healthy"
 _RSN = dict(p.split("=", 1) for p in _RSN_S.split(";;"))
 _UNAV, _DLF = "download_destination_unavailable", "log_download_write_failed"
 _TB, _ENC = "log_response_too_large", "log_download_encoding_unsupported"
@@ -47,10 +48,10 @@ def _iss(c, m, **d):
     return _vu.render_issue(code=c, message=_E.get(m, m), details=d or None)
 
 
-def _val_src(src, cnt, prev=False):
+def _val_src(src, cnt):
     norm = _sn(src)
     _vr(src is not None and norm is None, "src_emp")
-    _vr(norm is not None and (cnt is not None or prev), "src_cfl", source=norm)
+    _vr(norm is not None and cnt is not None, "src_cfl", source=norm)
     return norm
 
 
@@ -85,14 +86,14 @@ def validate_log_download_options(*, download_to=None, source=None, **kw):
     fol, grep, gctx = g("follow", False), g("grep"), g("grep_context", 0)
     off, lim, tail = g("offset"), g("limit"), g("tail")
     if download_to is None:
-        ns = _val_src(source, cnt, prev)
+        ns = _val_src(source, cnt)
         validate_log_range_options(offset=off, limit=lim, tail=tail, follow=fol)
         return None, ns
     nsrc = _sn(source)
     _vr(source is not None and nsrc is None, "src_emp")
     _vr((npath := _sn(download_to)) is None, "dl_empty")
     cfl = fol or grep is not None or bool(gctx) or prev
-    _vr(cfl or any(x is not None for x in (cnt, off, lim)), "dl_cfl")
+    _vr(cfl or any(x is not None for x in (cnt, off, lim, tail)), "dl_cfl")
     _vr(wid is not None and nsrc is None, "dl_wsrc")
     return npath, nsrc
 
@@ -119,7 +120,7 @@ def _rt(c, obs, iid, wid, cnt, ns, prev=False):
         raise _err("no_inst", model_id=obs.model_id, model_name=nm)
     kw = {"instance_id": iid, "worker_id": wid, "container_name": cnt, "previous": prev}
     sel_i, rsn, lopts, log_w = select_log_source(c, obs, **kw)
-    ewid = resolve_log_worker_and_source(lopts, worker_id=wid, source=ns)
+    ewid = resolve_log_worker_and_source(lopts, worker_id=wid, source=ns, previous=prev)
     return sel_i, rsn, lopts, log_w, ewid
 
 
@@ -127,7 +128,7 @@ def get_model_logs(client, *, selector, **kw):
     """Fetch logs for the best matching model instance in one observation."""
     g = kw.get
     validate_log_range_options(offset=g("offset"), limit=g("limit"), tail=g("tail"))
-    ns = _val_src(g("source"), g("container_name"), g("previous", False))
+    ns = _val_src(g("source"), g("container_name"))
     obs, warns = _obs(client, selector)
     return collect_model_log_evidence(
         client, obs, **(kw | {"source": ns, "warnings": warns})
@@ -141,12 +142,19 @@ def collect_model_log_evidence(client, observation, **kw):
     eoff, elim, etail = validate_log_range_options(offset=off, limit=lim, tail=tail)
     cnt, prev = g("container_name"), g("previous", False)
     iid, wid = g("instance_id"), g("worker_id")
-    ns = _val_src(g("source"), cnt, prev)
+    ns = _val_src(g("source"), cnt)
     sel_i, rsn, lopts, log_w, ewid = _rt(client, obs, iid, wid, cnt, ns, prev)
     sel_id = _mo.required_int(sel_i, "id", "model instance")
     collected = [*(g("warnings") or []), *log_w]
     lreq = _z(_LK, None if eoff is not None else etail, eoff, elim, prev, ewid, ns, cnt)
-    text, win = _fetch_logs_result(client, sel_id, lreq)
+    text, win = _fetch_logs_result(
+        client,
+        sel_id,
+        lreq,
+        lopts=lopts,
+        model_id=obs.model_id,
+        selected_instance=sel_i,
+    )
     env = _lenv(obs, sel_i, rsn, iid, lreq, lopts)
     cnt_l, si = len(text.splitlines()) if text else 0, env["selected_instance"]
     an = analyze_runtime_evidence(log_text=text, selected_instance=si)
@@ -162,7 +170,9 @@ def collect_model_log_evidence(client, observation, **kw):
         m = _E["tr_unk"].format(c=cnt_l, l=elim, n=eoff + cnt_l)
     if m:
         collected.append({"code": "log_sample_may_be_truncated", "message": m})
-    if causes := an.get("probable_causes", []):
+    if str(si.get("state") or "").lower() != "running" and (
+        causes := an.get("probable_causes", [])
+    ):
         res["reason"] = causes[0]["code"]
         res["evidence"].extend(causes[0].get("evidence", []))
     return res, collected
@@ -241,11 +251,36 @@ def select_log_source(
                 sel_i, rsn = rk[0], cr
                 break
             cs = [_cand(x) for x in rk]
-            raise _err("inst_cand", cls=_U, instances=cs, selection_reason=cr)
+            cmds = [
+                f"gpustackctl models logs --id {observation.model_id} --instance-id {c['id']}"
+                for c in cs[:5]
+                if c.get("id") is not None
+            ]
+            raise _err(
+                "inst_cand",
+                cls=_U,
+                model_id=observation.model_id,
+                instances=cs,
+                selection_reason=cr,
+                suggested_commands=cmds,
+            )
         if sel_i is None:
             cands = [_cand(x) for x in sorted(insts, key=_rank)]
             sr = "running_instances_are_equally_healthy"
-            raise _err("inst_run", sr, cls=_U, instances=cands, selection_reason=sr)
+            cmds = [
+                f"gpustackctl models logs --id {observation.model_id} --instance-id {c['id']}"
+                for c in cands[:5]
+                if c.get("id") is not None
+            ]
+            raise _err(
+                "inst_run",
+                sr,
+                cls=_U,
+                model_id=observation.model_id,
+                instances=cands,
+                selection_reason=sr,
+                suggested_commands=cmds,
+            )
     iid = _mo.required_int(sel_i, "id", "model instance")
     try:
         lopts = adapt_client(client).get_json(f"/model-instances/{iid}/log-options")
@@ -293,12 +328,37 @@ def _vws(lo, wid):
     _vr(wid not in wids, "wid_bad", worker_id=wid, available_worker_ids=sorted(wids))
 
 
-def _wsrcs(w):
+def _wsrcs_prev(w):
     rs = [r for r in _mo.as_list(w.get("restarts")) if isinstance(r, dict)]
-    return [s for r in rs for s in _mo.as_list(r.get("sources")) if isinstance(s, dict)]
+    out = []
+    for r in rs:
+        rp = r.get("previous") if isinstance(r.get("previous"), bool) else None
+        for s in _mo.as_list(r.get("sources")):
+            if isinstance(s, dict):
+                sp = s.get("previous") if isinstance(s.get("previous"), bool) else rp
+                out.append((s, sp))
+    return out
 
 
-def resolve_log_worker_and_source(log_options, *, worker_id, source):
+def _scrub_sources(sources):
+    return scrub_public(list(dict.fromkeys(sources)), preserve_locations=True)
+
+
+def _match_prev_checks(checks, *, source, worker_id, avail_sources):
+    prev_checks = [(s, sp) for s, sp in checks if sp is True]
+    if prev_checks:
+        return [s for s, _ in prev_checks]
+    has_cur_only = any(sp is False for _, sp in checks)
+    key = "src_prev_cfl" if has_cur_only else "src_nf"
+    raise _err(
+        key,
+        source=source,
+        worker_id=worker_id,
+        available_sources=_scrub_sources(avail_sources),
+    )
+
+
+def resolve_log_worker_and_source(log_options, *, worker_id, source, previous=False):
     """Resolve and validate the target worker_id for an optional log source."""
     norm = _sn(source)
     _vr(source is not None and norm is None, "src_emp")
@@ -308,14 +368,33 @@ def resolve_log_worker_and_source(log_options, *, worker_id, source):
     if worker_id is not None:
         _vws(log_options, worker_id)
         if not log_options:
+            _vr(previous, "src_prev_cfl", source=norm, worker_id=worker_id)
             return worker_id
         entry = next((w for w in ws if w.get("worker_id") == worker_id), None)
-        if not (msrcs := _wsrcs(entry) if entry is not None else []):
+        msrcs = _wsrcs_prev(entry) if entry is not None else []
+        if not msrcs:
+            _vr(
+                previous,
+                "src_nf",
+                source=norm,
+                worker_id=worker_id,
+                available_sources=[],
+            )
             return worker_id
-        checks = [s for s in msrcs if s.get("id") == norm]
-        av = [s.get("id") for s in msrcs if s.get("id") is not None]
+        checks = [(s, sp) for s, sp in msrcs if s.get("id") == norm]
+        av = _scrub_sources(
+            s.get("id")
+            for s, sp in msrcs
+            if isinstance(s.get("id"), str) and (not previous or sp is True)
+        )
         kw = {"source": norm, "worker_id": worker_id, "available_sources": av}
         _vr(not checks, "src_bad", **kw)
+        if previous:
+            sel = _match_prev_checks(
+                checks, source=norm, worker_id=worker_id, avail_sources=av
+            )
+        else:
+            sel = [s for s, _ in checks]
         mwid = worker_id
     elif log_options is None:
         raise _err("src_wid", source=norm)
@@ -323,16 +402,41 @@ def resolve_log_worker_and_source(log_options, *, worker_id, source):
         matched, avail_s = {}, []
         for w in ws:
             cwid = _in(w.get("worker_id"), coerce=True)
-            for src in _wsrcs(w):
-                if isinstance(sid := src.get("id"), str) and sid not in avail_s:
+            for src, sp in _wsrcs_prev(w):
+                if isinstance(sid := src.get("id"), str) and (
+                    not previous or sp is True
+                ):
                     avail_s.append(sid)
                 if sid == norm and cwid is not None:
-                    matched.setdefault(cwid, []).append(src)
-        _vr(not matched, "src_nf", source=norm, available_sources=avail_s)
-        kw = {"source": norm, "matching_worker_ids": sorted(matched)}
-        _vr(len(matched) > 1, "src_amb", **kw)
-        mwid, checks = next(iter(matched.items()))
-    bad_u = all(s.get("available") is False for s in checks)
+                    matched.setdefault(cwid, []).append((src, sp))
+        _vr(
+            not matched,
+            "src_nf",
+            source=norm,
+            available_sources=_scrub_sources(avail_s),
+        )
+        if previous:
+            pm = {
+                w: [(s, sp) for s, sp in ps if sp is True] for w, ps in matched.items()
+            }
+            pm = {w: ps for w, ps in pm.items() if ps}
+            if not pm:
+                has_cur_only = any(
+                    sp is False for ps in matched.values() for _, sp in ps
+                )
+                key = "src_prev_cfl" if has_cur_only else "src_nf"
+                raise _err(
+                    key,
+                    source=norm,
+                    available_sources=_scrub_sources(avail_s),
+                )
+            matched_sel = {w: [s for s, _ in ps] for w, ps in pm.items()}
+        else:
+            matched_sel = {w: [s for s, _ in ps] for w, ps in matched.items()}
+        kw = {"source": norm, "matching_worker_ids": sorted(matched_sel)}
+        _vr(len(matched_sel) > 1, "src_amb", **kw)
+        mwid, sel = next(iter(matched_sel.items()))
+    bad_u = all(s.get("available") is False for s in sel)
     _vr(bad_u, "src_unavail", source=norm, worker_id=mwid)
     return mwid
 
@@ -361,6 +465,8 @@ def _fetch_params(req):
         if req[k] is not None:
             p[k] = req[k]
     if req["source"] is not None:
+        if req.get("previous"):
+            p["previous"] = "true"
         return p
     p["previous"] = str(req["previous"]).lower()
     if req["container_name"] is not None:
@@ -368,17 +474,99 @@ def _fetch_params(req):
     return p
 
 
-def _fetch_logs_result(c, iid, req, max_b=DEFAULT_LOG_RESPONSE_MAX_BYTES):
+def _attach_not_found_log_hints(
+    exc: _er.APIError,
+    *,
+    instance_id: int,
+    lopts: dict | None,
+    model_id: int | None,
+    selected_instance: dict | None,
+    req: dict,
+) -> None:
+    if not isinstance(exc.details, dict):
+        exc.details = {}
+    avail: list[str] = []
+    src_cmds: list[str] = []
+    base = (
+        f"gpustackctl models logs --id {model_id} --instance-id {instance_id}"
+        if model_id is not None
+        else None
+    )
+    if lopts is not None:
+        rw_id = req.get("worker_id")
+        src_prev_map: dict[str, set[bool | None]] = {}
+        for w in _ws(lopts):
+            if rw_id is not None and _in(w.get("worker_id"), coerce=True) != rw_id:
+                continue
+            for src, sp in _wsrcs_prev(w):
+                sid = src.get("id")
+                if not isinstance(sid, str) or not sid or src.get("available") is False:
+                    continue
+                if sid not in avail:
+                    avail.append(sid)
+                src_prev_map.setdefault(sid, set()).add(sp)
+        exc.details["available_sources"] = _scrub_sources(avail)
+        if base is not None:
+            for sid, sps in src_prev_map.items():
+                if sid == req.get("source"):
+                    continue
+                if True in sps and False not in sps and None not in sps:
+                    src_cmds.append(f"{base} --source {shlex.quote(sid)} --previous")
+                else:
+                    src_cmds.append(f"{base} --source {shlex.quote(sid)}")
+    rc = _in(_gf(selected_instance, "restart_count"), coerce=True) or 0
+    cmds: list[str] = []
+    if base is not None and rc > 0 and not req.get("previous"):
+        cmds.append(f"{base} --previous")
+    cmds.extend(src_cmds[:4])
+    if cmds:
+        existing = list(exc.details.get("suggested_commands") or [])
+        for cmd in cmds:
+            if cmd not in existing:
+                existing.append(cmd)
+        exc.details["suggested_commands"] = existing
+
+
+def _fetch_logs_result(
+    c,
+    iid,
+    req,
+    max_b=DEFAULT_LOG_RESPONSE_MAX_BYTES,
+    *,
+    lopts=None,
+    model_id=None,
+    selected_instance=None,
+):
     p, path, ad = _fetch_params(req), f"/model-instances/{iid}/logs", adapt_client(c)
     is_ga = isinstance(ad, GPUStackAdapter)
     same_r = is_ga and type(ad).request is GPUStackAdapter.request
     unp = not is_ga or (same_r and "request" not in ad.__dict__)
-    if callable(getattr(ad, "stream_bounded_bytes", None)) and unp:
-        kw = {"params": p, "max_bytes": max_b, "too_large_code": _TB}
-        kw["too_large_message"] = _E["too_big"]
-        raw_b, hdrs = ad.stream_bounded_bytes(path, **kw)
-        return scrub_log_text(raw_b.decode("utf-8", errors="replace")), _win_hdrs(hdrs)
-    resp = ad.request("GET", path, params=p)
+    try:
+        if callable(getattr(ad, "stream_bounded_bytes", None)) and unp:
+            kw = {"params": p, "max_bytes": max_b, "too_large_code": _TB}
+            kw["too_large_message"] = _E["too_big"]
+            raw_b, hdrs = ad.stream_bounded_bytes(path, **kw)
+            return (
+                scrub_log_text(raw_b.decode("utf-8", errors="replace")),
+                _win_hdrs(hdrs),
+            )
+        resp = ad.request("GET", path, params=p)
+    except _er.APIError as exc:
+        sc = (
+            (exc.details or {}).get("status_code")
+            if isinstance(exc.details, dict)
+            else None
+        )
+        if exc.code == "remote_not_found" or sc == 404:
+            _attach_not_found_log_hints(
+                exc,
+                instance_id=iid,
+                lopts=lopts,
+                model_id=model_id,
+                selected_instance=selected_instance,
+                req=req,
+            )
+        raise
     hdrs = getattr(resp, "headers", None)
     enc = (_vu.header_value(hdrs, "Content-Encoding") or "identity").strip().lower()
     if enc not in {"", "identity"}:
@@ -450,7 +638,7 @@ def follow_model_logs(client, *, selector, events, **kw):
             if sc == 404:
                 _verify_instance(ad, iid, mid)
             if sc in {405, 501}:
-                cmd = f"gpustackctl --pretty models logs --id {mid} --instance-id {iid} --tail {tail}"
+                cmd = f"gpustackctl models logs --id {mid} --instance-id {iid} --tail {tail}"
                 kw = {"suggested_commands": [cmd]}
                 raise _err("fol_no", "log_follow_unsupported", cls=_U, **kw) from exc
             non_r = exc.code != "remote_unavailable" and sc not in _RETRY_CODES

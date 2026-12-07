@@ -8,7 +8,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from itertools import groupby
 
-from ..core.redaction import redact_error_payload
+from ..core.redaction import public_text_or_none, redact_error_payload
 from ..core.value_utils import render_issue
 from . import pretty as P
 from . import rendering as R
@@ -16,7 +16,7 @@ from .follow_up import attach_follow_up
 from .pretty import PRETTY_RENDERERS as _PRETTY_RENDERERS
 from .terminal import terminal_text
 
-_G = "suggested_commands recovery_commands continuation_commands recovery_command next_action next_actions help_command;;operation_phase verification_phase remote_write inference_requests inference_request_count remote_consumption_unknown deletion_attempts journal_persistence journal_error rollout_file restore_success runtime_success;;attempts timeout_seconds model_ready route_ready;;id name backend;;status instance state worker download_progress restart_count reason"
+_G = "suggested_commands recovery_commands continuation_commands recovery_command next_action next_actions help_command;;operation_phase verification_phase remote_write inference_requests inference_request_count remote_consumption_unknown deletion_attempts journal_persistence journal_error rollout_file restore_success runtime_success;;attempts timeout_seconds model_ready route_ready;;id name backend;;status instance state state_message worker download_progress restart_count reason"
 _FU_S, _FK_S, _WK_S, _MK_S, _DK_S = (x.split() for x in _G.split(";;"))
 _FU, _FK, _RED = frozenset(_FU_S), _FK_S, "\x1b[1;31m"
 _W, _H, _KV = R.write_line, R.write_heading, R.write_key_values
@@ -222,11 +222,34 @@ def _print_blocked(det: dict, s) -> None:
     _next(s, [c for c in _L(det.get("suggested_commands")) if isinstance(c, str) and c])
 
 
+def _print_previous_log_tail(s, instance_id, raw: str) -> None:
+    lines = raw.splitlines()
+    enc = "\n".join(lines[-50:]).encode("utf-8")
+    tr = " [truncated]:" if len(lines) > 50 or len(enc) > 16384 else ":"
+    _W(s, f"Previous logs (instance {instance_id}){tr}")
+    _W(s, terminal_text(enc[-16384:].decode("utf-8", errors="ignore")))
+
+
 def _print_wait_timeout(err: dict, s) -> None:
     det = _D(err.get("details"))
     m, r, w, diag = (_D(det.get(k)) for k in ("model", "route", "wait", "diagnostics"))
     inst = _D(diag.get("selected_instance"))
-    if inst.get("state") in {"error", "failed"} or diag.get("status") == "unavailable":
+    logs_d, prev_d = _D(diag.get("logs")), _D(diag.get("previous_logs"))
+    has_log_text = isinstance(logs_d.get("text"), str) and bool(logs_d["text"])
+    has_prev_text = isinstance(prev_d.get("text"), str) and bool(prev_d["text"])
+    st_low = str(inst.get("state") or "").lower()
+    stalled = {"error", "failed", "starting", "initializing", "downloading"}
+    if has_log_text:
+        P.print_failure_log_tail(s, diag)
+        if has_prev_text:
+            _print_previous_log_tail(s, inst.get("id"), prev_d["text"])
+    elif has_prev_text:
+        P.print_failure_log_tail(s, {**diag, "logs": prev_d})
+    elif (
+        st_low in stalled
+        or diag.get("status") == "unavailable"
+        or logs_d.get("status") == "unavailable"
+    ):
         P.print_failure_log_tail(s, diag)
     rr = f"{m.get('ready_replicas')}/{m.get('replicas')}"
     rt = f"{r.get('ready_target_count')}/{r.get('target_count')}"
@@ -243,9 +266,15 @@ def _print_wait_timeout(err: dict, s) -> None:
     raw_r, dr = diag.get("reason"), _D(diag.get("reason"))
     fb = raw_r if not dr and isinstance(raw_r, (str, int, float)) else None
     ins = f"{inst.get('name')} (id={_S(inst.get('id'))})" if inst else None
+    raw_sm = inst.get("state_message")
+    sm = (
+        public_text_or_none(" ".join(raw_sm.split()), preserve_url_locations=False)
+        if isinstance(raw_sm, str) and raw_sm.strip()
+        else None
+    )
     wn = inst.get("worker_name") or inst.get("worker_id")
     rsn = dr.get("message") or dr.get("code") or fb
-    d_v = [diag.get("status"), ins, inst.get("state"), wn]
+    d_v = [diag.get("status"), ins, inst.get("state"), sm, wn]
     d_v += [inst.get("download_progress"), inst.get("restart_count"), rsn]
     _KV(s, "Diagnostics", list(zip(_DK_S, d_v, strict=True)))
     P.print_log_analysis_section(s, _D(diag.get("analysis")))
@@ -383,4 +412,10 @@ class EventStream:
                 s.write(f"Instance {c.get('id')}: {st}; select with --instance-id\n")
             cmds = det.get("suggested_commands", [])
             s.writelines(f"Next: {terminal_text(str(x))}\n" for x in cmds)
-        self.emit("end", {"reason": error.code, "exit_code": int(error.exit_code)})
+        r_end = (
+            det.get("reason")
+            if isinstance(det := p.get("details"), dict)
+            and isinstance(det.get("reason"), str)
+            else None
+        ) or error.code
+        self.emit("end", {"reason": r_end, "exit_code": int(error.exit_code)})

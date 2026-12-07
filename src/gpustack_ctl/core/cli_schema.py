@@ -19,6 +19,48 @@ _EFFECTS = {
     k: frozenset(v.split("|")) for it in _EF_RAW.split(";") for k, v in (it.split("="),)
 }
 _OMIT = object()
+_BOOL_H = {"enum": ["true", "false"], "x-value-type": "boolean"}
+_BOOL_NULL_H = {"enum": ["true", "false", "null"], "x-value-type": "boolean_or_null"}
+_INT_STR_H = {"pattern": "^[0-9]+$", "x-value-type": "integer"}
+_INT_NULL_H = {"pattern": "^(null|[0-9]+)$", "x-value-type": "integer_or_null"}
+_UPDATE_HINTS: dict[str, dict[str, Any]] = {
+    **dict.fromkeys(
+        (
+            "generic_proxy",
+            "distributed_inference_across_workers",
+            "distributable",
+            "cpu_offloading",
+            "restart_on_error",
+        ),
+        _BOOL_NULL_H,
+    ),
+    "native_anthropic_api": _BOOL_H,
+    "replicas": _INT_STR_H,
+    "cluster_id": _INT_NULL_H,
+    "revision_history_limit": _INT_STR_H,
+    "placement_strategy": {"enum": ["binpack", "spread"]},
+    "access_policy": {
+        "enum": ["public", "authed", "allowed_users", "allowed_principals"]
+    },
+    "source": {"enum": ["huggingface", "modelscope", "model_scope", "local_path"]},
+    "categories_json": {"x-value-type": "json_array"},
+    "patch_json": {"x-value-type": "json_object"},
+}
+_RUNTIME_DEFAULTS: dict[str, dict[str, Any]] = {
+    "deploy": {"deploy_wait_timeout": 300.0, "deploy_wait_interval": 2.0},
+    "models files": {"limit": 200},
+    "models logs": {"tail": 200, "limit": 1000},
+}
+
+
+def _apply_schema_hints(pr: dict[str, Any], dest: str, command: str | None) -> None:
+    if command == "models update":
+        if hint := _UPDATE_HINTS.get(dest):
+            pr.update(hint)
+        elif dest.endswith("_json"):
+            pr["x-value-type"] = "json_or_null"
+    if command and (rdefs := _RUNTIME_DEFAULTS.get(command)) and dest in rdefs:
+        pr["x-runtime-default"] = rdefs[dest]
 
 
 def _safe_default(val: Any) -> Any:
@@ -87,6 +129,7 @@ def extract_parser_schema(
     exclude_dests: frozenset[str] = frozenset(),
     compact: bool = False,
     include_schema_url: bool = True,
+    command: str | None = None,
 ) -> dict[str, Any]:
     """Extract a Draft 2020-12 JSON Schema and structured option metadata."""
     mgs = parser._mutually_exclusive_groups
@@ -123,6 +166,7 @@ def extract_parser_schema(
         if gid is not None:
             mxg.setdefault(gid, []).append(d)
         at, pr, ch = _group_schema(acts, None if compact else ht, dv)
+        _apply_schema_hints(pr, d, command)
         props[d] = pr
         if is_r:
             req.append(d)
@@ -171,7 +215,10 @@ def classify_side_effect(command: str, parser: Any) -> dict[str, Any]:
     eff = next((n for n, cmds in _EFFECTS.items() if command in cmds), dflt)
     rd = parser.get_default("requires_settings")
     rs = "conditional" if callable(rd) else bool(rd)
-    return {"effect": eff, "confirmation": conf, "requires_settings": rs}
+    out: dict[str, Any] = {"effect": eff, "confirmation": conf, "requires_settings": rs}
+    if bool(parser.get_default("writes_plain_text")):
+        out["writes_plain_text"] = True
+    return out
 
 
 def suggest_commands(unknown: str, registered: list[str]) -> list[str]:
@@ -214,7 +261,7 @@ def build_local_command_entries(
         if include_schema or cf is not None:
             ent["side_effect"] = classify_side_effect(cmd, p)
         if include_schema:
-            kw = {"exclude_dests": GLOBAL_OPTION_DESTS, "compact": cmp_}
+            kw = {"exclude_dests": GLOBAL_OPTION_DESTS, "compact": cmp_, "command": cmd}
             ent.update(extract_parser_schema(p, **kw, include_schema_url=not cmp_))
         ents.append(ent)
     gopts = None

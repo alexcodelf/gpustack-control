@@ -8,9 +8,10 @@ import shlex
 import sys
 import threading
 from argparse import ArgumentParser, Namespace
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, NoReturn
 
 from ..core import control_input as _ci
@@ -23,16 +24,16 @@ _MOD_G = "WaitProgress download_model_logs follow_model_logs get_model_logs get_
 for _gn in _MOD_G.split():
     globals().setdefault(_gn, None)
 
-_T1 = "+ benchmark ;; Run a bounded client-side /v1/chat/completions benchmark against a ready route. ;; handle_benchmark ;; usage=%(prog)s [ROUTE | --route ROUTE] -f PATH [OPTIONS] ;; desc=Run a bounded client-side /v1/chat/completions load test against a ready model route. || @route 0 || @grp Workload and limits ;; Route-only measurement needs no runtime evidence; it does not attribute performance to a configuration change. || --prompts-file -f ;; req=1 ;; Text file with benchmark prompts (one per line), or '-' for stdin. || --iterations ;; t=int def=1 || --concurrency ;; t=int def=1 || --warmup ;; t=int def=0 || --max-tokens ;; t=int def=32 ;; Positive output-token limit per request; no fixed CLI ceiling. || --timeout ;; t=float def=30.0 || --max-response-bytes ;; t=pint ;; Per-response byte budget, also applied to each SSE line; omission keeps the default limits. || --max-duration ;; t=float def=300.0 || @out --result-file ;; --output-file ;; result_file ;; Save private benchmark result evidence without overwriting. || @grp Runtime-attributed trials ;; Requires --snapshot-file or --runtime-plan-file and the applicable execution evidence. || @mx || --snapshot-file ;; ;; Complete baseline snapshot for runtime-attributed trials. || --runtime-plan-file ;; ;; Applied candidate/restore plan for runtime-attributed trials. || --runtime-receipt-file ;; ;; Successful apply receipt with a source plan reference; replaces the runtime plan/receipt pair and supplies an omitted route. || @mx0 || --apply-result-file || --rollout-file || --allow-sample-failures ;; act=bool ;; Use trials-v2: retain complete failed measurements separately from business objectives; requires runtime evidence. || --trials ;; t=int def=1 ;; Runtime-attributed measurement requires an explicit count from 2 to 10; route-only measurement uses 1. || --trial-seconds ;; t=float def=30.0 || --cache-policy ;; ch=uncontrolled def=uncontrolled || @grp Workload and limits || --require-success ;; act=bool ;; Return nonzero unless every measurement and warmup request succeeds. Aborted or all-failed runs always return nonzero. || @grp Inference key || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0 || @end || @prog"
+_T1 = "+ benchmark ;; Run a bounded client-side /v1/chat/completions benchmark against a ready route. ;; handle_benchmark ;; usage=%(prog)s [ROUTE | --route ROUTE] -f PATH [OPTIONS] ;; desc=Run a bounded client-side /v1/chat/completions load test against a ready model route. || @route 0 || @grp Workload and limits ;; Route-only measurement needs no runtime evidence; it does not attribute performance to a configuration change. || --prompts-file -f ;; req=1 ;; Text file with benchmark prompts (one per line), or '-' for stdin. || --iterations ;; t=int def=1 || --concurrency ;; t=int def=1 || --warmup ;; t=int def=0 || --max-tokens ;; t=int def=32 ;; Positive output-token limit per request; no fixed CLI ceiling. || --timeout ;; t=float def=30.0 || --max-response-bytes ;; t=pint ;; Per-response byte budget, also applied to each SSE line; omission keeps the default limits. || --max-duration ;; t=float def=300.0 || @out --result-file ;; --output-file ;; result_file ;; Save private benchmark result evidence without overwriting. || @grp Runtime-attributed trials ;; Requires --snapshot-file, --runtime-plan-file/--plan-file with its receipt, or --runtime-receipt-file/--receipt-file. || @mx || --snapshot-file ;; ;; Complete baseline snapshot for runtime-attributed trials. || --runtime-plan-file --plan-file ;; dest=runtime_plan_file ;; Applied candidate/restore plan for runtime-attributed trials. || --runtime-receipt-file --receipt-file ;; dest=runtime_receipt_file ;; Successful apply receipt with a source plan reference; replaces the runtime plan/receipt pair and supplies an omitted route. || @mx0 || --apply-result-file || --rollout-file || --allow-sample-failures ;; act=bool ;; Use trials-v2: retain complete failed measurements separately from business objectives; requires runtime evidence. || --trials ;; t=int def=1 ;; Runtime-attributed measurement requires an explicit count from 2 to 10; route-only measurement uses 1. || --trial-seconds ;; t=float def=30.0 || --cache-policy ;; ch=uncontrolled def=uncontrolled || @grp Workload and limits || --require-success ;; act=bool ;; Return nonzero unless every measurement and warmup request succeeds. Aborted or all-failed runs always return nonzero. || @grp Inference key || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0 || @end || @prog"
 _T2 = "+ catalog ;; List Server catalog model sets or specs for one model set. ;; handle_catalog ;; desc=List Server catalog model sets from /v2/model-sets or specs for one --id from /v2/model-sets/{id}/specs. Read-only GET query; no deployment is created. || --search ;; ;; Server search filter over catalog model sets. || --categories ;; act=app ;; Filter catalog model sets by category; repeatable. || --id ;; dest=model_set_id t=pid ;; Exact catalog model-set ID to read specs for; cannot combine with --search or --categories. || --cluster-id ;; t=pid ;; Filter model-set specs compatible with this positive cluster ID; requires --id. || @rt || + delete ;; Delete a model deployment. ;; handle_delete || @msel|@yes|@dry || + draft-models ;; List catalog draft models for speculative decoding. ;; handle_draft_models ;; desc=List catalog draft models from /v2/draft-models for speculative decoding. Read-only GET query. || --search ;; ;; Server search filter over draft model names. || --algorithm ;; ;; Exact speculative decoding algorithm filter (for example eagle3 or mtp). || @rt || + file-get ;; Inspect one GPUStack model-file record by ID. ;; handle_file_get || @rid|@rt || + file-reset ;; Reset a failed or stalled model-file download. ;; handle_file_reset ;; desc=Reset a failed or stalled model-file download after checking that the file is not already ready. || @rid|@yes|@dry"
-_T3 = "+ files ;; List GPUStack model-file records for local_path selection. ;; handle_files || --ready-only ;; act=bool ;; Show only files reported ready by GPUStack. || --search ;; ;; Server-side search filter over model-file records. || --worker-id ;; t=pid ;; Server-side filter for files recorded on one Worker. || --limit ;; t=int ;; Maximum number of model-file records to return in list output (default: 200). || --sort-by ;; ;; Comma-separated sort fields with optional leading '-' (e.g. source, -created_at). || @watch || + inspect ;; Read optional source metadata, not deployment compatibility. ;; handle_inspect ;; req=inspect_requires_settings || @mx! || --candidate-id || --local-path || @mx0 || --include-source-response ;; act=bool ;; Include the complete redacted Hugging Face or ModelScope response. || --probe-remote ;; act=bool ;; Read /v2/model-files to check server and Worker path evidence. || + list ;; List deployed models. ;; handle_list || --search || --state ;; ch=ready,not_ready,stopped ;; Filter by model readiness: ready, not_ready, or stopped. || --cluster-id ;; t=int || --backend || --categories ;; act=app ;; Filter by model category; repeatable. || --limit ;; t=int || --sort-by || @watch || + logs ;; Fetch model instance logs. ;; handle_logs || @msel || --instance-id ;; t=int || --worker-id ;; t=int || --container || --source ;; ;; Exact log source ID from log-options for distributed or multi-component logs. || @out --download-to ;; --output-file --save-to ;; download_to ;; Save the full current log stream or archive (.log or .zip) to a new private file. || --tail ;; t=int ;; Lines from the end of the log (defaults to 200 without --offset); -1 reads the whole log. || --offset ;; t=int || --limit ;; t=int ;; Maximum lines to return with --offset (1..10000, default 1000). || --previous ;; act=bool || --grep ;; ;; Keep only lines matching this regular expression. Filtering runs on the fetched sample and sends no extra request. || --grep-context ;; t=int def=0 ;; Include N lines before and after each match; requires --grep. || --follow -f ;; act=bool ;; Follow one fixed instance; emits NDJSON under --output json/jsonl or text under --pretty."
-_T4 = "+ my-models ;; List model routes accessible to the current caller or inspect one by ID. ;; handle_my_models ;; desc=List accessible model routes from /v2/my-models or read one route from /v2/my-models/{id}. Read-only GET query. || --state ;; ch=ready,not_ready,stopped ;; Filter accessible routes by readiness: ready, not_ready, or stopped. || --search ;; ;; Server search filter over accessible route names. || --categories ;; act=app ;; Filter accessible routes by category; repeatable. || --id ;; dest=route_id t=pid ;; Exact accessible route ID; cannot combine with --state, --search, --categories, --sort-by, or --watch. || --sort-by ;; ;; Comma-separated sort fields with optional leading '-' (e.g. name, -created_at). || @watch|@rt || + pd-modes ;; List PD disaggregation recipes or resolve a recipe for a deployment. ;; handle_pd_modes ;; desc=List built-in PD disaggregation recipes from /v2/pd-modes or resolve eligibility with --resolve via /v2/pd-modes/resolve. Read-only GET query. || --search ;; ;; Server search filter over built-in PD modes; cannot combine with --resolve. || --resolve ;; act=bool || --cluster-id ;; t=pid ;; Exact positive cluster ID for accelerator discovery; requires --resolve. || --backend ;; ;; Inference backend name (for example vllm or sglang); requires --resolve. || --vendor ;; ;; Explicit accelerator vendor filter (for example nvidia or ascend); requires --resolve. || @rt || + resolve ;; Resolve read-only model candidates. ;; handle_resolve ;; req=_resolve_req || query || --sources ;; ;; Comma-separated sources to inspect. Supported values: catalog,huggingface,modelscope. || + restart ;; Restart a model and verify its replacement readiness. ;; handle_restart ;; desc=Use the native Server restart when its POST is declared by OpenAPI. Submit once and verify that old instances were replaced and the route is ready; role groups also require matching generation digests. A response reporting no instances is a no-op, not a restart. Older Server schemas retain the replica workflow for ordinary models only. No fallback follows a sent write. || @msel|@yes|@dry || --wait-timeout --timeout ;; dest=wait_timeout t=float def=600.0 ;; Bounded readiness observation after submission; timeout does not undo restart. || --wait-interval ;; t=float def=5.0 ;; Polling interval while waiting. || @prog || @out --result-file ;; --output-file ;; result_file ;; Save a private restart receipt; never overwrite."
-_T5 = "+ restore-plan ;; Generate a restoration plan; no remote write or inference. ;; handle_restore || --snapshot-file -f ;; dest=snapshot req=1 ;; Private 0600 configuration snapshot JSON file. || --plan-ttl ;; t=int def=900 ;; Plan lifetime in seconds (1 to 3600). || @out --save-to ;; --output-file ;; save_to ;; Private restoration plan path; omitted writes a timestamped file under the state directory. || + restore-verify ;; Verify a restore receipt with fresh observations and one restricted inference request; never apply a plan. ;; handle_restore_verify || @evid || @out --result-file ;; --output-file ;; result_file ;; Reserve a private JSON verification receipt; preserve failures too. || --rollout-file ;; ;; Completed rollout required for engine/replica changes; no-op and provenance-only changes use fresh current-runtime evidence. || --wait-timeout ;; t=float def=300.0 || --wait-interval ;; t=float def=2.0 || --smoke-timeout ;; t=float def=30.0 || --smoke-max-tokens ;; t=int def=32 || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0|@prog || + scale ;; Update the desired replica count. ;; handle_scale || @msel|@yes|@dry || --replicas ;; req=1 t=int || + smoke ;; Run one bounded inference request against a ready route. ;; handle_smoke || @route || --prompt ;; def=Reply~with~OK. || --max-tokens ;; t=int def=32 || --timeout ;; t=float def=30.0 || --max-response-bytes ;; t=pint ;; Per-response byte budget, also applied to each SSE line; omission keeps the default limits. || --stream ;; act=bool || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0"
-_T6 = "+ snapshot ;; Create a private configuration snapshot or inspect a saved one. ;; ;; req=N ;; sub=snapshot_action:1 || ++ create ;; Observe a deployment and save a private snapshot; no remote write. ;; handle_snapshot_create || @route 0 || --model-id --id ;; dest=model_id t=pid || @out --save-to ;; --output-file ;; save_to ;; Private snapshot path. Omit for a timestamped file under the state directory. || --benchmark-result ;; ;; Optional local benchmark file reference; association is checked before tuning. || ++ show ;; Validate and inspect an existing local snapshot without connecting. ;; handle_snapshot_show ;; req=0 || @mx! || snapshot_file ;; nargs=? def=SUP ;; Private snapshot file path; -f/--snapshot-file accepts the same value. || --snapshot-file -f ;; dest=snapshot_file ;; Private 0600 configuration snapshot JSON file. || @mx0 || + status ;; Show model status. ;; handle_status || @msel || + stop ;; Scale a model to zero replicas. ;; handle_stop || @msel|@yes|@dry || + wait ;; Wait for an existing model route to become ready. ;; handle_wait || @msel || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 || --wait-interval ;; t=float def=2.0 || @prog"
+_T3 = "+ files ;; List GPUStack model-file records for local_path selection. ;; handle_files || --ready-only ;; act=bool ;; Show only files reported ready by GPUStack. || --search ;; ;; Server-side search filter over model-file records. || --worker-id ;; t=pid ;; Server-side filter for files recorded on one Worker. || --limit ;; t=int ;; Maximum number of model-file records to return in list output (default: 200). || --sort-by ;; ;; Comma-separated sort fields with optional leading '-' (e.g. source, -created_at). || @watch|@rt || + inspect ;; Read optional source metadata, not deployment compatibility. ;; handle_inspect ;; req=inspect_requires_settings || @mx! || --candidate-id || --local-path || @mx0 || --include-source-response ;; act=bool ;; Include the complete redacted Hugging Face or ModelScope response. || --probe-remote ;; act=bool ;; Read /v2/model-files to check server and Worker path evidence. || @rt || + list ;; List deployed models. ;; handle_list || --search || --state ;; ch=ready,not_ready,stopped ;; Filter by model readiness: ready, not_ready, or stopped. || --cluster-id ;; t=int || --backend || --categories ;; act=app ;; Filter by model category; repeatable. || --limit ;; t=int || --sort-by || @watch|@rt || + logs ;; Fetch model instance logs. ;; handle_logs || @msel || --instance-id ;; t=int || --worker-id ;; t=int || --container || --source ;; ;; Exact log source ID from log-options for distributed or multi-component logs. || @out --download-to ;; --output-file --save-to ;; download_to ;; Save the full current log stream or archive (.log or .zip) to a new private file. || --tail ;; t=int ;; Lines from the end of the log (defaults to 200 without --offset); -1 reads the whole log. || --offset ;; t=int || --limit ;; t=int ;; Maximum lines to return with --offset (1..10000, default 1000). || --previous ;; act=bool || --grep ;; ;; Keep only lines matching this regular expression. Filtering runs on the fetched sample and sends no extra request. || --grep-context ;; t=int def=0 ;; Include N lines before and after each match; requires --grep. || --follow -f ;; act=bool ;; Follow one fixed instance; emits NDJSON under --output json/jsonl or text under --pretty. || @rt"
+_T4 = "+ my-models ;; List model routes accessible to the current caller or inspect one by ID. ;; handle_my_models ;; desc=List accessible model routes from /v2/my-models or read one route from /v2/my-models/{id}. Read-only GET query. || --state ;; ch=ready,not_ready,stopped ;; Filter accessible routes by readiness: ready, not_ready, or stopped. || --search ;; ;; Server search filter over accessible route names. || --categories ;; act=app ;; Filter accessible routes by category; repeatable. || --id ;; dest=route_id t=pid ;; Exact accessible route ID; cannot combine with --state, --search, --categories, --sort-by, or --watch. || --sort-by ;; ;; Comma-separated sort fields with optional leading '-' (e.g. name, -created_at). || @watch|@rt || + pd-modes ;; List PD disaggregation recipes or resolve a recipe for a deployment. ;; handle_pd_modes ;; desc=List built-in PD disaggregation recipes from /v2/pd-modes or resolve eligibility with --resolve via /v2/pd-modes/resolve. Read-only GET query. || --search ;; ;; Server search filter over built-in PD modes; cannot combine with --resolve. || --resolve ;; act=bool || --cluster-id ;; t=pid ;; Exact positive cluster ID for accelerator discovery; requires --resolve. || --backend ;; ;; Inference backend name (for example vllm or sglang); requires --resolve. || --vendor ;; ;; Explicit accelerator vendor filter (for example nvidia or ascend); requires --resolve. || @rt || + resolve ;; Resolve read-only model candidates. ;; handle_resolve ;; req=_resolve_req || query || --sources ;; ;; Comma-separated sources to inspect. Supported values: catalog,huggingface,modelscope. || @rt || + restart ;; Restart a model and verify its replacement readiness. ;; handle_restart ;; desc=Use the native Server restart when its POST is declared by OpenAPI. Submit once and verify that old instances were replaced and the route is ready; role groups also require matching generation digests. A response reporting no instances is a no-op, not a restart. Older Server schemas retain the replica workflow for ordinary models only. No fallback follows a sent write. || @msel|@yes|@dry || --wait-timeout --timeout ;; dest=wait_timeout t=float def=600.0 ;; Bounded readiness observation after submission; timeout does not undo restart. || --wait-interval ;; t=float def=5.0 ;; Polling interval while waiting. || @prog || @out --result-file ;; --output-file ;; result_file ;; Save a private restart receipt; never overwrite."
+_T5 = "+ restore-plan ;; Generate a restoration plan; no remote write or inference. ;; handle_restore || --snapshot-file -f ;; dest=snapshot req=1 ;; Private 0600 configuration snapshot JSON file. || --plan-ttl ;; t=int def=900 ;; Plan lifetime in seconds (1 to 86400). || @out --save-to ;; --output-file ;; save_to ;; Private restoration plan path; omitted writes a timestamped file under the state directory. || @rt || + restore-verify ;; Verify a restore receipt with fresh observations and one restricted inference request; never apply a plan. ;; handle_restore_verify || @evid || @out --result-file ;; --output-file ;; result_file ;; Reserve a private JSON verification receipt; preserve failures too. || --rollout-file ;; ;; Completed rollout required for engine/replica changes; no-op and provenance-only changes use fresh current-runtime evidence. || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 || --wait-interval ;; t=float def=2.0 || --smoke-timeout ;; t=float def=30.0 || --smoke-max-tokens ;; t=int def=32 || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0|@prog || + scale ;; Update the desired replica count. ;; handle_scale || @msel|@yes|@dry || --replicas ;; req=1 t=int || @grp Wait for convergence || --wait ;; act=bool || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 || --wait-interval ;; t=float def=2.0 || @end || @prog || + smoke ;; Run one bounded inference request against a ready route. ;; handle_smoke || @route || --prompt ;; def=Reply~with~OK. || --max-tokens ;; t=int def=32 || --timeout ;; t=float def=30.0 || --max-response-bytes ;; t=pint ;; Per-response byte budget, also applied to each SSE line; omission keeps the default limits. || --stream ;; act=bool || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0"
+_T6 = "+ snapshot ;; Create a private configuration snapshot or inspect a saved one. ;; ;; req=N ;; sub=snapshot_action:1 || ++ create ;; Observe a deployment and save a private snapshot; no remote write. ;; handle_snapshot_create || @route 0 || --model-id --id ;; dest=model_id t=pid || @out --save-to ;; --output-file ;; save_to ;; Private snapshot path. Omit for a timestamped file under the state directory. || --benchmark-result ;; ;; Optional local benchmark file reference; association is checked before tuning. || @rt || ++ show ;; Validate and inspect an existing local snapshot without connecting. ;; handle_snapshot_show ;; req=0 || @mx! || snapshot_file ;; nargs=? def=SUP ;; Private snapshot file path; -f/--snapshot-file accepts the same value. || --snapshot-file -f ;; dest=snapshot_file ;; Private 0600 configuration snapshot JSON file. || @mx0 || + status ;; Show model status. ;; handle_status || @msel || @rt || + stop ;; Scale a model to zero replicas. ;; handle_stop || @msel|@yes|@dry || @grp Wait for shutdown || --wait ;; act=bool || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 || --wait-interval ;; t=float def=2.0 || @end || @prog || + wait ;; Wait for an existing model route to become ready. ;; handle_wait || @msel || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 || --wait-interval ;; t=float def=2.0 || @prog"
 _TREE = " || ".join((_T1, _T2, _T3, _T4, _T5, _T6))
 
-_U1 = "@grp Metadata and access || @grp Model source || @grp Replicas and placement || @grp Runtime settings ;; Success verifies saved settings; instance replacement and runtime verification are separate operations. || @mx || --backend-parameters-json ;; def=SUP ;; Replace backend parameters with a JSON string array or null. || --backend-parameter ;; dest=backend_parameters act=app def=SUP ;; Replace backend parameters with one value. Repeat this option for multiple values; use --backend-parameter=--flag for values that start with '--'. || @mx0"
-_U2 = "@grp Metadata and access || --new-name ;; dest=update_name def=SUP || --description ;; def=SUP || --categories-json ;; def=SUP ;; Replace categories with a JSON list or null. || --meta-json ;; def=SUP ;; Replace meta with a JSON object or null. || --generic-proxy ;; def=SUP || --native-anthropic-api ;; def=SUP || --access-policy ;; def=SUP || @grp Model source || --source ;; def=SUP || --huggingface-repo-id ;; def=SUP || --huggingface-filename ;; def=SUP || --model-scope-model-id ;; def=SUP || --model-scope-file-path ;; def=SUP || --local-path ;; def=SUP || @grp Replicas and placement || --replicas ;; def=SUP || --cluster-id ;; def=SUP || --placement-strategy ;; def=SUP ;; Placement strategy: binpack or spread. Omission preserves the existing value. || --distributed-across-workers --distributed-inference-across-workers ;; dest=distributed_inference_across_workers def=SUP ;; Distribute inference across Workers: true, false, or null to clear. New deployments also accept auto. || --worker-selector-json ;; def=SUP ;; Replace worker_selector with a JSON object or null. || --gpu-selector-json ;; def=SUP ;; Replace gpu_selector with a JSON object or null. || --gpu-type-selector-json ;; def=SUP ;; Replace gpu_type_selector with a JSON object or null. || --distributable ;; def=SUP || --scaling-schedule-json ;; def=SUP ;; Replace scaling_schedule with a JSON object or null. || @grp Runtime settings || --cpu-offloading ;; def=SUP || --backend ;; def=SUP || --backend-version ;; def=SUP || --env-json ;; def=SUP ;; Replace env with a JSON object or null. || --image-name ;; def=SUP || --run-command ;; def=SUP || --restart-on-error ;; def=SUP || --extended-kv-cache-json ;; def=SUP ;; Replace extended_kv_cache with a JSON object or null. || --speculative-config-json ;; def=SUP ;; Replace speculative_config with a JSON object or null. || --revision-history-limit ;; def=SUP || --lora-list-json ;; def=SUP ;; Replace lora_list with a JSON list or null."
+_U1 = "@grp Metadata and access || @grp Model source || @grp Replicas and placement || @grp Runtime settings ;; Success verifies saved settings; instance replacement and runtime verification are separate operations. || @mx || --backend-parameters-json ;; def=SUP ;; Replace backend parameters with a JSON string array or null. || --backend-parameter ;; dest=backend_parameters act=app def=SUP ;; Replace backend parameters with one value. Repeat this option for multiple values; use --backend-parameter=--flag for values that start with '--'. || @mx0 || --set-backend-parameter ;; dest=set_backend_parameters act=app def=SUP mv=ENTRY ;; Add or replace one backend parameter while preserving others; repeat for multiple entries and use --set-backend-parameter=--flag for values starting with '--'. || --remove-backend-parameter ;; dest=remove_backend_parameters act=app def=SUP mv=FLAG ;; Remove one backend parameter by flag name ('--flag') or exact entry ('--flag=VALUE'); repeat for multiple removals and use --remove-backend-parameter=--flag."
+_U2 = "@grp Metadata and access || --new-name ;; dest=update_name def=SUP || --description ;; def=SUP || --categories-json ;; def=SUP ;; Replace categories with a JSON list or null. || --meta-json ;; def=SUP ;; Replace meta with a JSON object or null. || --generic-proxy ;; def=SUP || --native-anthropic-api ;; def=SUP || --access-policy ;; def=SUP || @grp Model source || --source ;; def=SUP || --huggingface-repo-id ;; def=SUP || --huggingface-filename ;; def=SUP || --model-scope-model-id ;; def=SUP || --model-scope-file-path ;; def=SUP || --local-path ;; def=SUP || @grp Replicas and placement || --replicas ;; def=SUP || --cluster-id ;; def=SUP || --placement-strategy ;; def=SUP ;; Placement strategy: binpack or spread. Omission preserves the existing value. || --distributed-across-workers --distributed-inference-across-workers ;; dest=distributed_inference_across_workers def=SUP ;; Distribute inference across Workers: true, false, or null to clear. New deployments also accept auto. || --worker-selector-json ;; def=SUP ;; Replace worker_selector with a JSON object or null. || --gpu-selector-json ;; def=SUP ;; Replace gpu_selector with a JSON object or null. || --gpu-type-selector-json ;; def=SUP ;; Replace gpu_type_selector with a JSON object or null. || --distributable ;; def=SUP || --scaling-schedule-json ;; def=SUP ;; Replace scaling_schedule with a JSON object or null. || @grp Runtime settings || --cpu-offloading ;; def=SUP || --backend ;; def=SUP || --backend-version ;; def=SUP || --env-json ;; def=SUP ;; Replace env with a JSON object or null. || --set-env ;; dest=set_env act=app def=SUP mv=KEY=VALUE ;; Set one environment variable as KEY=VALUE while preserving others; repeat for multiple keys. || --unset-env ;; dest=unset_env act=app def=SUP mv=KEY ;; Remove one environment variable by KEY while preserving others; repeat for multiple keys. || --image-name ;; def=SUP || --run-command ;; def=SUP || --restart-on-error ;; def=SUP || --extended-kv-cache-json ;; def=SUP ;; Replace extended_kv_cache with a JSON object or null. || --speculative-config-json ;; def=SUP ;; Replace speculative_config with a JSON object or null. || --revision-history-limit ;; def=SUP || --lora-list-json ;; def=SUP ;; Replace lora_list with a JSON list or null."
 _U3 = "@grp Patch input ;; Use a sparse JSON object for multiple fields; omission preserves a field and explicit null clears a nullable field. || @mx || --patch-json ;; def=SUP ;; Apply a sparse JSON object patch for fields supported by GPUStack. || --patch-file -f ;; def=SUP ;; Apply a sparse JSON or YAML object patch read from PATH, or '-' for stdin. || @mx0"
 _UM_OPTS = " || ".join((_U1, _U2, _U3))
 _UPD_TAIL = "@grp Wait for readiness ;; Optional readiness polling after saving; settings requiring restart still need models restart. || --wait ;; act=bool || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 || --wait-interval ;; t=float def=2.0 || @end || @prog"
@@ -118,6 +119,9 @@ def validate_snapshot_create_arguments(a: Namespace) -> None:
 
 
 def validate_benchmark_arguments(a: Namespace) -> None:
+    if a.prompts_file == "-" and a.api_key_stdin:
+        m = "Cannot read both --prompts-file '-' and --api-key-stdin from standard input."
+        _h.fail("A", m, "conflicting_stdin_inputs")
     ev = a.snapshot_file or a.runtime_plan_file or a.runtime_receipt_file
     ar, ro = a.apply_result_file, a.rollout_file
     c = [a.allow_sample_failures and not ev, a.runtime_receipt_file and ar]
@@ -163,7 +167,7 @@ def handle_list(a: Namespace, ctx: Any) -> dict | None:
     rsb, af = getattr(a, "sort_by", None), mo.MODEL_SORTABLE_FIELDS
     sb = _ci.validate_sort_by(rsb, allowed_fields=af, resource_label="models")
     c, kw = _h.client_of(ctx), _h.pick(a, "search state cluster_id backend categories")
-    kw |= {"limit": getattr(a, "limit", 200), "sort_by": sb}
+    kw |= {"limit": getattr(a, "limit", None), "sort_by": sb}
     if wt:
         return _h.watch(a, ctx, c, mo.watch_models, kw)
     res, w = mo.list_deployed_models(c, **kw)
@@ -217,7 +221,11 @@ def handle_logs(a: Namespace, ctx: Any) -> dict | None:
             m = "Log download destination path is required."
             _h.fail("V", m, "invalid_download_path")
         fn = _sym("download_model_logs", "models.model_logs")
-        dkw = kw | _h.pick(a, "grep grep_context follow") | {"download_to": dl}
+        dkw = (
+            kw
+            | _h.pick(a, "grep grep_context follow offset limit tail")
+            | {"download_to": dl}
+        )
         res, w = fn(c, **dkw)
         dl_path = res["download"]["saved_to"]
     elif a.follow:
@@ -251,12 +259,22 @@ def handle_logs(a: Namespace, ctx: Any) -> dict | None:
     return _h.ok(m, res, w)
 
 
-def _wait_ready(a: Namespace, ctx: Any, c: Any, model: dict, route: Any) -> tuple:
+def _wait_ready(
+    a: Namespace,
+    ctx: Any,
+    c: Any,
+    model: dict,
+    route: Any,
+    *,
+    timeout_seconds: float | None = None,
+) -> tuple:
     wf = _sym("wait_for_existing_model_readiness", "deploy.deployment_readiness")
     rm = _h.imp("resources.route_management")
     erid = rm.resolve_route_identity(c, route)[0]["id"] if route else None
     with _wp(a, ctx, "wait") as prog:
         kw = _h.pick(a, "wait_timeout:timeout_seconds wait_interval:interval_seconds")
+        if timeout_seconds is not None:
+            kw["timeout_seconds"] = timeout_seconds
         kw |= {"initial_model": model, "default_route_name": route}
         kw |= {"expected_route_id": erid, "progress_callback": prog}
         return wf(c, **kw)
@@ -289,13 +307,15 @@ def handle_wait(a: Namespace, ctx: Any) -> dict:
     return _h.ok(f"Model {nm} is ready.", res, [*sw, *ww])
 
 
-def _key(a: Namespace) -> tuple[str, str]:
+def _key(a: Namespace, ctx: Any = None) -> tuple[str, str]:
     fn = _sym("load_inference_key", "inference.inference_smoke")
-    return fn(use_stdin=a.api_key_stdin, key_file=a.api_key_file)
+    st = getattr(ctx, "settings", None)
+    pkf = getattr(st, "gpustack_inference_api_key_file", None)
+    return fn(use_stdin=a.api_key_stdin, key_file=a.api_key_file, profile_key_file=pkf)
 
 
 def handle_smoke(a: Namespace, ctx: Any) -> dict:
-    key, ksrc = _key(a)
+    key, ksrc = _key(a, ctx)
     fs = "prompt max_tokens stream max_response_bytes timeout:timeout_seconds"
     kw = _h.pick(a, fs) | {"management_base_url": _h.url_of(ctx), "api_key": key}
     kw["route_name"] = a.route
@@ -370,7 +390,7 @@ def _run_benchmark_command(a: Namespace, ctx: Any) -> dict:
         fn = _sym("run_benchmark", "inference.benchmark")
         xkw = {"route_name": a.route, "stop_event": threading.Event()}
     prompts, dig = _h.imp("inference.benchmark").load_prompts_file(a.prompts_file)
-    key, ksrc = _key(a)
+    key, ksrc = _key(a, ctx)
     with _wp(a, ctx, "benchmark") as prog:
         fs = "iterations concurrency warmup max_tokens max_response_bytes timeout:timeout_seconds max_duration:max_duration_seconds"
         kw = _h.pick(a, fs) | {"management_base_url": url, "api_key": key}
@@ -426,14 +446,36 @@ def _build_mm(row: str) -> Any:
     nm, fn, rk, dw, om = row.split("|")
 
     def _hnd(a: Namespace, ctx: Any) -> dict:
-        ex = {"replicas": a.replicas} if nm == "scale" else {}
+        ex: dict[str, Any] = {"replicas": a.replicas} if nm == "scale" else {}
         dry = bool(getattr(a, "dry_run", False))
+        wait_req = nm in {"scale", "stop"} and bool(getattr(a, "wait", False))
+        if dry and wait_req:
+            m_dw = "--dry-run cannot be combined with --wait; no write is submitted."
+            det_dw = {"request_outcome": "not_sent"}
+            _h.fail("A", m_dw, "dry_run_conflicts_with_wait", details=det_dw)
+        if wait_req:
+            _wait_guard(a)
         f = getattr(_h.imp("models.model_management"), fn)
-        res, w = f(_h.client_of(ctx), selector=_selector(a), dry_run=dry, **ex)
+        if wait_req:
+            with _wp(a, ctx, nm) as prog:
+                ex |= {
+                    "wait": True,
+                    "wait_timeout_seconds": a.wait_timeout,
+                    "wait_interval_seconds": a.wait_interval,
+                    "progress_callback": prog,
+                }
+                res, w = f(_h.client_of(ctx), selector=_selector(a), dry_run=dry, **ex)
+        else:
+            res, w = f(_h.client_of(ctx), selector=_selector(a), dry_run=dry, **ex)
         sn, rp = _h.scr(res[rk]["name"]), str(res[rk].get("replicas", ""))
         sm = _h.scr(res.get("summary")) if nm == "delete" else ""
         m = _h.dry_msg(dw) if dry else sm or om
-        if dry or not sm:
+        if wait_req:
+            if nm == "stop" or (nm == "scale" and a.replicas == 0):
+                m = f"Stopped model {sn} and observed all instances stopped."
+            else:
+                m = f"Scaled model {sn} to replicas={rp} and observed readiness."
+        elif dry or not sm:
             m = m.replace("{nm}", sn).replace("{rp}", rp)
         return _h.ok(m, res, w)
 
@@ -475,28 +517,84 @@ def handle_update(a: Namespace, ctx: Any) -> dict:
     desc, mn = _h.scr(raw_d), _h.scr(res["model_after"]["name"])
     if dry:
         return _h.ok(_h.dry_msg(f"model {mn}"), res, w)
+    if res.get("phase") == "no_changes":
+        m = f"No changes required for model {mn} ({desc})."
+        if wait_req:
+            m = f"No changes required for model {mn} ({desc}); observed readiness."
+        return _h.ok(m, res, w)
     m = f"Updated model {mn} ({desc})."
     if wait_req:
         m = f"Updated model {mn} ({desc}) and observed readiness; runtime activation is not verified."
     return _h.ok(m, res, w)
 
 
+def _wait_read_timeout(mid: int, timeout_seconds: float) -> _e.WaitTimeoutError:
+    det = {
+        "reason": "readiness_read_timeout",
+        "phase": "preflight",
+        "model_id": mid,
+        "complete": False,
+        "wait_timeout_seconds": timeout_seconds,
+        "suggested_commands": [f"gpustackctl models wait --id {mid}"],
+    }
+    msg = "Timed out reading the model before readiness observation; the deployment was not cancelled."
+    return _e.WaitTimeoutError(msg, details=det)
+
+
+def _refresh_wait_model(
+    c: Any, model: Any, timeout_seconds: float
+) -> tuple[Any, float | None]:
+    if (
+        isinstance(model, Mapping)
+        and "roles" in model
+        and "state" in model
+        and (not model["roles"] or "role_status" in model)
+    ):
+        return model, None
+    mo = _h.imp("models.model_observation")
+    mid = mo.required_int(model, "id", "model")
+    rd = _h.imp("core.read_deadline")
+    dr = _h.imp("deploy.deployment_readiness")
+    ad = _h.imp("clients.gpustack_adapter").adapt_client(c)
+    st = monotonic()
+    budget = timeout_seconds or dr.SINGLE_OBSERVATION_TIMEOUT_SECONDS
+    try:
+        raw = rd.bounded_read(
+            budget, lambda: ad.get_item_json("models", mid, resource_name="model")
+        )
+    except rd.ReadDeadlineExpired:
+        raise _wait_read_timeout(mid, timeout_seconds) from None
+    if timeout_seconds <= 0:
+        return raw, None
+    rem = timeout_seconds - (monotonic() - st)
+    if rem <= 0:
+        raise _wait_read_timeout(mid, timeout_seconds)
+    return raw, rem
+
+
 def _wait_for_updated_model(a, ctx, c, sel, res, w) -> tuple[dict, list]:
     ar = res["model_after"].get("replicas")
-    ok_w = {"request_outcome": "succeeded", "write_performed": True}
+    written = res.get("phase") != "no_changes"
+    outcome = res.get("request_outcome") or ("succeeded" if written else "not_sent")
+    ok_w = {"request_outcome": outcome, "write_performed": written}
     if not isinstance(ar, int) or isinstance(ar, bool) or ar <= 0:
         d = ok_w | {"reason": "wait_requires_positive_replicas"}
         m = "Cannot wait for readiness when desired replicas is 0."
         _wait_err(_e.ValidationError, m, d, res, w)
     try:
-        return _wait_ready(a, ctx, c, res["model_after"], sel.route)
+        wait_model, rem_to = _refresh_wait_model(c, res["model_after"], a.wait_timeout)
+        return _wait_ready(a, ctx, c, wait_model, sel.route, timeout_seconds=rem_to)
     except KeyboardInterrupt as exc:
         mid = res["model_after"].get("id")
         det = ok_w | {"reason": "wait_interrupted", "phase": "readiness"}
         if mid is not None:
             cmds = [f"gpustackctl models {s} --id {mid}" for s in ("status", "wait")]
             det |= {"model_id": mid, "suggested_commands": cmds}
-        m = "Model update succeeded, but readiness wait was interrupted."
+        m = (
+            "Model update succeeded, but readiness wait was interrupted."
+            if written
+            else "No model update was written, and readiness wait was interrupted."
+        )
         wres = {**res, "wait": {"requested": True, "ready": False}}
         _wait_err(_e.UserActionRequiredError, m, det, wres, w, exc)
     except _e.CLIError as exc:
@@ -650,7 +748,11 @@ def handle_files(a: Namespace, ctx: Any) -> dict | None:
     if recs:
         rd = _h.imp("core.read_deadline")
         try:
-            ms, w = rd.bounded_read(5.0, lambda: mm.list_deployed_models(c))
+            ms, w = (
+                mm.list_deployed_models(c)
+                if rd.is_deadline_active()
+                else rd.bounded_read(5.0, lambda: mm.list_deployed_models(c))
+            )
             vmods = ms["models"]
         except (_e.CLIError, rd.ReadDeadlineExpired):
             wm = "Could not load deployed models; file references are unknown."
@@ -717,7 +819,9 @@ def handle_restore(a: Namespace, ctx: Any) -> dict:
     plan, w = dc.build_restore_plan(_h.client_of(ctx), **kw)
     sp = dc.save_change_plan(plan, _h.state_path(a.save_to, "plans", "restore-plan"))
     cmds = [f"gpustackctl deploy apply -f {shlex.quote(sp)} --confirm"]
-    rm = {} if plan.get("status") == "blocked" else {"suggested_commands": cmds}
+    rm: dict[str, Any] = {"plan_file": sp}
+    if plan.get("status") != "blocked":
+        rm["suggested_commands"] = cmds
     m = f"Generated restoration plan {plan['plan_id']}; no remote write was performed."
     return _h.ok(m, {"plan": plan, "remote_write": False, "plan_file": sp}, w, meta=rm)
 
@@ -728,6 +832,12 @@ def handle_restore_verify(a: Namespace, ctx: Any) -> dict:
     wp = _sym("WaitProgress", "models.model_observation")
     im = "Restoration verification was interrupted; no deployment write was performed."
     m = "Restoration verified: persisted configuration, replacement instances, explicit vLLM parameters and inference match."
-    kw = {"lp": lp, "vf": vf, "wp": wp, "key": lambda: _key(a)[0], "lbl": "restore"}
+    kw = {
+        "lp": lp,
+        "vf": vf,
+        "wp": wp,
+        "key": lambda: _key(a, ctx)[0],
+        "lbl": "restore",
+    }
     irq = ("restore_verification_interrupted", im)
     return _h.run_verify(a, ctx, **kw, irq=irq, ok_msg=m)

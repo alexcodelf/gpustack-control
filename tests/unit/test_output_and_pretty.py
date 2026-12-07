@@ -324,3 +324,350 @@ def test_rendering_packed_table_invariants() -> None:
     assert rendering._UB == ("bytes", "KiB", "MiB", "GiB")
     assert rendering._US == ("B", "KiB", "MiB", "GiB", "TiB")
     assert rendering.format_bytes(True) is None
+
+
+def test_wave2_jq_nested_fanout_followup_ids_and_stream_reason() -> None:
+    nested = {"ok": True, "data": {"items": [{"instances": [{"id": 10}, {"id": 20}]}]}}
+    assert projection.project_response(
+        nested, path=".data.items[].instances[] | .id"
+    ) == [
+        10,
+        20,
+    ]
+    with _BAD(errors.ValidationError) as exc_obj:
+        projection.project_response(nested, path=".data | {a: .items}")
+    assert "Object-literal construction" in exc_obj.value.message
+
+    fu_pl = {
+        "data": {
+            "selected_instance": {"id": 359, "worker_id": 3},
+            "download": {"saved_to": "/tmp/a.log"},
+            "suggested_commands": ["gpustackctl --compact models status --id 138"],
+        }
+    }
+    fu = follow_up.attach_follow_up(fu_pl)["meta"]["follow_up"]
+    assert fu["target"]["instance_id"] == 359 and fu["target"]["worker_id"] == 3
+    assert any(a["kind"] == "download" for a in fu["artifacts"])
+    assert any("--compact" in a["command"] for a in fu["actions"])
+
+    es_j = StringIO()
+    stream = envelope.EventStream(es_j, jsonl=True)
+    stream.error(errors.ValidationError("bad", details={"reason": "my_detail_reason"}))
+    assert '"reason": "my_detail_reason"' in es_j.getvalue().splitlines()[-1]
+
+
+def test_pretty_renderers_access_dry_run_projected_keys_and_config_list() -> None:
+    dry_acc = {
+        "ok": True,
+        "summary": None,
+        "data": {
+            "operation": "access create",
+            "dry_run": True,
+            "request_outcome": "not_sent",
+            "access_url": "https://gpu.example/v1",
+            "save_key_to": "/tmp/inf.key",
+            "route": {
+                "id": 7,
+                "name": "demo",
+                "effective_name": "demo",
+                "bound_models": [{"id": 10, "name": "demo"}],
+            },
+            "planned_request": {
+                "method": "POST",
+                "path": "/v2/api-keys",
+                "payload": {
+                    "name": "gpustack-route-demo-123",
+                    "scope": ["inference"],
+                    "allowed_model_names": ["demo"],
+                    "expires_in": 3600,
+                },
+            },
+        },
+        "warnings": [],
+        "meta": {"command": "gpustackctl access create"},
+    }
+    b_acc = StringIO()
+    envelope.print_pretty(dry_acc, stream=b_acc)
+    out_acc = b_acc.getvalue()
+    assert "[DRY RUN]" in out_acc
+    assert "Preview:" in out_acc
+    assert "path: /v2/api-keys" in out_acc
+    assert "save_key_to: /tmp/inf.key" in out_acc
+    assert "api_key: not included" not in out_acc
+
+    b_cs = StringIO()
+    pretty.print_change_summary_fields(
+        b_cs,
+        [
+            {
+                "field": "env",
+                "changed": True,
+                "values_projected": True,
+                "removed_keys": ["OPENAI_API_KEY"],
+                "added_keys": ["NEW_KEY"],
+                "changed_keys": ["ROTATED_KEY"],
+            }
+        ],
+    )
+    out_cs = b_cs.getvalue()
+    assert "changed (full values hidden, 1 removed, 1 added, 1 updated)" in out_cs
+    assert "removed: OPENAI_API_KEY" in out_cs
+    assert "added: NEW_KEY (value hidden)" in out_cs
+    assert "updated: ROTATED_KEY (value hidden)" in out_cs
+
+    cfg_lst = {
+        "ok": True,
+        "summary": None,
+        "data": {
+            "config_exists": True,
+            "config_file": "/c.toml",
+            "default_profile": "dev",
+            "profiles": [
+                {
+                    "name": "dev",
+                    "default": True,
+                    "url": "https://gpu.example",
+                    "api_key_set": True,
+                    "inference_api_key_file": "/private/inf.key",
+                }
+            ],
+        },
+        "warnings": [],
+        "meta": {"command": "gpustackctl config list"},
+    }
+    b_cfg = StringIO()
+    envelope.print_pretty(cfg_lst, stream=b_cfg)
+    out_cfg = b_cfg.getvalue()
+    assert "INFERENCE_KEY_FILE" in out_cfg
+    assert "/private/inf.key" in out_cfg
+
+
+def test_wait_timeout_pretty_and_readiness_diagnostics() -> None:
+    import httpx
+
+    from gpustack_ctl.deploy import deployment_readiness as dr
+    from gpustack_ctl.models import model_observation as mo
+    from tests.unit import fakes as _f
+
+    # 1. _print_wait_timeout renders logs on stalled starting/initializing/downloading and scrubbed state_message
+    for st in ("starting", "initializing", "downloading"):
+        wt_stalled = {
+            "ok": False,
+            "meta": {"command": "gpustackctl models wait"},
+            "errors": [
+                {
+                    "code": "wait_timeout",
+                    "message": "Timed out",
+                    "details": {
+                        "model": {
+                            "id": 10,
+                            "name": "demo",
+                            "backend": "vllm",
+                            "ready_replicas": 0,
+                            "replicas": 1,
+                        },
+                        "route": {
+                            "name": "demo",
+                            "ready_target_count": 0,
+                            "target_count": 1,
+                        },
+                        "wait": {
+                            "attempts": 2,
+                            "timeout_seconds": 30,
+                            "model_ready": False,
+                            "route_ready": False,
+                        },
+                        "diagnostics": {
+                            "status": "available",
+                            "selected_instance": {
+                                "id": 20,
+                                "name": "i1",
+                                "state": st,
+                                "state_message": "token=secret_123 Waiting for weights",
+                                "worker_name": "w1",
+                                "restart_count": 1,
+                            },
+                            "logs": {"text": "Loading model shard 1/4\n"},
+                            "previous_logs": {
+                                "text": "RuntimeError: CUDA out of memory\n"
+                            },
+                            "analysis": {
+                                "status": "matched",
+                                "probable_causes": [
+                                    {"code": "insufficient_vram", "confidence": "high"}
+                                ],
+                                "suggested_actions": ["reduce max-model-len"],
+                            },
+                        },
+                    },
+                }
+            ],
+        }
+        buf = StringIO()
+        envelope.emit(wt_stalled, pretty=True, stream=buf)
+        txt = buf.getvalue()
+        assert "Recent logs (instance 20):" in txt, st
+        assert "Loading model shard 1/4" in txt, st
+        assert "Previous logs (instance 20):" in txt, st
+        assert "CUDA out of memory" in txt, st
+        assert "state_message" in txt and "Waiting for weights" in txt
+        assert "secret_123" not in txt
+
+    # When current logs returned 404 (no text) and previous_logs recovered, _print_wait_timeout renders previous_logs tail
+    wt_prev_only = {
+        "ok": False,
+        "meta": {"command": "gpustackctl models wait"},
+        "errors": [
+            {
+                "code": "wait_timeout",
+                "message": "Timed out",
+                "details": {
+                    "model": {
+                        "id": 10,
+                        "name": "demo",
+                        "backend": "vllm",
+                        "ready_replicas": 0,
+                        "replicas": 1,
+                    },
+                    "route": {
+                        "name": "demo",
+                        "ready_target_count": 0,
+                        "target_count": 1,
+                    },
+                    "wait": {
+                        "attempts": 1,
+                        "timeout_seconds": 10,
+                        "model_ready": False,
+                        "route_ready": False,
+                    },
+                    "diagnostics": {
+                        "status": "available",
+                        "selected_instance": {
+                            "id": 20,
+                            "name": "i1",
+                            "state": "starting",
+                            "restart_count": 1,
+                        },
+                        "logs": {
+                            "status": "unavailable",
+                            "reason": {"code": "remote_not_found"},
+                        },
+                        "previous_logs": {"text": "RuntimeError: NPU out of memory\n"},
+                    },
+                },
+            }
+        ],
+    }
+    buf_prev = StringIO()
+    envelope.emit(wt_prev_only, pretty=True, stream=buf_prev)
+    assert "NPU out of memory" in buf_prev.getvalue()
+
+    # 2. WaitProgress._instance_line shows worker_name/worker_id and scrubbed short state_message
+    ln_w_name = mo._instance_line(
+        {
+            "id": 20,
+            "state": "error",
+            "worker_name": "gpu-node-a",
+            "worker_id": 11,
+            "restart_count": 2,
+            "state_message": "token=abc123\n" + ("x" * 120),
+        }
+    )
+    assert "restarts=2, worker=gpu-node-a" in ln_w_name
+    assert "abc123" not in ln_w_name
+    assert ln_w_name.endswith("...")
+    ln_w_id = mo._instance_line({"id": 21, "state": "starting", "worker_id": 12})
+    assert "instance 21: starting (worker=12)" in ln_w_id
+
+    # 3. build_wait_progress_entry aggregates min numeric download_progress from instances when model-level is None
+    mdl_no_dl = {
+        "id": 10,
+        "name": "demo",
+        "cluster_id": 1,
+        "replicas": 2,
+        "ready_replicas": 0,
+        "state": "starting",
+    }
+    ins_dl = [
+        {"id": 20, "state": "starting", "download_progress": 100.0},
+        {"id": 21, "state": "downloading", "download_progress": 42.5},
+    ]
+    prog_agg = dr.build_wait_progress_entry(
+        attempt=1,
+        elapsed_seconds=1.0,
+        next_check_seconds=2.0,
+        model=mdl_no_dl,
+        expected_replicas=2,
+        model_ready=False,
+        route_ready=None,
+        route_lookup_observed=True,
+        route_info={},
+        instances=ins_dl,
+    )
+    assert prog_agg["download_progress"] == 42.5
+    assert prog_agg["phase"] == "downloading"
+
+    # When a downloading instance reports None, do not claim 100% from another instance
+    ins_partial = [
+        {"id": 20, "state": "running", "download_progress": 100.0},
+        {"id": 21, "state": "downloading", "download_progress": None},
+    ]
+    prog_none = dr.build_wait_progress_entry(
+        attempt=2,
+        elapsed_seconds=2.0,
+        next_check_seconds=2.0,
+        model=mdl_no_dl,
+        expected_replicas=2,
+        model_ready=False,
+        route_ready=None,
+        route_lookup_observed=True,
+        route_info={},
+        instances=ins_partial,
+    )
+    assert "download_progress" not in prog_none
+
+    # 4a. _collect_wait_timeout_diagnostics bounded previous=True fallback on insufficient_evidence + worker summary
+    s1 = _f.FakeGPUStackService()
+    s1.instances[20].update(state="starting", worker_id=11, restart_count=2)
+    s1.workers[11].update(
+        state="maintenance", maintenance={"enabled": True}, unreachable=False
+    )
+
+    def _l_insuf(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("previous") == "true":
+            return httpx.Response(200, text="RuntimeError: CUDA out of memory\n")
+        return httpx.Response(200, text="Starting container...\n")
+
+    s1.status_overrides[("GET", "/v2/model-instances/20/logs")] = _l_insuf
+    diag1 = dr._collect_wait_timeout_diagnostics(s1.client, model_id=10)
+    assert diag1["status"] == "available"
+    assert diag1["logs"]["text"] == "Starting container..."
+    assert diag1["previous_logs"]["previous"] is True
+    assert "CUDA out of memory" in diag1["previous_logs"]["text"]
+    assert diag1["analysis"]["status"] == "matched"
+    assert diag1["analysis"]["probable_causes"][0]["code"] == "insufficient_vram"
+    assert diag1["worker"] == {
+        "worker_id": 11,
+        "worker_state": "maintenance",
+        "maintenance": True,
+        "unreachable": False,
+    }
+
+    # 4b. _collect_wait_timeout_diagnostics bounded previous=True recovery when current logs return 404, ignoring worker 403/404
+    s2 = _f.FakeGPUStackService()
+    s2.instances[20].update(state="starting", worker_id=11, restart_count=1)
+    s2.status_overrides[("GET", "/v2/workers/11")] = 403
+
+    def _l_404_cur(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("previous") == "true":
+            return httpx.Response(200, text="ValueError: HF token missing\n")
+        return httpx.Response(404, json={"message": "container not running"})
+
+    s2.status_overrides[("GET", "/v2/model-instances/20/logs")] = _l_404_cur
+    diag2 = dr._collect_wait_timeout_diagnostics(s2.client, model_id=10)
+    assert diag2["status"] == "available"
+    assert diag2["logs"]["status"] == "unavailable"
+    assert diag2["logs"]["reason"]["code"] == "remote_not_found"
+    assert "HF token missing" in diag2["previous_logs"]["text"]
+    assert diag2["analysis"]["probable_causes"][0]["code"] == "model_source_auth_failed"
+    assert "worker" not in diag2

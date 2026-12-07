@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import shlex
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -40,7 +41,7 @@ _RC0 = {"status": "unknown", "reason": "runtime_verification_required"}
 _SP0 = {"strategy": "serial", "max_unavailable": 1, "downtime_possible": True}
 _OBS_K = ("id", "worker_id")
 _M_BLK = "Instance rollout cannot establish the required evidence; no additional deletion was sent."
-_M_TTL = "Rollout requires finite positive total/preflight timeouts (<=3600s) and interval (<=60s)."
+_M_TTL = "Rollout requires finite positive total/preflight timeouts (<=86400s) and interval (<=60s)."
 _M_DEL_UNK = "Resume the same rollout file to observe; the intent will not be resent."
 _M_NEXT = "Inspect this same rollout and its persistence status; do not retry uncertain deletions using a new plan."
 _M_REV = "Review the fixed old instance ids and affected routes, then run models rollout apply --confirm."
@@ -146,8 +147,8 @@ def prepare_rollout(client: Any, **o) -> D:
     ttl, purpose = o.get("ttl_seconds", 1800), o.get("purpose", "update")
     snapshot_path = o.get("snapshot_path")
     _rd.validate_read_deadline_runtime()
-    if type(ttl) is not int or not 1 <= ttl <= 3600:
-        raise _er.ValidationError("Rollout TTL must be between 1 and 3600 seconds.")
+    if type(ttl) is not int or not 1 <= ttl <= 86400:
+        raise _er.ValidationError("Rollout TTL must be between 1 and 86400 seconds.")
     bad_snap = purpose == "update" and snapshot_path is not None
     if purpose not in {"update", "recovery"} or bad_snap:
         m_s = "Use a baseline snapshot only with --purpose recovery."
@@ -166,14 +167,14 @@ def prepare_rollout(client: Any, **o) -> D:
         m, ins = observe_target(adapter, spec, rollout=True)
         return m, ins, list_route_targets(adapter, m["id"])
 
-    model, insts, tgts = _observe_bounded(10.0, _read)
+    model, insts, tgts = _observe_bounded(30.0, _read)
     rep = model.get("replicas")
     try:
         if bool(model.get("roles")):
             gm = "recovery" if is_rec else "rollout"
             _blocked(f"{gm}_group_models_unsupported")
         ids = {i.get("id") for i in insts}
-        rep_ok = type(rep) is int and 1 <= rep <= 32
+        rep_ok = type(rep) is int and 1 <= rep <= 256
         if not rep_ok or not _replacement_health(insts, rep, ids, purpose):
             pfx = "recovery_requires" if is_rec else "rollout_requires_healthy"
             _blocked(f"{pfx}_fixed_replica_set")
@@ -201,7 +202,7 @@ def _read_with_budget(adapter, spec, deadline, *, retry_callback=None):
         if (rem := deadline - time.monotonic()) <= 0:
             _blocked("rollout_wait_timeout")
         try:
-            rd_to = min(10.0, rem)
+            rd_to = min(30.0, rem)
             return bounded_read(
                 rd_to, lambda: observe_target(adapter, spec, rollout=True)
             )
@@ -218,6 +219,13 @@ def _read_with_budget(adapter, spec, deadline, *, retry_callback=None):
         time.sleep(min(1.0, rem))
 
 
+def _verify_next_actions(purpose: str, rollout_file: str) -> list[D]:
+    act = "restore_verify" if purpose == "recovery" else "runtime_verify"
+    sub = "restore-verify" if purpose == "recovery" else "runtime verify"
+    cmd = f"gpustackctl models {sub} --receipt-file RECEIPT --rollout-file {shlex.quote(rollout_file)}"
+    return [{"action": act, "command": cmd}]
+
+
 def execute_rollout(client, **o):
     """Execute or resume serial replacement of a fixed old-instance set."""
     path, confirmed, allow_downtime = o["path"], o["confirmed"], o["allow_downtime"]
@@ -227,7 +235,7 @@ def execute_rollout(client, **o):
     st_s, pcb = o.get("smoke_timeout_seconds", 30.0), o.get("progress_callback")
     if not confirmed:
         _blocked("rollout_confirmation_required")
-    lims = ((ts, 3600), (iv, 60), (st_s, 3600))
+    lims = ((ts, 86400), (iv, 60), (st_s, 86400))
     if any(not math.isfinite(v) or not 0 < v <= hi for v, hi in lims):
         raise _er.ValidationError(_M_TTL)
     _rd.validate_read_deadline_runtime()
@@ -319,22 +327,45 @@ def execute_rollout(client, **o):
                     store.save()
                     return
                 rr = sum(i.get("state") == "running" for i in insts)
-                il = [{"id": i.get("id"), "state": i.get("state")} for i in insts]
+                ik = (
+                    "download_progress",
+                    "worker_id",
+                    "worker_name",
+                    "restart_count",
+                    "state_message",
+                )
+                il = [
+                    {
+                        "id": i.get("id"),
+                        "state": i.get("state"),
+                        **{k: i.get(k) for k in ik if i.get(k) is not None},
+                    }
+                    for i in insts
+                ]
                 kw = {"instance_id": old_id, "ready_replicas": rr, "instances": il}
                 _prog("replacing", expected_replicas=sp["replicas"], **kw)
                 time.sleep(min(iv, max(0, dl - time.monotonic())))
 
         try:
+            na = _verify_next_actions(purpose, path)
             insts = _insts()
             if rec["phase"] == "complete":
                 _require_completed_generations(rec, insts)
-                return rep | {"operation_phase": "completed"}
+                return rep | {"operation_phase": "completed", "next_actions": na}
             cred_ok = purpose == "recovery"
             old_ids, ident = {i["id"] for i in sp["old_instances"]}, sp["identity"]
             for old in sp["old_instances"]:
                 key, old_id = str(old["id"]), old["id"]
                 if (st := rec["deletions"][key]) == "gone":
                     continue
+                if st == "intent":
+                    cur_i = {i["id"]: i for i in _insts()}.get(old_id)
+                    if cur_i is not None and cur_i.get("state") == "running":
+                        _blocked(
+                            "rollout_delete_intent_still_running",
+                            instance_id=old_id,
+                            next_action="Inspect models rollout status and Server instance state; do not auto-replay DELETE without verification.",
+                        )
                 if st == "rejected":
                     r_rj = "rollout_deletion_rejected_replan_required"
                     _blocked(r_rj, instance_id=old_id)
@@ -346,24 +377,38 @@ def execute_rollout(client, **o):
                             _blocked("rollout_wait_timeout")
                         lim = min(st_s, rem)
                         rep["operation_phase"] = "inference_preflight"
+                        _prog(
+                            "inference_preflight",
+                            message="Running preflight inference smoke.",
+                        )
                         lim_d = {"timeout_seconds": lim, "max_tokens": 256}
                         rep["inference_preflight_limits"] = lim_d
                         rn = ident.get("effective_name") or ident["route_name"]
                         kw = {"management_base_url": ident["server_url"]}
                         kw |= {"route_name": rn, "expected_route_id": ident["route_id"]}
-                        kw |= {"max_tokens": 256, "api_key": inf_key}
+                        kw |= {
+                            "max_tokens": 256,
+                            "api_key": inf_key,
+                            "allow_reasoning_only": True,
+                        }
                         sm, _ = run_inference_smoke(client, **kw, timeout_seconds=lim)
                         ru = sm["remote_consumption_unknown"]
                         rep |= {"smoke": sm, "inference_requests": sm["request_count"]}
                         rep |= {"inference_preflight": "verified"}
                         rep["remote_consumption_unknown"] = ru
                         cred_ok = True
+                    _prog(
+                        "deleting",
+                        instance_id=old_id,
+                        message=f"Deleting old instance {old_id}.",
+                    )
                     delete_one(old_id, key)
                 wait_rep(old_id, key, old_ids)
             rec["phase"], rec["last_error"] = "complete", None
             store.save()
             rep["operation_phase"] = "completed"
             rep["runtime_verification"] = "required"
+            rep["next_actions"] = na
             return rep
         except (_er.CLIError, KeyboardInterrupt) as exc:
             is_c = isinstance(exc, _er.CLIError)
@@ -416,11 +461,14 @@ def verify_runtime_configuration(client: Any, **o) -> D:
     if not same_cfg or rev_c != "matched":
         _blocked("runtime_starting_configuration_unknown", status="unknown")
     ti, rev = ch["target_identity"], ch["configuration_after_revision"]
-    return observe_current_runtime(client, identity=ti, revision=rev, deadline=dl)
+    res = observe_current_runtime(client, identity=ti, revision=rev, deadline=dl)
+    if res.get("status") not in _re.VERIFIED_RUNTIME_STATUSES:
+        _blocked("runtime_generation_unverified", status="unknown")
+    return res
 
 
 def verify_rollout_runtime(client: Any, **o) -> D:
-    """Verify startup configuration across all replacement instances of a finished rollout."""
+    """Verify startup or generation configuration across finished rollout instances."""
     path, plan, ar, dl = o["path"], o["plan"], o["applied_result"], o.get("deadline")
     if not path:
         _blocked("runtime_rollout_evidence_required", status="unknown")
@@ -443,10 +491,19 @@ def verify_rollout_runtime(client: Any, **o) -> D:
         _, insts = _observe_bounded(runtime_budget(dl), _obs)
         _require_completed_generations(rec, insts)
         ev = read_runtime_evidence(adapter, ca_cfg, insts, deadline=dl)
+        _re.validate_instance_evidence_consistency(ev)
         _, fin = _observe_bounded(runtime_budget(dl), _obs)
         _require_completed_generations(rec, fin)
         ex = {"rollout_spec_hash": rec["spec_hash"]}
-        return _re._runtime_result(ev, ch["target_identity"], after_rev, "verified", ex)
+        res = _re.build_runtime_result(
+            ev, ch["target_identity"], after_rev, "verified", ex
+        )
+        ok_st = _re.verified_runtime_status(ca_cfg)
+        if res.get("status") not in _re.VERIFIED_RUNTIME_STATUSES or any(
+            i.get("status") != ok_st for i in ev
+        ):
+            _blocked("runtime_generation_unverified", status="unknown")
+        return res
 
 
 def inspect_rollout(client: Any, path: str) -> D:

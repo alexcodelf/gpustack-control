@@ -15,13 +15,30 @@ from typing import Any
 from .errors import DependencyError
 
 _deadline_active = False
+_deadline_at: float | None = None
 _PA = ("getitimer", "pthread_sigmask", "pthread_kill", "SIGALRM", "ITIMER_REAL")
 
 
-def register_read_timeout(parser: Any) -> None:
+def is_deadline_active() -> bool:
+    """Return whether a synchronous read deadline is active."""
+    return _deadline_active
+
+
+def remaining_seconds() -> float | None:
+    """Return remaining seconds on the active read deadline, or None."""
+    return None if _deadline_at is None else max(0.0, _deadline_at - monotonic())
+
+
+def register_read_timeout(parser: Any, *, default: float = 30.0) -> None:
     """Register the --read-timeout option on a command parser."""
-    h = "Total read deadline across all pages (default: 30 seconds); no partial success."
-    kw = {"type": _positive_seconds, "default": 30.0, "metavar": "SECONDS", "help": h}
+    d_lbl = int(default) if float(default).is_integer() else default
+    h = f"Total read deadline across all pages (default: {d_lbl} seconds); no partial success."
+    kw = {
+        "type": _positive_seconds,
+        "default": float(default),
+        "metavar": "SECONDS",
+        "help": h,
+    }
     parser.add_argument("--read-timeout", **kw)
 
 
@@ -53,7 +70,7 @@ def validate_read_deadline_runtime() -> None:
 @contextmanager
 def read_timeout(seconds: float) -> Iterator[None]:
     """Bound one CLI read and restore caller signal handlers on all exits."""
-    global _deadline_active
+    global _deadline_active, _deadline_at
     if not isfinite(seconds) or seconds <= 0:
         raise ReadDeadlineExpired()
     validate_read_deadline_runtime()
@@ -92,7 +109,7 @@ def read_timeout(seconds: float) -> Iterator[None]:
     watcher = Thread(target=notify, name="gpustack-read-deadline")
     blk = {signal.SIGALRM, signal.SIGINT}
     try:
-        _deadline_active = True
+        _deadline_active, _deadline_at = True, dl
         # SIGINT on another thread dispatches on main despite its OS mask.
         if callable(prev_int):
             signal.signal(signal.SIGINT, interrupt)
@@ -117,7 +134,7 @@ def read_timeout(seconds: float) -> Iterator[None]:
             if prev_alrm is not None:
                 signal.signal(signal.SIGALRM, prev_alrm)
         finally:
-            _deadline_active = False
+            _deadline_active, _deadline_at = False, None
             try:
                 if callable(prev_int):
                     signal.signal(signal.SIGINT, prev_int)

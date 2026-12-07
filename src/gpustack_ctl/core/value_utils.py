@@ -211,6 +211,20 @@ def summarize_update_changes(
         entry = {"field": f, "before": db, "after": da, "changed": bv != av}
         if bv != db or av != da:
             entry["values_projected"] = True
+            if (
+                (isinstance(bv, Mapping) or bv is None)
+                and (isinstance(av, Mapping) or av is None)
+                and (bv is not None or av is not None)
+            ):
+                bk = set(bv) if isinstance(bv, Mapping) else set()
+                ak = set(av) if isinstance(av, Mapping) else set()
+                entry["added_keys"] = sorted(str(k) for k in (ak - bk))
+                entry["removed_keys"] = sorted(str(k) for k in (bk - ak))
+                entry["changed_keys"] = sorted(
+                    str(k) for k in (bk & ak) if bv[k] != av[k]
+                )
+                add_t += len(entry["added_keys"])
+                rem_t += len(entry["removed_keys"])
         else:
             bi = list(db) if isinstance(db, (list, dict)) else None
             ai = list(da) if isinstance(da, (list, dict)) else None

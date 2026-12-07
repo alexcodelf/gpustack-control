@@ -1,5 +1,6 @@
 """Interactive deployment launch workflow and prompt output helpers."""
 
+import io
 import json
 import shlex
 import sys
@@ -133,10 +134,11 @@ def _lch(r, cid, **kw):
     return {"query": r.query, "spec_file": r.spec_file, "candidate_id": cid, **kw}
 
 
-def _review_loop(client, r, cid, ms, inp, err, hd, pfx, u, o):
+def _review_loop(client, r, cid, ms, inp, msg_err, hd, pfx, u, o, ui_err=None):
+    err = msg_err if ui_err is None else ui_err
     ev_kw = _p(8, u, o)
     while True:
-        _wl(err, _PM[2])
+        _wl(msg_err, _PM[2])
         try:
             rp = r.replicas if r.replicas_overridden else None
             dw, sp = r.distributed_across_workers, r.scheduling_preference
@@ -156,12 +158,13 @@ def _review_loop(client, r, cid, ms, inp, err, hd, pfx, u, o):
             det = {"plan": pl, "launch": _lch(r, cid, dry_run_plan_id=pid)}
             rs = pl.get("reviewed_spec")
             return pl, list(cw), build_dry_run_preview(**_p(4, *_DRY_B, rs, det))
-        write_launch_plan_review(pl, stream=err)
         avail, cm = pl.get("status") == "ready" and not blks, _dcc(r, pfx, cid)
+        review_stream = err if not hd and not (r.confirmed and avail) else msg_err
+        write_launch_plan_review(pl, stream=review_stream)
         _chk_m(hd and not avail, "blocked", cmds=cm, plan=pl, blockers=blks)
         if not hd and not (r.confirmed and avail):
             if (act := _select_launch_action(pl, inp, err)) == "refresh":
-                _wl(err, _PM[3])
+                _wl(msg_err, _PM[3])
                 continue
             _chk_m(act == "cancel", "cancel", **_p(7, cm, cid, pid, ph))
         return pl, list(cw), None
@@ -180,6 +183,7 @@ def run_launch_deployment(
 ):
     """Run confirm-before-write launch interactively or headlessly."""
     inp, err, r, pfx = stdin or sys.stdin, stderr or sys.stderr, request, command_prefix
+    msg_err = io.StringIO() if r.progress_mode in {"quiet", "jsonl"} else err
     no_q = r.query is None and r.spec_file is None
     if (not inp.isatty() or r.no_input) and no_q:
         rs = "input_disabled" if r.no_input else "non_tty"
@@ -191,9 +195,9 @@ def run_launch_deployment(
     validate_wait_options(wait_timeout_seconds=t, wait_interval_seconds=iv)
     _rd.validate_read_deadline_runtime()
     _chk_m(r.query is not None and r.spec_file is not None, "both")
-    _wl(err, _TBL["b0" if r.dry_run else ("b1" if r.confirmed else "b2")][2])
+    _wl(msg_err, _TBL["b0" if r.dry_run else ("b1" if r.confirmed else "b2")][2])
     tg = json.dumps(progress_identity or {}, ensure_ascii=True)
-    _wl(err, f"Effective target: {tg}")
+    _wl(msg_err, f"Effective target: {tg}")
     if no_q:
         r = _prompt_target(r, inp, err)
     sf = r.spec_file
@@ -202,16 +206,22 @@ def run_launch_deployment(
     if r.cluster is None:
         sc = ms.get("cluster_id") if isinstance(ms, dict) else None
         ok_sc = type(sc) is int and sc > 0
-        cl = sc if ok_sc else _select_cluster(client, inp, err, hd, r, pfx)
+        cl = (
+            sc
+            if ok_sc
+            else _select_cluster(client, inp, msg_err, hd, r, pfx, ui_err=err)
+        )
         r = replace(r, cluster=cl)
     cid, res_w = None, []
     if ms is None:
-        cid, res_w = _resolve_candidate(client, r, inp, err, hd, pfx)
+        cid, res_w = _resolve_candidate(client, r, inp, msg_err, hd, pfx, ui_err=err)
     u, o = environment_url, environment_organization_id
-    pl, plan_w, prev = _review_loop(client, r, cid, ms, inp, err, hd, pfx, u, o)
+    pl, plan_w, prev = _review_loop(
+        client, r, cid, ms, inp, msg_err, hd, pfx, u, o, ui_err=err
+    )
     if prev is not None:
         return prev, _dedupe_warnings([*res_w, *plan_w])
-    _wl(err, _PM[4])
+    _wl(msg_err, _PM[4])
     kw_w = _p(5, r.show_wait_progress, err, progress_identity)
     ak = _p(2, pl, True, t, iv, True, u, o)
     with WaitProgress(r.progress_mode, **kw_w) as prog, _sfe(pfx):
@@ -222,12 +232,12 @@ def run_launch_deployment(
     pid_, ph_ = pl.get("plan_id"), pl.get("plan_hash")
     res["launch"] = _lch(r, cid, confirmed_plan_id=pid_, confirmed_plan_hash=ph_)
     res["next_steps"] = {"access_create": acc}
-    _wl(err, f"Route is ready. Create scoped access separately with: {acc}")
+    _wl(msg_err, f"Route is ready. Create scoped access separately with: {acc}")
     return res, _dedupe_warnings([*res_w, *plan_w, *app_w])
 
 
-def _resolve_candidate(client, req, inp, err, hd, pfx):
-    _wl(err, "Resolving model candidates...")
+def _resolve_candidate(client, req, inp, msg_err, hd, pfx, ui_err=None):
+    _wl(msg_err, "Resolving model candidates...")
 
     ft = {s: partial(fetch_model_metadata, source=s) for s in _SR}
     rk = _p(3, req.query, req.sources, req.explicit_sources)
@@ -237,8 +247,7 @@ def _resolve_candidate(client, req, inp, err, hd, pfx):
         _chk_m(True, "no_cand", **_p(6, _dcc(req, pfx), req.query, res, rw))
     bad_c = any(not isinstance(c, dict) for c in cands)
     _chk_m(bad_c, "bad_cand", candidate_count=len(cands))
-    write_launch_candidates(res, stream=err)
-    return _select_candidate(res, inp, err, hd, req, pfx), rw
+    return _select_candidate(res, inp, msg_err, hd, req, pfx, ui_err=ui_err), rw
 
 
 def _ew(err, msg):
@@ -257,20 +266,23 @@ def _prompt_target(req, inp, err):
         _ew(err, "Enter a model or @PATH, or q to cancel.")
 
 
-def _select_cluster(client, inp, err, hd, req, pfx):
+def _select_cluster(client, inp, msg_err, hd, req, pfx, ui_err=None):
     clusters = list_clusters(client)["items"]
     _chk_m(not clusters, "nocl")
-    for idx, c in enumerate(clusters, start=1):
+    for c in clusters:
         _chk_m(type(c.get("id")) is not int or c["id"] <= 0, "inv_cl")
-        _wl(err, f"{idx}. {c.get('name', '(unnamed)')} (cluster ID {c['id']})")
     if len(clusters) == 1:
         c0 = clusters[0]
-        _wl(err, _PM[8].format(n=c0.get("name", "(unnamed)"), i=c0["id"]))
+        _wl(msg_err, f"1. {c0.get('name', '(unnamed)')} (cluster ID {c0['id']})")
+        _wl(msg_err, _PM[8].format(n=c0.get("name", "(unnamed)"), i=c0["id"]))
         return c0["id"]
     cl_d = [{"id": c["id"], "name": c.get("name")} for c in clusters]
     _chk_m(hd, "mult_cl", cmds=_dcc(req, pfx), clusters=cl_d)
+    out = msg_err if ui_err is None else ui_err
+    for idx, c in enumerate(clusters, start=1):
+        _wl(out, f"{idx}. {c.get('name', '(unnamed)')} (cluster ID {c['id']})")
     n = len(clusters)
-    sel = _ask_int(inp, err, _PM[12].format(n=n), _PM[11], set(range(1, n + 1)))
+    sel = _ask_int(inp, out, _PM[12].format(n=n), _PM[11], set(range(1, n + 1)))
     return clusters[sel - 1]["id"]
 
 
@@ -327,14 +339,20 @@ def _is_exact_candidate_match(cand, query):
     return _fold(query) == _fold(mdl) if src in _SR else mdl == query
 
 
-def _select_candidate(res, inp, err, hd, req, pfx):
+def _select_candidate(res, inp, msg_err, hd, req, pfx, ui_err=None):
+    ui = msg_err if ui_err is None else ui_err
     cands, c0 = res["candidates"], res["candidates"][0]
     m_ok = _is_exact_candidate_match(c0, res.get("query"))
     if len(cands) == 1 and (m_ok or (not hd and c0.get("confidence") == "high")):
         _chk_m(not isinstance(cid := c0.get("candidate_id"), str) or not cid, "mis_cid")
-        _wl(err, _PM[9].format(c=cid))
+        if msg_err is ui:
+            write_launch_candidates(res, stream=msg_err)
+        _wl(msg_err, _PM[9].format(c=cid))
         return cid
+    if msg_err is ui and hd:
+        write_launch_candidates(res, stream=msg_err)
     _chk_m(hd, "ambig", cmds=_dcc(req, pfx), candidates=cands)
+    write_launch_candidates(res, stream=ui)
     rec, n = res.get("recommended_candidate_id"), len(cands)
     did = c0.get("candidate_id") if rec is None and n == 1 else rec
     cs = [x.get("candidate_id") for x in cands]
@@ -343,7 +361,7 @@ def _select_candidate(res, inp, err, hd, req, pfx):
     dtxt = f" [{didx} {lbl}]" if didx is not None else ""
     pm = f"Select model candidate 1-{n}{dtxt} (q to cancel): "
     bad = f"Choose a number from 1 to {n}, or q to cancel."
-    sel = _ask_int(inp, err, pm, bad, set(range(1, n + 1)), default=didx)
+    sel = _ask_int(inp, ui, pm, bad, set(range(1, n + 1)), default=didx)
     cid = cands[sel - 1].get("candidate_id")
     _chk_m(not isinstance(cid, str) or not cid, "mis_sel", selection=sel)
     return cid

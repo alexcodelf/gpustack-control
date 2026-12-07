@@ -634,7 +634,12 @@ def update_route(client: Any, *, route_id: int, **opts: Any) -> dict[str, Any]:
 
 
 def delete_route(
-    client: Any, *, route_id: int, yes: bool = False, dry_run: bool = False
+    client: Any,
+    *,
+    route_id: int,
+    yes: bool = False,
+    dry_run: bool = False,
+    url: str = "",
 ) -> dict:
     """Delete one model route and observe its removal."""
     _vr(route_id > 0, "d_id")
@@ -645,7 +650,7 @@ def delete_route(
     p = f"/v2/model-routes/{route_id}"
     if dry_run:
         return WW.dry_p("routes delete", "DELETE", p, None, route_id)
-    kw: dict[str, Any] = {"resource": "routes", "item_id": route_id}
+    kw: dict[str, Any] = {"resource": "routes", "item_id": route_id, "url": url}
     kw["write"] = lambda: adp.delete_item(_MR, route_id, resource_name=_E["rn"])
     kw["observe"] = lambda: WW.observe_deleted(
         adp, resource="model-routes", item_id=route_id

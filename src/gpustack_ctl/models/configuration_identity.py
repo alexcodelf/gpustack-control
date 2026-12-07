@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -118,7 +119,7 @@ _PRF = PRESERVED_CONFIGURATION_FIELDS = frozenset({"description"})
 NEUTRAL_FIELDS = {"roles": None, "disaggregation": None, "gather": None}
 _SCHEMA_NAMES = ("ModelCreate", "ModelUpdate", "ModelPublic")
 _LORA_K = _t("lora_repo_name huggingface_filename model_scope_file_path local_path")
-_OPT_RE = r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:(?:=| +)(.*))?"
+_OPT_RE = r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:=(.*))?"
 _OPTION = re.compile(_OPT_RE, re.A)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", re.A)
 _HASH = re.compile(r"[0-9a-f]{64}", re.A)
@@ -163,7 +164,7 @@ MODEL_UPDATE_SCHEMA = _MU = {
 MODEL_UPDATE_FIELDS = tuple(k for k, v in _MU.items() if v.identity_role is None)
 SOURCE_IDENTITY_FIELDS = tuple(k for k, v in _MU.items() if v.identity_role is not None)
 _SOURCE_FIELDS = set(SOURCE_IDENTITY_FIELDS)
-_SNAP_F = (frozenset(_MU) - _ECF - {"access_policy"}) | {"meta", "env"}
+_SNAP_F = (frozenset(_MU) - _ECF - {"access_policy"}) | {"meta", "env", "run_command"}
 SNAPSHOT_CONFIGURATION_FIELDS = _SNAP_F | NEUTRAL_FIELDS.keys()
 
 
@@ -417,6 +418,90 @@ def environment_issue(value):
     return None
 
 
+_RED_MARKERS = ("[REDACTED]", "[REDACTED_CREDENTIAL]", "[REDACTED_URL]")
+_TOK_PFX = (
+    "sk-",
+    "pk-",
+    "rk-",
+    "hf_",
+    "ghp-",
+    "ghp_",
+    "gho-",
+    "gho_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "gsk-",
+    "akia",
+)
+_RUN_CMD_UNQUOTED_OPS = frozenset(";|&><()")
+
+
+def _has_unsafe_shell_ops(value: str) -> bool:
+    quote: str | None = None
+    i, n = 0, len(value)
+    while i < n:
+        ch = value[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in _RUN_CMD_UNQUOTED_OPS or ch == "`" or value[i : i + 2] == "$(":
+                return True
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            elif ch == "`" or value[i : i + 2] == "$(":
+                return True
+        elif ch == "'":
+            quote = None
+        i += 1
+    return False
+
+
+def _has_run_command_secret(value: str, tokens: list[str] | None) -> bool:
+    if any(marker in value for marker in _RED_MARKERS):
+        return True
+    if scrub_public(value, preserve_locations=True) != value:
+        return True
+    if _rd.scrub_public_text(value) != value:
+        return True
+    if tokens:
+        if _rd.has_credential_arguments(tokens):
+            return True
+        for tok in tokens:
+            parts = (tok, tok.partition("=")[2]) if "=" in tok else (tok,)
+            for part in parts:
+                low = part.strip("\"'").lower()
+                if len(low) >= 12 and "/" not in low and low.startswith(_TOK_PFX):
+                    return True
+    return False
+
+
+def run_command_issue(value):
+    """Validate single-line custom run_command input for secrets and shell safety."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > 4096:
+        return "unsafe_value"
+    if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in value):
+        return "unsafe_value"
+    try:
+        tokens: list[str] | None = shlex.split(value)
+    except ValueError:
+        tokens = None
+    if _has_run_command_secret(value, tokens):
+        return "redacted_secret"
+    if not tokens or _has_unsafe_shell_ops(value):
+        return "unsafe_value"
+    return None
+
+
 _MP = "gpustack_control_"
 _META_PATS = _z(
     _t(f"{_MP}plan_hash {_MP}plan_id {_MP}selection"), _HASH, _PLAN_ID, _P_SEL
@@ -577,6 +662,10 @@ def project_configuration_details(
                 r = None if mr(val) else "external_dependency"
             elif f == "env" and preserve_environment:
                 r = environment_issue(val)
+            elif f == "run_command" and preserve_environment:
+                if val in (None, ""):
+                    continue
+                r = run_command_issue(val)
             elif f in _ECF:
                 if not val:
                     continue
@@ -624,7 +713,19 @@ def _rev_error(rev):
     bp, bk = c.get("backend_parameters"), c.get("backend")
     bp_bad = "backend_parameters" in c and not backend_parameters_replayable(bp, bk)
     bad_e = "env" in c and (rver != 3 or environment_issue(c["env"]) is not None)
-    if bad_n or bp_bad or ("meta" in c and not metadata_replayable(c["meta"])) or bad_e:
+    bad_rc = "run_command" in c and (
+        rver != 3
+        or not isinstance(c["run_command"], str)
+        or not c["run_command"].strip()
+        or run_command_issue(c["run_command"]) is not None
+    )
+    if (
+        bad_n
+        or bp_bad
+        or ("meta" in c and not metadata_replayable(c["meta"]))
+        or bad_e
+        or bad_rc
+    ):
         return "configuration_policy"
     if rver == 2 or (rver == 3 and se is not None):
         try:
@@ -686,7 +787,7 @@ def configuration_revision(model, *, schema=None, require_complete=False):
     missing = [f for f in missing if f not in absent]
     reasons = {f: reasons[f] for f in missing}
     v0 = 2 if schema is not None else CONFIGURATION_REVISION_VERSION
-    out = {"version": 3 if "env" in cfg else v0}
+    out = {"version": 3 if ("env" in cfg or "run_command" in cfg) else v0}
     if schema is not None:
         gf = _vu.get_field
         vals = ((f, gf(model, f, _MISSING)) for f in _ECF - _PRF if f not in cfg)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -93,10 +94,16 @@ class _ResultFile:
 def _read_json_dict(fn, path, msg, rsn, nmsg, nrsn, **kw):
     try:
         val = strict_json_loads(fn(path, **kw))
-    except (OSError, UnicodeError, ValueError, RecursionError, TypeError):
-        raise _ve(msg, rsn) from None
+    except (OSError, UnicodeError, ValueError, RecursionError, TypeError) as exc:
+        det: dict[str, Any] = {"path": str(path), "cause": type(exc).__name__}
+        if rsn:
+            det["reason"] = rsn
+        raise _er.ValidationError(msg, details=det) from None
     if not isinstance(val, dict):
-        raise _ve(nmsg, nrsn)
+        det_t: dict[str, Any] = {"path": str(path)}
+        if nrsn:
+            det_t["reason"] = nrsn
+        raise _er.ValidationError(nmsg, details=det_t)
     return val
 
 
@@ -131,10 +138,20 @@ def extract_apply_receipt(record: dict) -> dict:
     """Unwrap an apply receipt envelope or return a bare receipt object."""
     if "ok" not in record:
         return record
-    if record.get("ok") is not True or not isinstance(record.get("data"), dict):
-        m = "A successful apply receipt is required."
-        raise _ve(m, "restore_receipt_incomplete")
-    return record["data"]
+    ok, data = record.get("ok"), record.get("data")
+    if isinstance(data, dict) and (
+        ok is True
+        or (
+            ok is False
+            and data.get("write_performed") is True
+            and data.get("request_outcome") == "succeeded"
+            and isinstance(data.get("plan_id"), str)
+            and isinstance(data.get("plan_hash"), str)
+        )
+    ):
+        return data
+    m = "A successful apply receipt is required."
+    raise _ve(m, "restore_receipt_incomplete")
 
 
 def load_plan_and_receipt(plan_file, receipt_file, *, linked_receipt_file=None):
@@ -166,7 +183,7 @@ def load_plan_and_receipt(plan_file, receipt_file, *, linked_receipt_file=None):
 
 
 @contextmanager
-def reserve_result_file(path: S, *, create_parents: B = False):
+def reserve_result_file(path: S, *, create_parents: B = True):
     """Reserve a private new file before effects; callers choose document format."""
     if path is None:
         yield None
@@ -280,7 +297,7 @@ def validate_record(record: Any) -> None:
         dack = p["downtime_ack_required"]
         _req(p["max_unavailable"] == 1 and p["downtime_possible"] is True)
         _req(type(dack) is bool and t0.tzinfo is not None and t1.tzinfo is not None)
-        _req(0 < (t1 - t0).total_seconds() <= 3600)
+        _req(0 < (t1 - t0).total_seconds() <= 86400)
         cr = p["configuration_revision"]
         _req(_ints(cr, "version") and cr["version"] in {1, 2, 3})
         cfg, mf = cr.get("configuration"), cr.get("missing_fields")
@@ -297,7 +314,7 @@ def validate_record(record: Any) -> None:
         for t in tgts:
             _req(_ints(t, "id", "model_id", "route_id") and t["model_id"] == mid)
         _req(isinstance(dels, dict) and isinstance(reps, list))
-        _req(isinstance(old, list) and 1 <= len(old) <= 32)
+        _req(isinstance(old, list) and 1 <= len(old) <= 256)
         wo_h = {k: v for k, v in r.items() if k != "record_hash"}
         _req(r["spec_hash"] == _digest(p) and r["record_hash"] == _digest(wo_h))
         _req(len(set(ids)) == len(ids) and p["replicas"] == len(ids))
@@ -348,16 +365,34 @@ def _priv(m):
 
 
 def _read_rollout(path):
+    p_str = str(path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as st:
-            if not _priv(os.fstat(st.fileno())):
-                raise _re("rollout_record_not_private")
+            st_m = os.fstat(st.fileno())
+            if not _priv(st_m):
+                cmd = f"chmod 600 {shlex.quote(p_str)}"
+                raise _er.ValidationError(
+                    f"{_ERR} File {p_str} must have 0600 permissions; run '{cmd}'.",
+                    details={
+                        "reason": "rollout_record_not_private",
+                        "path": p_str,
+                        "mode": oct(stat.S_IMODE(st_m.st_mode)),
+                        "suggested_commands": [cmd],
+                    },
+                )
             raw = st.read(2_000_001)
         _req(len(raw) <= 2_000_000)
         rec = json.loads(raw)
-    except (OSError, ValueError, RecursionError):
-        raise _re("rollout_record_read_failed") from None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _er.ValidationError(
+            f"{_ERR} ({p_str})",
+            details={
+                "reason": "rollout_record_read_failed",
+                "path": p_str,
+                "os_error": type(exc).__name__,
+            },
+        ) from None
     validate_record(rec)
     return rec
 

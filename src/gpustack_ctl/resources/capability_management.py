@@ -12,6 +12,7 @@ from ..core import redaction as RD
 from ..core import value_utils as VU
 from ..core.api_surface import public_api_surface
 from ..core.errors import APIError, DependencyError, ValidationError
+from ..core.read_deadline import remaining_seconds
 from ..models.configuration_identity import writable_schema_properties
 from . import write_workflow as WW
 from .inventory import _is_clean_param_list, _public_worker
@@ -402,6 +403,13 @@ def _server_caps(oa, *, route_col, cols):
     return out
 
 
+def _skip_probe(rem: float) -> dict[str, Any]:
+    ev = [
+        _ev("probe", "optional_probe_skipped_deadline", remaining_seconds=round(rem, 3))
+    ]
+    return {"status": _UN, "items": None, "evidence": ev}
+
+
 def discover_capabilities_with_warnings(client: Any, **opts: Any) -> tuple[dict, list]:
     """Collect capability evidence and warnings without mutating resources."""
     model, source, cid = opts.get("model"), opts.get("source"), opts.get("cluster_id")
@@ -422,7 +430,12 @@ def discover_capabilities_with_warnings(client: Any, **opts: Any) -> tuple[dict,
     adp, ts = adapt_client(client), oat or _now_iso()
     cols = {n: _probe_col(adp, name=n, resource_name=n) for n in _LC}
     oa = _probe_openapi(adp)
+    skipped_v23: list[str] = []
     for n, rn, _ in _V23_COLS:
+        if (rem := remaining_seconds()) is not None and rem <= 2.0:
+            cols[n] = _skip_probe(rem)
+            skipped_v23.append(n)
+            continue
         cols[n] = _probe_col(adp, name=n, resource_name=rn, prefer_json=True)
 
     def _run_bp():
@@ -434,9 +447,25 @@ def discover_capabilities_with_warnings(client: Any, **opts: Any) -> tuple[dict,
         ev = [_ev("server", "collection_list_succeeded", **det)]
         return {"status": _SU, "items": items, "evidence": ev}
 
-    cols["benchmark_profiles"] = _probe("items", None, _CU, _CF, _run_bp)
+    if (rem_bp := remaining_seconds()) is not None and rem_bp <= 2.0:
+        cols["benchmark_profiles"] = _skip_probe(rem_bp)
+        skipped_v23.append("benchmark_profiles")
+    else:
+        cols["benchmark_profiles"] = _probe("items", None, _CU, _CF, _run_bp)
     cols["model_evaluations"] = _probe_oa_ep(oa, cands=_EVAL_PATHS, method="post")
     req_org, warns = adp.requested_organization_id(), []
+    if skipped_v23:
+        msg_sk = (
+            "Skipped optional capability probes due to read-timeout budget: "
+            f"{', '.join(skipped_v23)}. Pass a higher --read-timeout to probe them."
+        )
+        warns.append(
+            VU.render_issue(
+                code="optional_capability_probes_skipped",
+                message=msg_sk,
+                details={"skipped": skipped_v23},
+            )
+        )
     if cols["api_keys"]["status"] == _SU:
         aki = cols["api_keys"].get("items", [])
         if (mw := _pmw(aki, requested_organization_id=req_org)) is not None:

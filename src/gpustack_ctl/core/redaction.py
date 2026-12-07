@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .value_utils import string_or_none
 
-_IW = "api_key access_key authorization bearer cookie credential credentials gateway_kubeconfig kubeconfig password private_key proxy_authorization secret session session_id set_cookie token|budget completion context count counts duration input latency length limit limits max min num output prompt size slots timeout ttl usage window|budget count counts duration latency len length limit limits max min num size slots timeout ttl usage|credential_source credential_evidence api_key_configured api_key_set api_key_id api_key_file api_key_stdin secret_notice redacted_secret|access admin api auth bearer client csrf encryption hf huggingface id jwt master oauth pat private proxy refresh root secret service session signing xsrf|apikey accesskey authkey authorization bearer cookie credential credentials passphrase passwd password pwd secret|backend_parameters injected_backend_parameters arguments args run_command default_run_command default_backend_param|arguments args run_command default_run_command|args arguments auth authentication backend_parameters cache_config command connection default_backend_param default_env dsn endpoint entrypoint env environment files header headers image_credentials injected_backend_parameters l2_storages parameters params proxy proxy_url run_command uri url worker_config|args arguments auth credentials env environment header headers parameters|auth authentication default_env env environment files header headers|comment comments content description digest display_name label message messages name note notes prompt prompts reason summary title|args arguments backend_parameters command default_backend_param injected_backend_parameters parameters run_command|a an and are as at be by for from in into is of on or that the to was were with|sk- pk- rk- hf_ ghp- ghp_ gho- gho_ glpat- xoxb- xoxp- gsk- akia|secrets netrc htpasswd|[REDACTED] [REDACTED_CREDENTIAL] [REDACTED_URL]|api:key access:key auth:key client:key private:key|signing:key encryption:key master:key client:secret"
+_IW = "api_key access_key authorization bearer cookie credential credentials gateway_kubeconfig kubeconfig password private_key proxy_authorization secret session session_id set_cookie token|budget completion context count counts duration input latency length limit limits max min num output prompt size slots timeout ttl usage window|budget count counts duration latency len length limit limits max min num size slots timeout ttl usage|credential_source credential_evidence api_key_configured api_key_set api_key_id api_key_name api_key_file inference_api_key_file api_key_stdin secret_notice redacted_secret|access admin api auth bearer client csrf encryption hf huggingface id jwt master oauth pat private proxy refresh root secret service session signing xsrf|apikey accesskey authkey authorization bearer cookie credential credentials passphrase passwd password pwd secret|backend_parameters injected_backend_parameters arguments args run_command default_run_command default_backend_param|arguments args run_command default_run_command|args arguments auth authentication backend_parameters cache_config command connection default_backend_param default_env dsn endpoint entrypoint env environment files header headers image_credentials injected_backend_parameters l2_storages parameters params proxy proxy_url run_command uri url worker_config|args arguments auth credentials env environment header headers parameters|auth authentication default_env env environment files header headers|comment comments content description digest display_name label message messages name note notes prompt prompts reason summary title|args arguments backend_parameters command default_backend_param injected_backend_parameters parameters run_command|a an and are as at be by for from in into is of on or that the to was were with|sk- pk- rk- hf_ ghp- ghp_ gho- gho_ glpat- xoxb- xoxp- gsk- akia|secrets netrc htpasswd|[REDACTED] [REDACTED_CREDENTIAL] [REDACTED_URL]|api:key access:key auth:key client:key private:key|signing:key encryption:key master:key client:secret"
 _ST = [frozenset(x.split()) for x in _IW.split("|")]
 _SFM, _STQ, _SSQ, ERROR_SAFE_PROVENANCE_KEYS = _ST[:4]
 _TM, _SP, _AC, _AU, _CR, _CT, _LM, _PRK, _AK, _SW, _TP, _FSEG, _RM = _ST[4:17]
@@ -24,6 +24,24 @@ _RED = r"\[REDACTED(?:_CREDENTIAL|_URL)?\]"
 _QV = r'"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'|\\"(?:[^"\\]|\\\\|\\[^"\\])*\\"|\'(?:[^\'\\]|\\\\|\\[^\'\\])*\\\''
 _PR = "a|an|and|are|as|at|be|budget|by|count|counts|for|from|in|into|is|length|limit|limits|of|on|or|size|that|the|to|usage|was|were|with"
 _PR_SET = frozenset(_PR.split("|"))
+_ML_SAFE = frozenset(
+    {
+        "bos_token_id",
+        "eos_token_id",
+        "pad_token_id",
+        "unk_token_id",
+        "sep_token_id",
+        "cls_token_id",
+        "mask_token_id",
+        "token_id",
+        "token_type_ids",
+        "token_healing",
+        "session_cache",
+    }
+)
+_ML_DTYPES = frozenset(
+    {"bfloat16", "float16", "float32", "float64", "uint16", "uint32", "uint64"}
+)
 _DP = rf"[A-Za-z_][A-Za-z0-9_-]*=(?:{_QV}|[^\s,\"'\\]+)"
 _A0 = r"^\s*(?:-\s+)?(?:export\s+)?[\"']?([A-Za-z0-9_.-]+)[\"']?\s*(?:=|:(?=\s|$))\s*(.+?)\s*$"
 _A1 = r"(\\?\x22|\\?')([A-Za-z_][A-Za-z0-9_.-]*)\1(\s*:\s*)\1([^\x22'\\]*(?:\\.[^\x22'\\]*)*)\1"
@@ -31,7 +49,7 @@ _A2 = rf"(^|[\s=,(;\[\"'{{:/])([A-Za-z_][A-Za-z0-9_.-]*)([ \t]*=[ \t]*)({_QV}|(?
 _A2C = rf"(^|[\s=,(;\[\"'{{])([A-Za-z_][A-Za-z0-9_.-]*)(:[ \t]+)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
 _A3 = rf"^(?:(?:proxy-)?authorization\s*[:=]\s*)?(?:Bearer|Basic|Token|Digest)\s+(?!{_RED}(?:\s|$))(?!(?:{_PR})(?=[.,;:!?)]*(?:\s|$)))\S"
 _A4 = rf"\b(?:proxy-)?authorization\s*[:=]\s*(?:Digest\s+{_DP}(?:\s*,\s*{_DP})*|(?:Bearer|Basic|Token|Digest)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?:{_QV}|[^\s\"'\\),;\]}}]+))"
-_A5 = rf"\b(?:Bearer|Basic|Token)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?!(?:{_PR})(?=[.,;:!?)]*(?:[\s\"',;)\]}}]|$)))(?:{_QV}|[^\s\"'\\),;\]}}]+)"
+_A5 = rf"\bBearer\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?!(?:{_PR})(?=[.,;:!?)]*(?:[\s\"',;)\]}}]|$)))(?:{_QV}|[^\s\"'\\),;\]}}]+)"
 _CFG_KV, _JKV, _LKV, _LCV, _AH, _EAH = (
     _C(_A0),
     _C(_A1),
@@ -51,16 +69,30 @@ CAMEL_BOUNDARY_RE = _C(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 KV_ASSIGNMENT_RE = _C(r"^([A-Za-z_][A-Za-z0-9_.-]*)=(.*)$")
 _DIG_M = _C(r"\bDigest\s+[A-Za-z_][A-Za-z0-9_-]*=", re.I)
 _URX = _C(rf"{_A4}|\bDigest\s+{_DP}(?:\s*,\s*{_DP})*|{_A5}", re.I)
+_BARE_BT = _C(
+    rf"\b(Basic|Token)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))({_QV}|[^\s\"'\\),;\]}}]+)",
+    re.I,
+)
 _SCH_RE = _C(r"(?=\b(Bearer|Basic|Token)\s+(\S+))", re.I)
+_OPAQUE_TOK_RE, _LOWER_HYPHEN_RE = (
+    _C(r"[A-Za-z0-9._~+/=-]{16,}"),
+    _C(r"[a-z-]+"),
+)
+_SKIP_WS_FLAGS = frozenset({"api_key_file", "api_key_stdin", "inference_api_key_file"})
+
+
+def _norm_key(key: Any) -> str:
+    ks = str(key)
+    s = ks.lower() if ks.isupper() else CAMEL_BOUNDARY_RE.sub("_", ks).lower()
+    return s.replace("-", "_")
 
 
 def is_sensitive_field(key: str) -> bool:
     """Return True when a field name looks like a secret or credential."""
     if "." in key:
         return any(is_sensitive_field(p) for p in key.split("."))
-    s = key.lower() if key.isupper() else CAMEL_BOUNDARY_RE.sub("_", key).lower()
-    norm = s.replace("-", "_")
-    if key == "sessionKeys" or norm == "session_affinity":
+    norm = _norm_key(key)
+    if key == "sessionKeys" or norm == "session_affinity" or norm in _ML_SAFE:
         return False
     ps = set(norm.split("_"))
     if norm in _SFM or (ps & _SP) or any(p <= ps for p in _KP):
@@ -169,9 +201,60 @@ def has_credential_arguments(value: Any) -> bool:
     return _argv_has_secrets(value, raw=False)
 
 
+def _is_bare_secret_token(sch: str, raw_tok: str) -> bool:
+    unq = _unquote(raw_tok)[1].strip("\"'")
+    if unq.rstrip(".,:;)}\"'") in _RM:
+        return False
+    tok = unq.rstrip(".,:;)]}\"'")
+    low = tok.lower()
+    if not tok:
+        return False
+    if sch == "token":
+        if low in _PR_SET or low in _ML_DTYPES:
+            return False
+        if low.startswith(_TP_T):
+            return True
+        if (
+            len(tok) >= 8
+            and any(c.isascii() and c.isalpha() for c in tok)
+            and any(c.isdigit() for c in tok)
+        ):
+            return True
+        if (
+            len(tok) >= 12
+            and any(c.islower() for c in tok)
+            and any(c.isupper() for c in tok)
+        ):
+            return True
+        return bool(
+            len(tok) >= 16
+            and _OPAQUE_TOK_RE.fullmatch(tok)
+            and not _LOWER_HYPHEN_RE.fullmatch(tok)
+        )
+    if sch == "basic":
+        if low.startswith(_TP_T):
+            return True
+        if len(tok) >= 8 and len(tok) % 4 == 0:
+            with suppress(ValueError, UnicodeError):
+                d = base64.b64decode(tok, validate=True).decode("utf-8")
+                return ":" in d and all(c == "\t" or 0x20 <= ord(c) <= 0x7E for c in d)
+    return False
+
+
+def _sub_bare_bt(text: str) -> str:
+    return _BARE_BT.sub(
+        lambda m: (
+            "[REDACTED_CREDENTIAL]"
+            if _is_bare_secret_token(m[1].lower(), m[2])
+            else m[0]
+        ),
+        text,
+    )
+
+
 def has_inline_auth_scheme(text: str) -> bool:
     """Return True when text contains an HTTP auth scheme credential."""
-    return bool(_URX.search(text))
+    return bool(_URX.search(text)) or _sub_bare_bt(text) != text
 
 
 def has_credential_url(text: str, *, include_query: bool = True) -> bool:
@@ -216,8 +299,7 @@ def _obj_secrets(val: Any, carrier: bool = False, lit: bool = False) -> bool:
         for k, v in val.items():
             if has_credential_url(ks := str(k), include_query=False):
                 return True
-            s = ks.lower() if ks.isupper() else CAMEL_BOUNDARY_RE.sub("_", ks).lower()
-            nk = s.replace("-", "_")
+            nk = _norm_key(ks)
             if nk == "api_tokens":
                 if not isinstance(v, (list, Mapping)):
                     return True
@@ -252,13 +334,8 @@ def _obj_secrets(val: Any, carrier: bool = False, lit: bool = False) -> bool:
         sch, t = m[1].lower(), m[2].strip("\"'").rstrip(".,:;)]}\"'")
         if sch == "bearer" and t and t.lower() not in _SW:
             return True
-        if sch != "bearer" and t.lower().startswith(_TP_T):
+        if sch != "bearer" and _is_bare_secret_token(sch, m[2]):
             return True
-        if sch == "basic" and len(t) >= 8 and len(t) % 4 == 0:
-            with suppress(ValueError, UnicodeError):
-                d = base64.b64decode(t, validate=True).decode("utf-8")
-                if ":" in d and all(c == "\t" or 0x20 <= ord(c) <= 0x7E for c in d):
-                    return True
     if not carrier or _argv_has_secrets(val):
         return carrier
     return ("\n" in val or "\r" in val) and any(
@@ -279,12 +356,18 @@ def _put(out: dict[Any, Any], k: Any, orig: Any, val: Any) -> None:
 def _rn_dict(k: str, v: Any, drop: Any, ao: bool, pr: frozenset[str]) -> Any:
     if k == "api_tokens":
         if not isinstance(v, list):
-            return _rn({x: y for x, y in v.items() if x != "input"}, drop, ao, pr)
+            return _rn(
+                {x: y for x, y in v.items() if str(x).lower() != "input"}, drop, ao, pr
+            )
         toks = []
         for e in v:
             if not isinstance(e, str):
                 isd = isinstance(e, dict)
-                d = {x: y for x, y in e.items() if x != "input"} if isd else e
+                d = (
+                    {x: y for x, y in e.items() if str(x).lower() != "input"}
+                    if isd
+                    else e
+                )
                 if (rd := _rn(d, drop, ao, pr)) or not isd:
                     toks.append(rd)
         return toks
@@ -292,29 +375,32 @@ def _rn_dict(k: str, v: Any, drop: Any, ao: bool, pr: frozenset[str]) -> Any:
         return {
             fk: _rn(fv, drop)
             for fk, fv in v.items()
-            if str(fk).replace("-", "_").lower() not in drop
-            and not _bad_file(str(fk), fv)
+            if _norm_key(fk) not in drop and not _bad_file(str(fk), fv)
         }
     if k == "parameters":
         rp: dict[Any, Any] = {}
         for ck, cv in v.items():
-            cl = str(ck).replace("-", "_").lower()
-            bad_k = not ao and (cl in drop or (cl not in pr and is_sensitive_field(cl)))
+            nk = str(ck).replace("-", "_")
+            cl = _norm_key(ck)
+            bad_k = not ao and (cl in drop or (cl not in pr and is_sensitive_field(nk)))
             bad_v = isinstance(cv, (list, str)) and _argv_has_secrets(cv, True)
             if not bad_k and not bad_v:
                 _put(rp, ck, cv, _rn(cv, drop, ao, pr))
         return rp
-    rcc = _rn({x: y for x, y in v.items() if x != "env"}, drop, ao, pr)
-    if isinstance((ev := v.get("env")), dict):
-        re_env = {}
-        for ek, evv in ev.items():
-            nk = str(ek).replace("-", "_")
-            bad = nk.lower() in drop or is_sensitive_field(nk)
-            if not (bad or (isinstance(evv, str) and _scan_rhs(evv, urls=True)[1])):
-                _put(re_env, ek, evv, _rn(evv, drop))
-        _put(rcc, "env", ev, re_env)
-    elif "env" in v:
-        rcc["env"] = _rn(ev, drop, ao, pr)
+    rcc = _rn({x: y for x, y in v.items() if str(x).lower() != "env"}, drop, ao, pr)
+    for env_k, ev in v.items():
+        if str(env_k).lower() != "env":
+            continue
+        if isinstance(ev, dict):
+            re_env = {}
+            for ek, evv in ev.items():
+                nk = str(ek).replace("-", "_")
+                bad = _norm_key(ek) in drop or is_sensitive_field(nk)
+                if not (bad or (isinstance(evv, str) and _scan_rhs(evv, urls=True)[1])):
+                    _put(re_env, ek, evv, _rn(evv, drop))
+            _put(rcc, env_k, ev, re_env)
+        elif not (isinstance(ev, (list, str)) and _argv_has_secrets(ev, True)):
+            rcc[env_k] = _rn(ev, drop, ao, pr)
     return rcc
 
 
@@ -326,19 +412,20 @@ def _rn(val: Any, drop: Any, ao: bool = False, pr: frozenset[str] = frozenset())
     out: dict[str, Any] = {}
     for k, v in val.items():
         fn = str(k).replace("-", "_")
-        fl, kp = fn.lower(), fn.lower() in pr
+        fl = _norm_key(k)
+        kp = fl in pr
         if fl in drop or (not ao and not kp and is_sensitive_field(fn)):
             continue
-        if not kp and fn in _AC and _argv_has_secrets(v, fn in _AU):
+        if not kp and fl in _AC and _argv_has_secrets(v, fl in _AU):
             continue
         ex = not ao and not kp
-        if ex and fn == "api_tokens" and not isinstance(v, (dict, list)):
+        if ex and fl == "api_tokens" and not isinstance(v, (dict, list)):
             continue
-        sp = fn == "parameters" or (not ao and fn == "cache_config")
-        tok = ex and fn == "api_tokens" and isinstance(v, (dict, list))
-        use_d = tok or (isinstance(v, dict) and (sp or (ex and fn == "files")))
+        sp = fl == "parameters" or (not ao and fl == "cache_config")
+        tok = ex and fl == "api_tokens" and isinstance(v, (dict, list))
+        use_d = tok or (isinstance(v, dict) and (sp or (ex and fl == "files")))
         _put(
-            out, k, v, _rn_dict(fn, v, drop, ao, pr) if use_d else _rn(v, drop, ao, pr)
+            out, k, v, _rn_dict(fl, v, drop, ao, pr) if use_d else _rn(v, drop, ao, pr)
         )
     return out
 
@@ -351,8 +438,9 @@ def redact_sensitive_fields(
     preserve_keys: Any = frozenset(),
 ) -> Any:
     """Remove credential fields or inspect only argv carriers in error reports."""
-    pr = frozenset(str(k).replace("-", "_").lower() for k in preserve_keys)
-    return _rn(value, drop_fields, argument_fields_only, pr)
+    drop = frozenset(_norm_key(k) for k in drop_fields)
+    pr = frozenset(_norm_key(k) for k in preserve_keys)
+    return _rn(value, drop, argument_fields_only, pr)
 
 
 def _map_strs(x: Any, f: Any) -> Any:
@@ -385,15 +473,16 @@ def _public_url(m: re.Match[str], keep: bool = False) -> str:
         p = urlsplit(m[0])
         ok = p.username is None and not p.query and not p.fragment
         if p.scheme and p.netloc and (not keep or ok):
-            return m[0] if keep else f"{p.scheme}://{p.netloc.rsplit('@', 1)[-1]}"
+            return (
+                m[0] if keep else f"{p.scheme}://{p.netloc.rsplit('@', 1)[-1]}{p.path}"
+            )
     return "[REDACTED_URL]"
 
 
 def _redact_url_str(text: str, keep: bool) -> str:
-    if _AH.match(text.lstrip()):
-        return "[REDACTED_CREDENTIAL]"
     s = _URL.sub(lambda m: _public_url(m, keep), text)
-    return _URX.sub("[REDACTED_CREDENTIAL]", s)
+    s = _URX.sub("[REDACTED_CREDENTIAL]", s)
+    return _sub_bare_bt(s)
 
 
 def redact_url_credentials(value: Any, *, preserve_locations: bool = False) -> Any:
@@ -406,10 +495,12 @@ def _redact_rhs(
 ) -> Any:
     oq, inner = _unquote(raw)
     res = None
-    skip_colon = (
-        sep.startswith(":") and not oq and inner.rstrip(".,;:!?)]}").lower() in _PR_SET
+    skip_prose = (
+        (sep.startswith(":") or sep.isspace())
+        and not oq
+        and inner.rstrip(".,;:!?)]}").lower() in _PR_SET
     )
-    if inner not in _RM and not skip_colon:
+    if inner not in _RM and not skip_prose:
         if fn(key):
             res = f"{oq}[REDACTED]{oq}" if oq in ('\\"', "\\'") else "[REDACTED]"
         elif (rc := _scan_rhs(raw, fn=fn, red=True))[1]:
@@ -434,9 +525,13 @@ def scrub_log_text(
         body = ln.rstrip("\r\n")
         s, out, last, pos = _JKV.sub(_sub_j, body), [], 0, 0
         while (m := _LFG.search(s, pos)) is not None:
-            e, _ = scan_flag_rhs_span(s, m.end())
+            sep = s[m.end(2) : m.end()]
+            fk = m[2].lstrip("-")
             pos = m.end()
-            if e > pos and (rep := _redact_rhs(m[2].lstrip("-"), s[pos:e], fn)):
+            if sep.isspace() and fk.replace("-", "_").lower() in _SKIP_WS_FLAGS:
+                continue
+            e, _ = scan_flag_rhs_span(s, pos)
+            if e > pos and (rep := _redact_rhs(fk, s[pos:e], fn, sep=sep)):
                 out.extend((s[last:pos], rep))
                 last = pos = e
         s = "".join((*out, s[last:])) if last else s

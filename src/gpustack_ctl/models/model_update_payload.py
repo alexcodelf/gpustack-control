@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from dataclasses import field as dataclass_field
 from typing import Any
 
 from ..core import control_input as _ci
 from ..core import errors as _er
 from ..core import file_input as _fi
+from ..core import redaction as _rd
 from ..core import structured_input as _si
 from ..core import value_utils as _vu
 from ..deploy.creation_verification import expected_model_configuration as _emc
@@ -34,13 +36,19 @@ _NEST_CHK = (_NK0, ("scaling_schedule", {"paused"}))
 _BAD_KW, _D = ("$id", "$schema", "$dynamicRef", "$recursiveRef"), _er.DependencyError
 _MV = {"bool": ("true|false|null", "true|false"), "int": ("INTEGER|null", "INTEGER")}
 _MV["string"] = ("VALUE|null", "VALUE")
-_VMSGS_S = "sch_val=Model update value does not satisfy the Server request schema.;;req_obj=Model update request must be an object.;;patch_obj=Model update patch must be an object.;;patch_confl=Model update patch conflicts with explicit fields.;;any_set=Provide at least one model setting to update.;;unsup_f=GPUStack does not support the requested model update fields.;;ro_f=GPUStack declares the requested model update fields read-only.;;unrev_f=Server field definitions do not match the reviewed compatibility policy.;;p_json=Model update patch must be a JSON object.;;p_keys=Model update patch keys must be non-empty strings.;;p_prot=Model update patch contains server-managed fields.;;oa_req=GPUStack OpenAPI schema is required to validate unknown model update fields.;;p_unsup=Model update patch contains fields unsupported by GPUStack.;;set_unsup=GPUStack does not declare the requested model setting.;;set_ro=GPUStack declares the requested model setting read-only.;;nest_unsup=GPUStack does not declare the requested nested model fields.;;not_pers=GPUStack accepted the model update but did not persist all requested fields.;;src_unsup=GPUStack model source is unsupported for update payload construction.;;miss_name=GPUStack model is missing required field name.;;miss_src=GPUStack model is missing required field source.;;bad_src_id=Source identity fields do not match the selected source.;;pj_max=Model update patch exceeds the input size limit.;;pj_obj=--patch-json must contain a JSON object.;;bp_arr=--backend-parameters-json must contain a JSON string array.;;sch_unavail=GPUStack model update request schema cannot be resolved safely.;;oa_unavail=GPUStack OpenAPI schema is unavailable; model update fields cannot be validated.;;m_sch=The Server computes replicas from an enabled scaling schedule; disable the schedule before setting replicas explicitly.;;m_rt=Success verifies saved settings; instance replacement and runtime verification are separate operations.;;m_pt=Use a sparse JSON object for multiple fields; omission preserves a field and explicit null clears a nullable field.;;m_bp=Replace backend parameters with one value. Repeat this option for multiple values; use --backend-parameter=--flag for values that start with '--'.;;m_bpj=Replace backend parameters with a JSON string array or null.;;m_dist=Distribute inference across Workers: true, false, or null to clear. New deployments also accept auto.;;m_plc=Placement strategy: binpack or spread. Omission preserves the existing value.;;h_pj=Apply a sparse JSON object patch for fields supported by GPUStack.;;h_pf=Apply a sparse JSON or YAML object patch read from PATH, or '-' for stdin.;;p_f_err=Unable to read model update patch file.;;p_f_type=--patch-file must contain a JSON or YAML mapping object."
+_VMSGS_S = "sch_val=Model update value does not satisfy the Server request schema.;;req_obj=Model update request must be an object.;;patch_obj=Model update patch must be an object.;;patch_confl=Model update patch conflicts with explicit fields.;;any_set=Provide at least one model setting to update.;;unsup_f=GPUStack does not support the requested model update fields.;;ro_f=GPUStack declares the requested model update fields read-only.;;unrev_f=Server field definitions do not match the reviewed compatibility policy.;;p_json=Model update patch must be a JSON object.;;p_keys=Model update patch keys must be non-empty strings.;;p_prot=Model update patch contains server-managed fields.;;oa_req=GPUStack OpenAPI schema is required to validate unknown model update fields.;;p_unsup=Model update patch contains fields unsupported by GPUStack.;;set_unsup=GPUStack does not declare the requested model setting.;;set_ro=GPUStack declares the requested model setting read-only.;;nest_unsup=GPUStack does not declare the requested nested model fields.;;not_pers=GPUStack accepted the model update but did not persist all requested fields.;;src_unsup=GPUStack model source is unsupported for update payload construction.;;miss_name=GPUStack model is missing required field name.;;miss_src=GPUStack model is missing required field source.;;bad_src_id=Source identity fields do not match the selected source.;;pj_max=Model update patch exceeds the input size limit.;;pj_obj=--patch-json must contain a JSON object.;;bp_arr=--backend-parameters-json must contain a JSON string array.;;sch_unavail=GPUStack model update request schema cannot be resolved safely.;;oa_unavail=GPUStack OpenAPI schema is unavailable; model update fields cannot be validated.;;m_sch=The Server computes replicas from an enabled scaling schedule; disable the schedule before setting replicas explicitly.;;m_rt=Success verifies saved settings; instance replacement and runtime verification are separate operations.;;m_pt=Use a sparse JSON object for multiple fields; omission preserves a field and explicit null clears a nullable field.;;m_bp=Replace backend parameters with one value. Repeat this option for multiple values; use --backend-parameter=--flag for values that start with '--'.;;m_bpj=Replace backend parameters with a JSON string array or null.;;m_sbp=Add or replace one backend parameter while preserving others; repeat for multiple entries and use --set-backend-parameter=--flag for values starting with '--'.;;m_rbp=Remove one backend parameter by flag name ('--flag') or exact entry ('--flag=VALUE'); repeat for multiple removals and use --remove-backend-parameter=--flag.;;m_senv=Set one environment variable as KEY=VALUE while preserving others; repeat for multiple keys.;;m_uenv=Remove one environment variable by KEY while preserving others; repeat for multiple keys.;;bp_inc_confl=--set-backend-parameter and --remove-backend-parameter cannot combine with --backend-parameters-json, --backend-parameter, or backend_parameters.;;bp_dup=Duplicate backend parameter option in --set-backend-parameter or --remove-backend-parameter.;;bp_sr_confl=--set-backend-parameter and --remove-backend-parameter cannot target the same parameter.;;bp_item=Backend parameter must be '--flag' or '--flag=VALUE' on a single line (do not combine flag and value with spaces in one token).;;bp_rem=Backend parameter removal must specify a single-line '--flag' or '--flag=VALUE' (do not combine flag and value with spaces in one token).;;bp_sec=Backend parameters contain sensitive credentials or unsafe plugin options.;;bp_lim=Backend parameters exceed size limits (at most 128 items and 8192 characters).;;bp_inv=Backend parameters contain invalid syntax, control characters, or duplicate options.;;bp_cc=Backend parameter compilation-config contains invalid JSON.;;img_bv_both=Cannot set both image_name and backend_version; clear one field with null or switch backend.;;img_bv_cur_bv=Cannot set image_name while backend_version is set on the model; also clear backend_version with null or switch backend.;;img_bv_cur_img=Cannot set backend_version while image_name is set on the model; also clear image_name with null or switch backend.;;env_inc_confl=--set-env and --unset-env cannot combine with --env-json or env.;;env_kv=--set-env entries must use KEY=VALUE with a non-empty single-line key.;;env_dup=Duplicate key in --set-env or --unset-env.;;env_confl=--set-env and --unset-env cannot target the same key.;;env_key=--unset-env must specify a non-empty single-line key without '='.;;env_sec=Environment variable update contains sensitive field names or inline secrets.;;env_lim=Environment variables exceed size limits (at most 128 entries and 8192 characters).;;m_dist=Distribute inference across Workers: true, false, or null to clear. New deployments also accept auto.;;m_plc=Placement strategy: binpack or spread. Omission preserves the existing value.;;h_pj=Apply a sparse JSON object patch for fields supported by GPUStack.;;h_pf=Apply a sparse JSON or YAML object patch read from PATH, or '-' for stdin.;;p_f_err=Unable to read model update patch file.;;p_f_type=--patch-file must contain a JSON or YAML mapping object."
 _VMSGS = dict(p.split("=", 1) for p in _VMSGS_S.split(";;"))
 _err, _vr = _cfg._errs(_VMSGS)
 _MB = _fi.MAX_RECORD_BYTES
 _PKW = {"allow_stdin": True, "require_private": False, "max_bytes": _MB}
 _PKW |= {"invalid_reason": "patch_input_invalid", "error_message": _VMSGS["p_f_err"]}
 _PKW["type_error_message"] = _VMSGS["p_f_type"]
+
+
+_LEGACY_BP_OPT = re.compile(
+    r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:(?:=| +)(.*))?",
+    re.A,
+)
 
 
 class _Unset:
@@ -199,26 +207,231 @@ def validate_patch_value(field, value, schema):
         raise _err("sch_val", "schema_value_invalid", **kw)
 
 
+def _bp_canon(name: str) -> str:
+    return "enforce-eager" if name == "no-enforce-eager" else name
+
+
+def _parse_bp_option(
+    raw: Any, *, allow_value: bool = True, field: str
+) -> tuple[str, str | None]:
+    msg_k = "bp_item" if field == "set_backend_parameters" else "bp_rem"
+    _vr(
+        not isinstance(raw, str) or _cfg._ctl(raw) or not raw.strip(),
+        msg_k,
+        field=field,
+    )
+    m = _cfg._OPTION.fullmatch(raw)
+    _vr(m is None, msg_k, field=field)
+    name, arg = m.groups()
+    _vr(not allow_value and arg is not None, "bp_rem", field=field, parameter=raw)
+    return _bp_canon(name), arg
+
+
+def _validate_bp_security_and_limits(values: list[str], backend: Any) -> None:
+    issue = _cfg.backend_parameters_issue(values, backend)
+    if issue in {"redacted_secret", "unsafe_value"}:
+        raise _err("bp_sec", issue, field="backend_parameters")
+    if issue is not None:
+        too_big = isinstance(values, list) and (
+            len(values) > 128
+            or (
+                all(isinstance(s, str) for s in values) and sum(map(len, values)) > 8192
+            )
+        )
+        if too_big:
+            raise _err("bp_lim", issue, field="backend_parameters")
+        bad_el = not isinstance(values, list) or any(_cfg._ctl(s) for s in values)
+        ok_b = backend is None or isinstance(backend, str)
+        if not bad_el and ok_b and _cfg.backend_parameter_items(values) is not None:
+            raise _err("bp_cc", issue, field="backend_parameters")
+        raise _err("bp_inv", issue, field="backend_parameters")
+
+
+def _norm_legacy_bp_tok(tok: str) -> str:
+    if _cfg._OPTION.fullmatch(tok) is not None:
+        return tok
+    if (m := _LEGACY_BP_OPT.fullmatch(tok)) is not None:
+        name, arg = m.groups()
+        if arg is not None:
+            return f"--{name}={arg}"
+    return tok
+
+
+def _validate_env_security_and_limits(
+    env_map: Mapping[str, str], *, check_secrets: bool
+) -> None:
+    if _cfg.environment_issue(dict(env_map)) is not None:
+        raise _err("env_kv", "invalid_environment", field="env")
+    total = sum(len(k) + len(v) for k, v in env_map.items())
+    if len(env_map) > 128 or total > 8192:
+        raise _err("env_lim", "invalid_environment", field="env")
+    if not check_secrets:
+        return
+    for k, v in env_map.items():
+        line = f"{k}={v}"
+        low = v.strip().lower()
+        tok = (
+            "/" not in low
+            and len(low) >= 12
+            and low.startswith(
+                (
+                    "sk-",
+                    "pk-",
+                    "rk-",
+                    "hf_",
+                    "ghp_",
+                    "gho_",
+                    "glpat-",
+                    "xoxb-",
+                    "xoxp-",
+                    "gsk-",
+                    "akia",
+                )
+            )
+        )
+        red = _rd.redact_sensitive_fields({k: v}) != {k: v}
+        inl = _rd.scrub_log_text(line, preserve_url_locations=True) != line
+        url = _rd.redact_url_credentials(v, preserve_locations=True) != v
+        if red or inl or url or tok:
+            raise _err("env_sec", "redacted_secret", field="env")
+
+
+def _span_matches_removal(
+    toks: list[str], canon: str | None, rem_canon: str, rem_arg: str | None
+) -> bool:
+    if canon != rem_canon:
+        return False
+    if rem_arg is None:
+        return True
+    if len(toks) == 2:
+        return toks[1] == rem_arg
+    norm = _norm_legacy_bp_tok(toks[0])
+    m = _cfg._OPTION.fullmatch(norm)
+    return m is not None and m.group(2) == rem_arg
+
+
+def parse_set_env_entries(raw_entries: Any) -> dict[str, str]:
+    """Parse repeatable KEY=VALUE entries for --set-env into a mapping."""
+    if raw_entries in (None, UNSET):
+        return {}
+    _vr(not isinstance(raw_entries, (list, tuple)), "env_kv", option="--set-env")
+    senv: dict[str, str] = {}
+    for raw in raw_entries:
+        _vr(not isinstance(raw, str) or "=" not in raw, "env_kv", option="--set-env")
+        k, _, v = raw.partition("=")
+        bad_e = not k.strip() or _cfg._ctl(k) or _cfg._ctl(v)
+        _vr(bad_e, "env_kv", option="--set-env")
+        _vr(k in senv, "env_dup", option="--set-env", key=k)
+        senv[k] = v
+    return senv
+
+
 @dataclass(frozen=True, slots=True)
 class ModelUpdateRequest:
-    """Explicit fields and sparse patch for one model update."""
+    """Explicit fields, sparse patch, and incremental edits for one model update."""
 
     values: Mapping[str, Any] = dataclass_field(default_factory=dict)
     patch: Mapping[str, Any] = dataclass_field(default_factory=dict)
+    set_backend_parameters: tuple[str, ...] = ()
+    remove_backend_parameters: tuple[str, ...] = ()
+    set_env: Mapping[str, str] = dataclass_field(default_factory=dict)
+    unset_env: tuple[str, ...] = ()
+    _bp_validated: InitVar[bool] = dataclass_field(default=False, kw_only=True)
 
-    def __post_init__(self):
+    def __post_init__(self, _bp_validated: bool):
         _vr(not isinstance(self.values, Mapping), "req_obj", field="overrides")
         _vr(not isinstance(self.patch, Mapping), "patch_obj", field="patch")
+        bad_sbp = not isinstance(self.set_backend_parameters, (list, tuple))
+        _vr(bad_sbp, "bp_item", field="set_backend_parameters")
+        bad_rbp = not isinstance(self.remove_backend_parameters, (list, tuple))
+        _vr(bad_rbp, "bp_rem", field="remove_backend_parameters")
+        _vr(not isinstance(self.set_env, Mapping), "env_kv", field="set_env")
+        bad_uenv = not isinstance(self.unset_env, (list, tuple))
+        _vr(bad_uenv, "env_key", field="unset_env")
+        sbp = tuple(self.set_backend_parameters)
+        rbp = tuple(self.remove_backend_parameters)
+        senv = dict(self.set_env)
+        uenv = tuple(self.unset_env)
+        seen_sbp: set[str] = set()
+        for item in sbp:
+            ck, _ = _parse_bp_option(
+                item, allow_value=True, field="set_backend_parameters"
+            )
+            _vr(
+                ck in seen_sbp, "bp_dup", field="set_backend_parameters", parameter=item
+            )
+            seen_sbp.add(ck)
+        if sbp:
+            _validate_bp_security_and_limits(list(sbp), None)
+        seen_rbp: dict[str, set[str | None]] = {}
+        for item in rbp:
+            ck, rarg = _parse_bp_option(
+                item, allow_value=True, field="remove_backend_parameters"
+            )
+            prev = seen_rbp.setdefault(ck, set())
+            dup = bool(prev) if rarg is None else (None in prev or rarg in prev)
+            _vr(
+                dup,
+                "bp_dup",
+                field="remove_backend_parameters",
+                parameter=item,
+            )
+            prev.add(rarg)
+        _vr(
+            bool(seen_sbp & seen_rbp.keys()),
+            "bp_sr_confl",
+            fields=sorted(seen_sbp & seen_rbp.keys()),
+        )
+        for k, v in senv.items():
+            bad_e = not isinstance(k, str) or not isinstance(v, str)
+            bad_e = bad_e or not k.strip() or "=" in k or _cfg._ctl(k) or _cfg._ctl(v)
+            _vr(bad_e, "env_kv", field="set_env")
+        if senv:
+            _validate_env_security_and_limits(senv, check_secrets=True)
+        seen_uenv: set[str] = set()
+        for k in uenv:
+            bad_u = not isinstance(k, str) or not k.strip() or "=" in k or _cfg._ctl(k)
+            _vr(bad_u, "env_key", field="unset_env")
+            _vr(k in seen_uenv, "env_dup", field="unset_env", key=k)
+            seen_uenv.add(k)
+        _vr(
+            bool(senv.keys() & seen_uenv),
+            "env_confl",
+            fields=sorted(senv.keys() & seen_uenv),
+        )
         nv = validate_model_update_request(self.values) if self.values else {}
         np = validate_model_update_patch(self.patch)
         _vr(bool(ov := sorted(set(nv).intersection(np))), "patch_confl", fields=ov)
         merged = {**nv, **np}
+        if (bp_val := merged.get("backend_parameters")) is not None and not (
+            sbp or rbp or _bp_validated
+        ):
+            _validate_bp_security_and_limits(bp_val, None)
+        _vr(
+            "backend_parameters" in merged and bool(sbp or rbp),
+            "bp_inc_confl",
+            field="backend_parameters",
+        )
+        _vr("env" in merged and bool(senv or uenv), "env_inc_confl", field="env")
         sched = merged.get("scaling_schedule")
         bad_s = isinstance(sched, dict) and sched.get("enabled") is True
         _vr(bad_s and "replicas" in merged, "m_sch", _SCH_R, fields=_SCH_FS)
-        _vr(not nv and not np, "any_set")
+        has_inc = bool(sbp or rbp or senv or uenv)
+        _vr(not nv and not np and not has_inc, "any_set")
         object.__setattr__(self, "values", nv)
         object.__setattr__(self, "patch", np)
+        object.__setattr__(self, "set_backend_parameters", sbp)
+        object.__setattr__(self, "remove_backend_parameters", rbp)
+        object.__setattr__(self, "set_env", senv)
+        object.__setattr__(self, "unset_env", uenv)
+
+    def has_incremental_edits(self) -> bool:
+        return bool(
+            self.set_backend_parameters
+            or self.remove_backend_parameters
+            or self.set_env
+            or self.unset_env
+        )
 
     def as_dict(self):
         return dict(self.values)
@@ -228,6 +441,129 @@ class ModelUpdateRequest:
 
     def all_values(self):
         return {**self.values, **self.patch}
+
+
+def resolve_incremental_model_update(
+    model: Mapping[str, Any], request: ModelUpdateRequest
+) -> tuple[ModelUpdateRequest, list[dict[str, Any]]]:
+    """Resolve incremental backend_parameters and env edits against the current model."""
+    if not request.has_incremental_edits():
+        return request, []
+    vals = dict(request.values)
+    warns: list[dict[str, Any]] = []
+    gf = _vu.get_field
+    did_inc_bp = bool(
+        request.set_backend_parameters or request.remove_backend_parameters
+    )
+    if did_inc_bp:
+        cur_raw = gf(model, "backend_parameters", None)
+        bad_cur = cur_raw is not None and (
+            not isinstance(cur_raw, list)
+            or any(not isinstance(x, str) for x in cur_raw)
+        )
+        _vr(bad_cur, "bp_inv", "invalid_backend_parameters", field="backend_parameters")
+        spans: list[tuple[list[str], str | None]] = []
+        cur_list = list(cur_raw) if isinstance(cur_raw, list) else []
+        i = 0
+        while i < len(cur_list):
+            tok = cur_list[i]
+            if (m := _LEGACY_BP_OPT.fullmatch(tok)) is not None:
+                name, arg = m.groups()
+                cn = _bp_canon(name)
+                if (
+                    arg is None
+                    and i + 1 < len(cur_list)
+                    and not cur_list[i + 1].startswith("--")
+                ):
+                    spans.append(([tok, cur_list[i + 1]], cn))
+                    i += 2
+                else:
+                    spans.append(([tok], cn))
+                    i += 1
+            else:
+                spans.append(([tok], None))
+                i += 1
+        removed_any = False
+        for rem_raw in request.remove_backend_parameters:
+            rk, rarg = _parse_bp_option(
+                rem_raw, allow_value=True, field="remove_backend_parameters"
+            )
+            kept = [
+                (toks, c)
+                for toks, c in spans
+                if not _span_matches_removal(toks, c, rk, rarg)
+            ]
+            if len(kept) == len(spans):
+                safe_p = (
+                    "[REDACTED]" if _rd.has_credential_arguments([rem_raw]) else rem_raw
+                )
+                warns.append(
+                    {
+                        "code": "backend_parameter_not_found",
+                        "message": f"Backend parameter {safe_p} was not set on this model.",
+                        "details": {"parameter": safe_p},
+                    }
+                )
+            else:
+                spans = kept
+                removed_any = True
+        for set_raw in request.set_backend_parameters:
+            sk, _ = _parse_bp_option(
+                set_raw, allow_value=True, field="set_backend_parameters"
+            )
+            idx = next((j for j, (_, c) in enumerate(spans) if c == sk), None)
+            if idx is None:
+                spans.append(([set_raw], sk))
+            else:
+                spans = [
+                    ([set_raw], sk) if j == idx else (toks, c)
+                    for j, (toks, c) in enumerate(spans)
+                    if j == idx or c != sk
+                ]
+        merged_bp = [t for toks, _ in spans for t in toks]
+        if cur_raw is None and not request.set_backend_parameters and not removed_any:
+            vals["backend_parameters"] = None
+        else:
+            vals["backend_parameters"] = merged_bp
+            backend = gf(model, "backend", None)
+            if (
+                len(merged_bp) > 128
+                or any(_cfg._ctl(s) for s in merged_bp)
+                or sum(map(len, merged_bp)) > 8192
+            ):
+                _validate_bp_security_and_limits(merged_bp, backend)
+            check_bp = [_norm_legacy_bp_tok(t) for t in merged_bp]
+            _validate_bp_security_and_limits(check_bp, backend)
+    if request.set_env or request.unset_env:
+        cur_env_raw = gf(model, "env", None)
+        _vr(
+            cur_env_raw is not None and _cfg.environment_issue(cur_env_raw) is not None,
+            "env_kv",
+            field="env",
+        )
+        merged_env = dict(cur_env_raw) if isinstance(cur_env_raw, Mapping) else {}
+        removed_env = False
+        for uk in request.unset_env:
+            if uk not in merged_env:
+                warns.append(
+                    {
+                        "code": "env_key_not_found",
+                        "message": f"Environment variable {uk} was not set on this model.",
+                        "details": {"key": uk},
+                    }
+                )
+            else:
+                del merged_env[uk]
+                removed_env = True
+        merged_env.update(request.set_env)
+        if cur_env_raw is None and not request.set_env and not removed_env:
+            vals["env"] = None
+        else:
+            vals["env"] = merged_env
+            _validate_env_security_and_limits(merged_env, check_secrets=False)
+    return ModelUpdateRequest(
+        vals, patch=request.patch, _bp_validated=did_inc_bp
+    ), warns
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,6 +712,28 @@ def build_model_update_payload(model, *, overrides=None):
     if df not in norm and (obs := gf(model, df, UNSET)) is not UNSET:
         payload[df] = js(obs)
     be = s_n(gf(model, "backend"), coerce=True, allow_enum=True)
+    has_img = "image_name" in norm and norm["image_name"] is not None
+    has_bv = "backend_version" in norm and norm["backend_version"] is not None
+    be_new = (
+        s_n(norm.get("backend"), coerce=True, allow_enum=True)
+        if "backend" in norm
+        else None
+    )
+    be_sw = be_new is not None and be_new != be
+    cur_bv = bool(gf(model, "backend_version"))
+    cur_img = bool(gf(model, "image_name"))
+    clr_bv = "backend_version" in norm and norm["backend_version"] is None
+    clr_img = "image_name" in norm and norm["image_name"] is None
+    c1 = has_img and has_bv
+    c2 = has_img and cur_bv and not cur_img and not be_sw and not clr_bv
+    c3 = has_bv and cur_img and not be_sw and not clr_img
+    if c1 or c2 or c3:
+        mk = "img_bv_both" if c1 else ("img_bv_cur_bv" if c2 else "img_bv_cur_img")
+        raise _err(
+            mk,
+            "image_backend_version_conflict",
+            fields=["backend_version", "image_name"],
+        )
     no_be = "backend" not in norm and be == "Custom"
     if no_be and (gf(model, "run_command") or gf(model, "image_name")):
         payload["backend"] = "Custom"
@@ -423,6 +781,30 @@ def register_model_update_options(parser):
     rp.add_argument("--backend-parameters-json", help=_VMSGS["m_bpj"])
     bkw = {"action": "append", "dest": "backend_parameters", "help": _VMSGS["m_bp"]}
     rp.add_argument("--backend-parameter", **bkw)
+    rt.add_argument(
+        "--set-backend-parameter",
+        action="append",
+        dest="set_backend_parameters",
+        help=_VMSGS["m_sbp"],
+    )
+    rt.add_argument(
+        "--remove-backend-parameter",
+        action="append",
+        dest="remove_backend_parameters",
+        help=_VMSGS["m_rbp"],
+    )
+    rt.add_argument(
+        "--set-env",
+        action="append",
+        dest="set_env",
+        help=_VMSGS["m_senv"],
+    )
+    rt.add_argument(
+        "--unset-env",
+        action="append",
+        dest="unset_env",
+        help=_VMSGS["m_uenv"],
+    )
     for f, spec in _MU.items():
         if f == "backend_parameters" or spec.cli_flag is None:
             continue
@@ -510,4 +892,25 @@ def build_model_update_request(args):
         vals["backend_parameters"] = bp
     elif rep is not None and rep is not UNSET:
         vals["backend_parameters"] = list(rep)
-    return ModelUpdateRequest(vals, patch=_parse_update_patch(args))
+    sbp_raw = getattr(args, "set_backend_parameters", None)
+    rbp_raw = getattr(args, "remove_backend_parameters", None)
+    senv_raw = getattr(args, "set_env", None)
+    uenv_raw = getattr(args, "unset_env", None)
+    sbp = () if sbp_raw in (None, UNSET) else tuple(sbp_raw)
+    rbp = () if rbp_raw in (None, UNSET) else tuple(rbp_raw)
+    senv = parse_set_env_entries(senv_raw)
+    uenv = () if uenv_raw in (None, UNSET) else tuple(uenv_raw)
+    seen_u: set[str] = set()
+    for k in uenv:
+        bad_u = not isinstance(k, str) or not k.strip() or "=" in k or _cfg._ctl(k)
+        _vr(bad_u, "env_key", option="--unset-env")
+        _vr(k in seen_u, "env_dup", option="--unset-env", key=k)
+        seen_u.add(k)
+    return ModelUpdateRequest(
+        vals,
+        patch=_parse_update_patch(args),
+        set_backend_parameters=sbp,
+        remove_backend_parameters=rbp,
+        set_env=senv,
+        unset_env=uenv,
+    )

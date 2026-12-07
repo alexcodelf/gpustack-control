@@ -1,12 +1,16 @@
 """Route-level access info and scoped inference API key helpers."""
 
 import json
+import os
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from ..clients.gpustack_adapter import adapt_client
 from ..core import errors as E
+from ..core import file_input as FI
 from ..core import redaction as RD
 from ..core import value_utils as VU
 from . import write_workflow as WW
@@ -168,7 +172,11 @@ def delete_api_key_once(adapter: Any, key_id: int, **opts: Any) -> dict[str, Any
             raise E.DependencyError(_E["inv"])
         return {"deleted": not any(i["id"] == key_id for i in items)}
 
-    kw: dict[str, Any] = {"resource": "api-keys", "item_id": key_id}
+    kw: dict[str, Any] = {
+        "resource": "api-keys",
+        "item_id": key_id,
+        "url": opts.get("url", ""),
+    }
     if opts.get("verify_requested_scope", True):
         kw["before_write"] = lambda: require_api_key_write_scope(adapter, key_id)
     kw["write"] = lambda: adapter.request("DELETE", f"/v2/api-keys/{key_id}")
@@ -227,13 +235,7 @@ def _resolve_route(client, route_name, *, require_effective_name=False):
     return {**out, "bound_models": sc(models), "bound_providers": sc(provs)}, warns
 
 
-def _validate_or_cleanup(adp, api_key, scope, allowed):
-    pl = {"scope": scope, "allowed_model_names": allowed}
-    eorg = adp.requested_organization_id()
-    try:
-        return validate_created_key(api_key, pl, expected_owner_principal_id=eorg)
-    except E.ValidationError as err:
-        reason = err.details["reason"]
+def _cleanup_created_key(adp: Any, api_key: Any) -> tuple[int | None, dict[str, Any]]:
     key = api_key if isinstance(api_key, dict) else {}
     kid = WW.pos_id(key.get("id"))
     cln: dict[str, Any] = {"attempted": kid is not None, "succeeded": None}
@@ -247,6 +249,18 @@ def _validate_or_cleanup(adp, api_key, scope, allowed):
             cln.update(exc.data)
             cln["succeeded"] = False if cln["request_outcome"] == "failed" else None
             cln["error"] = {"code": exc.code, "message": exc.message}
+    return kid, cln
+
+
+def _validate_or_cleanup(adp, api_key, scope, allowed):
+    pl = {"scope": scope, "allowed_model_names": allowed}
+    eorg = adp.requested_organization_id()
+    try:
+        return validate_created_key(api_key, pl, expected_owner_principal_id=eorg)
+    except E.ValidationError as err:
+        reason = err.details["reason"]
+    key = api_key if isinstance(api_key, dict) else {}
+    kid, cln = _cleanup_created_key(adp, key)
 
     def _sl(v):
         xs, fn = v if isinstance(v, list) else (), VU.string_or_none
@@ -293,22 +307,100 @@ def _access_payload(*, route, access_url, api_key_value, api_key):
     return res if api_key is None else {**res, "api_key": api_key}
 
 
+def _validate_save_key_dry_run(path: Any) -> str:
+    raw = str(path) if isinstance(path, (str, Path)) else ""
+    st = raw.strip()
+    if not st or st == "-" or any(c in raw for c in "\n\r\x00"):
+        if st == "-":
+            m = "inference API key destination must name a local file path, not stdout."
+        elif any(c in raw for c in "\n\r\x00"):
+            m = "inference API key destination must be a single-line file path."
+        else:
+            m = "inference API key destination cannot be empty."
+        raise E.ValidationError(m, details={"reason": "invalid_output_path"})
+    dest = Path(os.path.abspath(Path(st).expanduser()))
+    if dest.exists() or os.path.lexists(dest):
+        m = "inference API key destination already exists; choose a new path."
+        raise E.ValidationError(
+            m, details={"reason": "destination_exists", "path": str(dest)}
+        )
+    anc = next((p for p in dest.parents if os.path.lexists(p) or p.exists()), None)
+    if anc is not None and not anc.is_dir():
+        m = "Cannot create inference API key file; choose a writable path."
+        raise E.ValidationError(
+            m, details={"reason": "destination_unavailable", "path": str(dest)}
+        )
+    return str(dest)
+
+
 def create_route_access(
     client: Any, *, management_base_url: str, route_name: str, **opts: Any
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Resolve a route and create a scoped inference API key."""
     key_name, desc = opts.get("key_name"), opts.get("description")
-    exp = opts.get("expires_in")
+    exp, save_key_to = opts.get("expires_in"), opts.get("save_key_to")
     validate_key_expiry(exp)
+    sk = _validate_save_key_dry_run(save_key_to) if save_key_to is not None else None
     route, warns = _resolve_route(client, route_name, require_effective_name=True)
     if not route.get("effective_name") or not route.get("identity_verified", False):
         raise E.ValidationError(_E["unv"], details={"route": route_name})
     access_url = VU.derive_inference_api_base(management_base_url)
     allowed = [route.get("effective_name") or route["name"]]
-    body: dict[str, Any] = {"name": key_name or f"gpustack-route-{route['name']}"}
+    default_name = f"gpustack-route-{route['name']}-{secrets.token_hex(3)}"
+    body: dict[str, Any] = {"name": key_name or default_name}
     body |= {"description": desc or _E["desc"], "scope": ["inference"]}
     body |= {"allowed_model_names": allowed, "expires_in": exp}
+    if opts.get("dry_run"):
+        pv = WW.dry_p("create", "POST", "/v2/api-keys", body)
+        out_dry = pv | {"route": route, "access_url": access_url}
+        if sk is not None:
+            out_dry["save_key_to"] = sk
+            if isinstance(out_dry.get("planned_request"), dict):
+                out_dry["planned_request"]["save_key_to"] = sk
+        return out_dry, warns
     adp = adapt_client(client)
+    if save_key_to is not None:
+        rkw = {
+            "mode": "w",
+            "encoding": "utf-8",
+            "label": "inference API key",
+            "create_parents": True,
+        }
+        with FI.reserve_private_file(save_key_to, **rkw) as res:
+            ak = create_api_key_once(adp, body)
+            raw = _validate_or_cleanup(adp, ak, ["inference"], allowed)
+            try:
+                res.stream.write(f"{raw}\n")
+                res.commit()
+            except OSError as exc:
+                kid, cln = _cleanup_created_key(adp, ak)
+                m = "Unable to finish writing inference API key."
+                kname = (
+                    RD.public_text_or_none(_sn(ak, "name"))
+                    if isinstance(ak, dict)
+                    else None
+                )
+                det: dict[str, Any] = {
+                    "reason": "destination_unavailable",
+                    "path": os.path.abspath(res.dest),
+                    "request_outcome": "succeeded",
+                    "api_key_id": kid,
+                    "api_key_name": kname,
+                    "cleanup": cln,
+                }
+                if cln["succeeded"] is not True:
+                    det["cleanup_required"] = True
+                raise E.ValidationError(m, details=det) from exc
+            saved_path = os.path.abspath(res.dest)
+        safe = WW.scrub_url({k: v for k, v in ak.items() if k != "value"})
+        safe["value"] = None
+        safe["saved_to"] = saved_path
+        safe["secret_redacted"] = True
+        kw = {"route": route, "access_url": access_url, "api_key_value": None}
+        out = _access_payload(**kw, api_key=safe)
+        out["key_file"] = saved_path
+        out["secret_redacted"] = True
+        return out, warns
     ak = create_api_key_once(adp, body)
     raw = _validate_or_cleanup(adp, ak, ["inference"], allowed)
     safe = WW.scrub_url({k: v for k, v in ak.items() if k != "value"})

@@ -11,7 +11,12 @@ from uuid import uuid4
 
 from ..clients.gpustack_adapter import adapt_client
 from ..core.errors import UserActionRequiredError, ValidationError
-from ..core.file_input import read_record_bytes, write_private_file_atomic
+from ..core.file_input import (
+    read_record_bytes,
+    read_record_bytes_with_privacy,
+    write_private_file_atomic,
+)
+from ..core.value_utils import strict_json_loads
 from ..deploy.deployment_identity import build_deployment_identity
 from ..resources.route_management import resolve_route_identity
 from . import configuration_identity as _ci
@@ -73,12 +78,31 @@ def read_snapshot_target(client, *, route_name, model_id, server_url, organizati
     return model, ident, warnings
 
 
+def _validate_benchmark_result(path: object) -> str:
+    if not isinstance(path, (str, Path)) or not str(path).strip() or str(path) == "-":
+        d = {"reason": "snapshot_reference_invalid"}
+        raise ValidationError("Benchmark result path is invalid.", details=d)
+    p = Path(path).expanduser()
+    try:
+        raw, _ = read_record_bytes_with_privacy(p, require_private=True)
+        val = strict_json_loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError, TypeError) as exc:
+        d = {"reason": "snapshot_reference_invalid", "path": str(p)}
+        msg = "Benchmark result must be a private 0600 JSON object file."
+        raise ValidationError(msg, details=d) from exc
+    if not isinstance(val, dict):
+        d = {"reason": "snapshot_reference_invalid", "path": str(p)}
+        raise ValidationError("Benchmark result must be a JSON object.", details=d)
+    return str(p.absolute())
+
+
 def create_snapshot(
     client, *, route_name, model_id, server_url, organization_id, path, **kw
 ):
     """Create and atomically write a private deployment configuration snapshot."""
     dest, bres = Path(path).expanduser().absolute(), kw.get("benchmark_result")
     _chk(not (dest.exists() or dest.is_symlink()), "snapshot_exists")
+    bm = _validate_benchmark_result(bres) if bres is not None else None
     tkw = {"route_name": route_name, "model_id": model_id, "server_url": server_url}
     tkw["organization_id"] = organization_id
     model, ident, warnings = read_snapshot_target(client, **tkw)
@@ -91,7 +115,6 @@ def create_snapshot(
     ext_req = _ci.EXTERNAL_CONFIGURATION_FIELDS - _ci.PRESERVED_CONFIGURATION_FIELDS
     evs = (None, {}, "")
     emp = sorted(f for f in ext_req if f not in cfg and model.get(f, 0) in evs)
-    bm = str(Path(bres).expanduser().absolute()) if bres else None
     now, ch = datetime.now(UTC).isoformat(), _ci.configuration_digest(cfg)
     na, mrs = rev.get("not_applicable_fields", []), {f: rm_r[f] for f in miss}
     v1 = (SNAPSHOT_VERSION, f"snapshot-{uuid4().hex}", now, ident, cfg, ch, rev)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from time import monotonic
 
 from ..clients.gpustack_adapter import adapt_client
 from ..core.errors import CLIError, UserActionRequiredError, ValidationError
@@ -19,9 +20,7 @@ _REQ_ID_F = _ci._w("server_url organization_id model_id route_id cluster_id targ
 _OPT_S = "target_bindings model_created_at owner_principal_id route_owner_principal_id"
 _OPT_ID_F = _ci._w(_OPT_S)
 _M_BLK = "Restoration evidence is incomplete or does not match the reviewed deployment."
-_M_SMK = (
-    "Smoke verification requires a finite timeout in (0, 3600] and 1-256 output tokens."
-)
+_M_SMK = "Smoke verification requires a finite timeout in (0, 86400] and 1-4096 output tokens."
 _M_KEY = "Restoration verification requires a restricted inference key."
 
 
@@ -45,7 +44,7 @@ def _req_cfg(exp, obs, sync=False):
         _blk("restore_configuration_" + c["status"], c["status"], c["fields"])
 
 
-def _observe(ad, plan, conn):
+def _observe(ad, plan, conn, *, read_timeout_s: float = 15.0):
     ident, after = plan["target_identity"], plan["configuration_after_revision"]
 
     def read():
@@ -63,7 +62,7 @@ def _observe(ad, plan, conn):
         return m, cur, rev
 
     try:
-        return bounded_read(5.0, read)
+        return bounded_read(read_timeout_s, read)
     except ReadDeadlineExpired:
         _blk("restore_observation_timeout", "unknown")
 
@@ -86,8 +85,8 @@ def verify_restoration(
     if not (chk.get("plan_kind") == "restore" or amc):
         raise ValidationError("Restoration verification requires a restore plan.")
     _dr.validate_wait_options(wait_timeout_seconds=to, wait_interval_seconds=iv)
-    ok_t = math.isfinite(sto) and 0 < sto <= 3600
-    if not (ok_t and type(smt) is int and 0 < smt <= 256):
+    ok_t = math.isfinite(sto) and 0 < sto <= 86400
+    if not (ok_t and type(smt) is int and 0 < smt <= 4096):
         raise ValidationError(_M_SMK)
     if not inference_api_key.strip():
         raise ValidationError(_M_KEY)
@@ -131,14 +130,30 @@ def verify_restoration(
     rep["inference_request_count"], rep["verification_phase"] = 0, "observation"
     rep["remote_consumption_unknown"] = rep["historical_benchmark_reused"] = False
     warnings = []
+    obs_to = min(30.0, max(5.0, to))
     try:
-        m, cid, rev = _observe(ad, chk, conn)
+        started_t = monotonic()
+
+        def _vprog(ph, msg):
+            if cb is not None:
+                el = round(max(0.0, monotonic() - started_t), 3)
+                cb(
+                    {
+                        "phase": ph,
+                        "elapsed_seconds": el,
+                        "identity": ident,
+                        "message": msg,
+                    }
+                )
+
+        m, cid, rev = _observe(ad, chk, conn, read_timeout_s=obs_to)
         rep["identity"], rep["verification_phase"] = cid, "credential"
         rep["configuration"] = {"status": "matched", "revision": rev}
         if not (rname := cid.get("effective_name") or cid.get("route_name")):
             _blk("restore_route_name_unknown", "unknown")
         ad.validate_restricted_inference_key(inference_api_key)
         rep["verification_phase"] = "runtime_before"
+        _vprog("runtime_before", "Observing pre-smoke runtime evidence.")
         rt_kw = {"path": rfile, "plan": chk, "applied_result": ar}
         rt = _ir.verify_runtime_configuration(client, **rt_kw)
         rep["runtime_configuration"], rep["verification_phase"] = rt, "readiness"
@@ -151,11 +166,12 @@ def verify_restoration(
         ok_m = rdn.get("model", {}).get("id") == ident["model_id"]
         if not (ok_w and ok_m) or rdn.get("route", {}).get("route_id") != rid:
             _blk("restore_readiness_unverified", "unknown")
-        _observe(ad, chk, conn)
+        _observe(ad, chk, conn, read_timeout_s=obs_to)
         rep["verification_phase"] = "smoke"
+        _vprog("smoke", "Running verification inference smoke.")
         skw = {"management_base_url": management_base_url, "route_name": rname}
         skw |= {"api_key": inference_api_key, "expected_route_id": rid}
-        skw |= {"timeout_seconds": sto, "max_tokens": smt}
+        skw |= {"timeout_seconds": sto, "max_tokens": smt, "allow_reasoning_only": True}
         smk, smk_w = _is.run_inference_smoke(client, **skw)
         cnt = smk.get("request_count")
         rep["smoke"], rep["inference_request_count"] = smk, cnt
@@ -163,15 +179,21 @@ def verify_restoration(
         rep["remote_consumption_unknown"] = smk.get("remote_consumption_unknown", dflt)
         warnings.extend(smk_w)
         ep = _is.SMOKE_ENDPOINT_PATHS.get(smk.get("protocol") or "chat_completions")
-        s_rt = smk.get("route", {})
+        raw_rt = smk.get("route")
+        s_rt = raw_rt if isinstance(raw_rt, Mapping) else {}
         ok_r = s_rt.get("route_id") == rid and s_rt.get("identity_verified") is True
         ok_s = smk.get("smoke_success") is True and cnt == 1 and ok_r and ep is not None
         bad_ep = smk.get("endpoint") != f"{derive_inference_api_base(durl)}{ep}"
-        if not ok_s or bad_ep or smk.get("model") != scrub_public_text(rname):
+        eff_m, ceff = s_rt.get("effective_model_name"), cid.get("effective_name")
+        ok_m = isinstance(eff_m, str) and bool(eff_m) and smk.get("model") == eff_m
+        exp_n = scrub_public_text(ceff if ceff else cid["route_name"])
+        obs_n = eff_m if ceff else s_rt.get("route_name")
+        if not ok_s or bad_ep or not ok_m or obs_n != exp_n:
             _blk("restore_smoke_unverified", "unknown")
         rep["verification_phase"] = "final_observation"
-        _, fid, rev = _observe(ad, chk, conn)
+        _, fid, rev = _observe(ad, chk, conn, read_timeout_s=obs_to)
         rep["verification_phase"] = "runtime_after"
+        _vprog("runtime_after", "Verifying post-smoke runtime evidence.")
         frt = _ir.verify_runtime_configuration(client, **rt_kw)
         rep["final_runtime_configuration"] = frt
         if not same_runtime_observation(rt, frt):

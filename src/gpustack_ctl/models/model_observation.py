@@ -277,7 +277,7 @@ def reset_model_file(client, *, file_id, yes=False, dry_run=False, url=""):
         return run_write(**rk)
     except _er.CLIError as err:
         if "recovery_command" in err.details:
-            cmd = "gpustackctl models files --output json"
+            cmd = f"gpustackctl models file-get --id {file_id} --output json"
             err.details["recovery_command"] = cmd
             if isinstance(err.data, dict):
                 err.data["recovery_command"] = cmd
@@ -574,8 +574,8 @@ class WaitProgress:
 
     def __init__(self, mode, *, pretty, stream=None, identity=None, label="deploy"):
         self.stream, self.label = stream if stream is not None else sys.stderr, label
-        m = mode or ("auto" if pretty else "quiet")
-        tty = self.stream.isatty() and os.environ.get("TERM") != "dumb"
+        m = mode or "auto"
+        tty = pretty and self.stream.isatty() and os.environ.get("TERM") != "dumb"
         self.mode = ("tty" if tty else "plain") if m == "auto" else m
         self.events = EventStream(self.stream, jsonl=True, identity=identity)
         self.last = self.emitted = None
@@ -619,7 +619,9 @@ class WaitProgress:
             if self.mode == "tty":
                 parts.append(f"[{'#' * (b := int(pct / 5))}{'-' * (20 - b)}]")
             parts.append(f"{pct:.2f}% (files)")
-        elif phase == "downloading":
+        elif phase == "downloading" and not any(
+            x.get(dp) is not None for x in e.get("instances", [])
+        ):
             parts.append("download progress unavailable")
         if "ready_replicas" in e:
             er = e.get("expected_replicas", "?")
@@ -630,6 +632,20 @@ class WaitProgress:
         if e.get("observation_stale"):
             lo = e.get("last_observed_at", "unknown")
             parts.append(f"status update failed; last observed at {lo}")
+        max_rc = max(
+            (
+                rc
+                for x in e.get("instances", [])
+                if isinstance(rc := x.get("restart_count"), int)
+            ),
+            default=0,
+        )
+        if phase != "ready" and max_rc > 0:
+            mid = self.events.identity.get("model_id")
+            hint = f"restarts={max_rc}"
+            if mid is not None:
+                hint += f"; inspect models logs --id {mid} --previous"
+            parts.append(hint)
         if msg := e.get("message"):
             parts.append(msg)
         line = terminal_text(" | ".join(parts)).replace("\n", " ")
@@ -686,21 +702,47 @@ class WaitProgress:
         bi, ai = ({i[0]: i[1:] for i in self._inst_prog(x)} for x in (prev, entry))
         if bi.keys() != ai.keys():
             return True
-        if any(st != bi[k][0] or _pch(bi[k][1], p) for k, (st, p) in ai.items()):
+        if any(
+            st != bi[k][0] or rc != bi[k][2] or _pch(bi[k][1], p)
+            for k, (st, p, rc) in ai.items()
+        ):
             return True
         return entry.get("elapsed_seconds", 0) - prev.get("elapsed_seconds", 0) >= 30
 
     @staticmethod
     def _inst_prog(entry):
         dp, xs = "download_progress", entry.get("instances", [])
-        rows = ((str(i.get("id")), i.get("state"), i.get(dp)) for i in xs)
+        rows = (
+            (str(i.get("id")), i.get("state"), i.get(dp), i.get("restart_count"))
+            for i in xs
+        )
         return sorted(rows, key=lambda x: x[0])
 
 
 def _instance_line(instance):
     st = instance.get("state") or "unknown"
     detail = f"  instance {instance.get('id')}: {st}"
+    extras = []
     if (pct := instance.get("download_progress")) is not None:
-        low = str(st).lower() == "downloading"
-        detail += f" {pct:.2f}%" if low else f" (files {pct:.2f}%)"
+        if str(st).lower() == "downloading":
+            detail += f" {pct:.2f}%"
+        else:
+            extras.append(f"files {pct:.2f}%")
+    if isinstance(rc := instance.get("restart_count"), int) and rc > 0:
+        extras.append(f"restarts={rc}")
+    w_lbl = _sn(instance.get("worker_name"), coerce=True)
+    if w_lbl:
+        w_lbl = _pt(w_lbl, preserve_url_locations=False)
+    elif (wid := _in(instance.get("worker_id"), coerce=True)) is not None:
+        w_lbl = str(wid)
+    if w_lbl:
+        extras.append(f"worker={w_lbl}")
+    if extras:
+        detail += f" ({', '.join(extras)})"
+    raw_msg = _sn(instance.get("state_message"), coerce=True)
+    if raw_msg and (clean_msg := _pt(raw_msg, preserve_url_locations=False)):
+        collapsed = " ".join(clean_msg.split())
+        if len(collapsed) > 100:
+            collapsed = collapsed[:97].rstrip() + "..."
+        detail += f": {collapsed}"
     return terminal_text(detail).replace("\n", " ")

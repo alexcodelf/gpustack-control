@@ -315,8 +315,9 @@ def run_delete(**kw: Any) -> dict[str, Any]:
         return r.get("deleted") is True or ok_p
 
     bw = _pre_write if kw.get("before_write") is not None else None
+    url = kw.get("url") or ""
     try:
-        rwk = {"obs": _obs_once, "bw": bw, "ver": _ver}
+        rwk = {"obs": _obs_once, "bw": bw, "ver": _ver, "url": url}
         rw(f"{res} delete", res, iid, {"id": iid}, kw["write"], **rwk)
     except E.CLIError as err:
         if bw_failed:
@@ -324,7 +325,7 @@ def run_delete(**kw: Any) -> dict[str, Any]:
             err.details.setdefault("request_outcome", "not_sent")
         rep = {**err.details, "resource": res, "id": iid, "deleted": None}
         rep |= {"verification": {"resource": vis, **_NCAP}, "recovery_note": _E["del"]}
-        rep.setdefault("recovery_command", _rec_cmd("", res, iid))
+        rep.setdefault("recovery_command", _rec_cmd(url, res, iid))
         if kw.get("observed_before") is not None:
             rep["observed_before"] = kw["observed_before"]
         err.data = rep

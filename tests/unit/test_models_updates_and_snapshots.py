@@ -444,3 +444,1125 @@ def test_update_snapshot_and_restore_plan_cli(tmp_path: Path) -> None:
     assert c == 0 and p["data"]["plan"]["plan_kind"] == "restore"
     ov = dict(local_path="/models/demo", cluster_id=1, backend="vllm")
     assert cs.validate_snapshot(_f.make_snapshot(model_overrides=ov)) is None
+
+
+def test_incremental_model_update_cli_and_validation() -> None:
+    s = _svc()
+    s.models[10]["backend_parameters"] = [
+        "--trust-remote-code",
+        "--max-model-len",
+        "4096",
+        "--no-enforce-eager",
+        "--disable-log-requests",
+    ]
+    s.models[10]["env"] = {"EXISTING_VAR": "keep", "OPENAI_API_KEY": "sk-secret-123"}
+
+    # Preview incremental backend_parameters and env changes with --dry-run (no PUT, secrets redacted)
+    cmd_dry = [
+        "models",
+        "update",
+        "--id",
+        "10",
+        "--set-backend-parameter=--max-model-len=8192",
+        "--set-backend-parameter=--enforce-eager",
+        "--remove-backend-parameter=--disable-log-requests",
+        "--remove-backend-parameter=--not-there",
+        "--set-env",
+        "VLLM_USE_RUST_FRONTEND=1",
+        "--unset-env",
+        "MISSING_ENV",
+        "--dry-run",
+        "--output",
+        "json",
+    ]
+    c, _, _, p = _f.invoke_cli(cmd_dry, service=s)
+    assert c == 0 and p["data"]["remote_write"] is False
+    wcodes = {w["code"] for w in p["warnings"]}
+    assert wcodes == {"backend_parameter_not_found", "env_key_not_found"}
+    aft = p["data"]["model_after"]
+    assert aft["backend_parameters"] == [
+        "--trust-remote-code",
+        "--max-model-len=8192",
+        "--enforce-eager",
+    ]
+    assert aft["env"]["VLLM_USE_RUST_FRONTEND"] == "1"
+    assert aft["env"]["EXISTING_VAR"] == "keep"
+    assert "OPENAI_API_KEY" not in aft["env"] and "sk-secret-123" not in json.dumps(p)
+    assert not any(r.method == "PUT" and "/v2/models/10" in r.url.path for r in s.calls)
+
+    # Apply incremental edits via CLI with --yes
+    cmd_apply = [*cmd_dry[:-3], "--yes", "--output", "json"]
+    c, _, _, p = _f.invoke_cli(cmd_apply, service=s)
+    assert c == 0 and p["data"]["phase"] == "written"
+    assert s.models[10]["backend_parameters"] == [
+        "--trust-remote-code",
+        "--max-model-len=8192",
+        "--enforce-eager",
+    ]
+    assert s.models[10]["env"] == {
+        "EXISTING_VAR": "keep",
+        "OPENAI_API_KEY": "sk-secret-123",
+        "VLLM_USE_RUST_FRONTEND": "1",
+    }
+
+    # Unsetting a sensitive key removes it from remote env without leaking secrets in JSON output
+    c, _, _, p = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--unset-env",
+            "OPENAI_API_KEY",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c == 0 and p["data"]["phase"] == "written"
+    assert "sk-secret-123" not in json.dumps(p)
+    assert "OPENAI_API_KEY" not in s.models[10]["env"]
+    env_cs = p["data"]["change_summary"]["fields"][0]
+    assert env_cs["values_projected"] is True
+    assert env_cs["removed_keys"] == ["OPENAI_API_KEY"]
+    assert env_cs["added_keys"] == [] and env_cs["changed_keys"] == []
+    assert p["data"]["change_summary"]["removed_entry_count"] == 1
+    assert "removed 1 collection entry" in p["summary"]
+
+    # Pure no-op incremental update skips PUT and reports phase=no_changes
+    puts_before = sum(1 for r in s.calls if r.method == "PUT")
+    cmd_noop = [
+        "models",
+        "update",
+        "--id",
+        "10",
+        "--set-backend-parameter=--max-model-len=8192",
+        "--remove-backend-parameter=--missing-flag",
+        "--unset-env",
+        "NO_SUCH_KEY",
+        "--yes",
+        "--output",
+        "json",
+    ]
+    c, _, _, p = _f.invoke_cli(cmd_noop, service=s)
+    puts_after = sum(1 for r in s.calls if r.method == "PUT")
+    assert c == 0 and puts_after == puts_before
+    assert p["data"]["phase"] == "no_changes"
+    assert p["data"]["request_outcome"] == "not_sent"
+    assert p["data"]["change_summary"]["changed_count"] == 0
+    assert {w["code"] for w in p["warnings"]} == {
+        "backend_parameter_not_found",
+        "env_key_not_found",
+    }
+
+    # Preserve None on no-op when model had backend_parameters=None / env=None
+    s.models[10]["backend_parameters"] = None
+    s.models[10]["env"] = None
+    c, _, _, p = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--missing",
+            "--unset-env",
+            "MISSING",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c == 0 and p["data"]["phase"] == "no_changes"
+    assert p["data"]["model_after"]["backend_parameters"] is None
+    assert p["data"]["model_after"]["env"] is None
+
+    # Standalone register_model_update_options parity + offline validation rejections
+    par = argparse.ArgumentParser()
+    mup.register_model_update_options(par)
+    ns = par.parse_args(["--set-backend-parameter=--tp=2", "--set-env", "A=1"])
+    req_par = mup.build_model_update_request(ns)
+    assert req_par.set_backend_parameters == ("--tp=2",) and req_par.set_env == {
+        "A": "1"
+    }
+
+    req_before = len(s.calls)
+    bad_cmds = [
+        ["--backend-parameter=--tp=1", "--set-backend-parameter=--tp=2"],
+        ["--backend-parameters-json", "[]", "--remove-backend-parameter=--tp"],
+        [
+            "--set-backend-parameter=--enforce-eager",
+            "--remove-backend-parameter=--no-enforce-eager",
+        ],
+        ["--remove-backend-parameter=tp"],
+        ["--remove-backend-parameter=--tp 2"],
+        ["--remove-backend-parameter=--tp\n2"],
+        ["--env-json", "{}", "--set-env", "A=1"],
+        ["--set-env", "A=1", "--unset-env", "A"],
+        ["--set-env", "NO_EQUALS"],
+        ["--unset-env", "A=1"],
+        ["--set-backend-parameter=--max-model-len 8192"],
+        ["--backend-parameter=--max-model-len 8192"],
+        ["--set-backend-parameter=--api-key=sec123"],
+        ["--set-backend-parameter=--worker-plugin=evil"],
+        ["--set-env", "OPENAI_API_KEY=sk-secret-123"],
+        ["--set-env", "MY_VAR=hf_abcdefghijklmnop"],
+        ["--set-env", f"BIG={'x' * 8200}"],
+    ]
+    for extra in bad_cmds:
+        c, _, _, _ = _f.invoke_cli(
+            ["models", "update", "--id", "10", "--yes", "--output", "json", *extra],
+            service=s,
+        )
+        assert c == 2, f"Expected usage/validation exit 2 for {extra}"
+    assert len(s.calls) == req_before
+    assert (
+        ci.backend_parameters_issue(["--max-model-len 8192"], "vLLM")
+        == "invalid_backend_parameters"
+    )
+
+    # Quoted spaces inside JSON '=' values stay valid
+    c_sp, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--set-backend-parameter",
+            '--speculative-config={"method": "mtp"}',
+            "--dry-run",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_sp == 0
+
+    # Delete-only backend_parameters path still checks merged result for residual secrets
+    s.models[10]["backend_parameters"] = ["--api-key=secret", "--max-model-len=4096"]
+    c_rem_sec, _, _, p_rem_sec = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--max-model-len",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert (
+        c_rem_sec == 2
+        and p_rem_sec["errors"][0]["details"]["reason"] == "redacted_secret"
+    )
+    c_rem_ok, _, _, p_rem_ok = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--api-key",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_rem_ok == 0 and p_rem_ok["data"]["model_after"]["backend_parameters"] == [
+        "--max-model-len=4096"
+    ]
+
+    # Wait error on no_changes reports write_performed=False and request_outcome=not_sent
+    s.models[10]["replicas"] = 0
+    s.models[10]["backend_parameters"] = ["--max-model-len=8192"]
+    c_nw, _, _, p_nw = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--set-backend-parameter=--max-model-len=8192",
+            "--wait",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_nw == 2
+    assert p_nw["errors"][0]["details"]["write_performed"] is False
+    assert p_nw["errors"][0]["details"]["request_outcome"] == "not_sent"
+
+    # Legacy space-separated server entry can be replaced or removed via incremental flags
+    s.models[10]["replicas"] = 1
+    s.models[10]["backend_parameters"] = ["--max-model-len 4096", "--trust-remote-code"]
+    c_rep_l, _, _, p_rep_l = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--set-backend-parameter=--max-model-len=8192",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_rep_l == 0
+    assert p_rep_l["data"]["model_after"]["backend_parameters"] == [
+        "--max-model-len=8192",
+        "--trust-remote-code",
+    ]
+
+    s.models[10]["backend_parameters"] = ["--max-model-len 4096", "--trust-remote-code"]
+    c_rem_l, _, _, p_rem_l = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--max-model-len",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_rem_l == 0
+    assert p_rem_l["data"]["model_after"]["backend_parameters"] == [
+        "--trust-remote-code"
+    ]
+
+
+def test_verify_restoration_when_route_omits_effective_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _svc()
+    s.routes[7].pop("effective_name", None)
+    s.status_overrides[("GET", "/v2/my-models/7")] = httpx.Response(
+        200,
+        json={"id": 7, "name": "team-a/demo", "owner_principal_id": 1},
+    )
+    s.api_keys[402] = _f.make_api_key(
+        id=402,
+        name="inf",
+        scope=["inference"],
+        allowed_model_names=["team-a/demo"],
+    )
+    sp = tmp_path / "base.json"
+    skw = dict(
+        route_name=None, model_id=10, server_url=s.base_url, organization_id=None
+    )
+    cs.create_snapshot(s.client, **skw, path=sp)
+    plan = dc.build_restore_plan(
+        s.client, snapshot_path=str(sp), server_url=s.base_url, organization_id=None
+    )[0]
+    assert plan["target_identity"]["effective_name"] is None
+    rev = ci.configuration_revision(
+        s.models[10],
+        schema=ci.read_configuration_schema(s.adapter),
+        require_complete=True,
+    )
+    rcpt = dict(
+        plan_id=plan["plan_id"],
+        plan_hash=plan["plan_hash"],
+        phase="no_changes",
+        identity=plan["target_identity"],
+        request_outcome="succeeded",
+        verification=dict(configuration="matched", configuration_revision=rev),
+    )
+
+    def _run_vr() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return rv.verify_restoration(
+            s.client,
+            plan=plan,
+            applied_result=rcpt,
+            management_base_url=s.base_url,
+            inference_api_key="inf-secret-value",
+        )
+
+    res = _run_vr()[0]
+    assert res["restore_success"] is True
+    assert res["smoke"]["model"] == "team-a/demo"
+    assert res["smoke"]["route"]["route_name"] == "demo"
+
+    from gpustack_ctl.inference import inference_smoke as ismk
+
+    orig_smoke = ismk.run_inference_smoke
+
+    def _bad_model(*a: object, **kw: object) -> tuple[dict[str, Any], list[Any]]:
+        smk, ws = orig_smoke(*a, **kw)
+        return {**smk, "model": "demo"}, ws
+
+    monkeypatch.setattr(ismk, "run_inference_smoke", _bad_model)
+    assert _fail(_U, _run_vr).details["reason"] == "restore_smoke_unverified"
+
+    def _bad_route_name(*a: object, **kw: object) -> tuple[dict[str, Any], list[Any]]:
+        smk, ws = orig_smoke(*a, **kw)
+        return {**smk, "route": {**smk["route"], "route_name": "other"}}, ws
+
+    monkeypatch.setattr(ismk, "run_inference_smoke", _bad_route_name)
+    assert _fail(_U, _run_vr).details["reason"] == "restore_smoke_unverified"
+
+
+def test_models_update_wait_roles_and_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gpustack_ctl.deploy import deployment_readiness as dr
+
+    s = _svc()
+    s.models[10].update(
+        {
+            "replicas": 2,
+            "ready_replicas": 2,
+            "state": "not_ready",
+            "roles": [
+                {"name": "prefill", "replicas": 1},
+                {"name": "decode", "replicas": 1},
+            ],
+            "role_status": {
+                "prefill": {"ready": 0, "desired": 1},
+                "decode": {"ready": 1, "desired": 1},
+            },
+        }
+    )
+    c, p = _cli(
+        s,
+        "models update --id 10 --description updated --wait --wait-timeout 0 --yes",
+    )
+    assert c != 0
+    assert p["data"]["wait"] == {"requested": True, "ready": False}
+    assert p["errors"][0]["details"]["write_performed"] is True
+    assert p["errors"][0]["details"]["request_outcome"] == "succeeded"
+
+    # Normalized model missing roles/state passed directly to wait_for_existing_model_readiness
+    norm_m = {"id": 10, "name": "demo", "replicas": 2, "ready_replicas": 2}
+    _fail(
+        _C,
+        dr.wait_for_existing_model_readiness,
+        s.client,
+        initial_model=norm_m,
+        default_route_name="demo",
+        timeout_seconds=0.0,
+        interval_seconds=0.01,
+    )
+
+    # disaggregation.readiness='all' checks desired per role even when state == running
+    s.models[10].update(
+        {
+            "state": "running",
+            "disaggregation": {"readiness": "all"},
+            "role_status": {
+                "prefill": {"ready": 1, "desired": 2},
+                "decode": {"ready": 1, "desired": 1},
+            },
+        }
+    )
+    c_dis, p_dis = _cli(
+        s,
+        "models update --id 10 --description updated2 --wait --wait-timeout 0 --yes",
+    )
+    assert c_dis != 0 and p_dis["data"]["wait"]["ready"] is False
+
+    # Ready roles model passes models update --wait
+    s.models[10]["role_status"] = {
+        "prefill": {"ready": 2, "desired": 2},
+        "decode": {"ready": 1, "desired": 1},
+    }
+    c_ok, p_ok = _cli(
+        s,
+        "models update --id 10 --description ready --wait --wait-timeout 1 --wait-interval 0.01 --yes",
+    )
+    assert c_ok == 0 and p_ok["data"]["wait"]["ready"] is True
+    assert p_ok["data"]["wait"]["readiness"]["phase"] == "ready"
+
+    # Raw model refresh during --wait respects --wait-timeout
+    s_to = _svc()
+    get_cnt = {"n": 0}
+
+    def _slow_after_write(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v2/models/10":
+            get_cnt["n"] += 1
+            if get_cnt["n"] >= 4:
+                import time
+
+                time.sleep(0.15)
+        return httpx.Response(200, json=s_to.models[10])
+
+    s_to.status_overrides[("GET", "/v2/models/10")] = _slow_after_write
+    monkeypatch.setattr(dr, "SINGLE_OBSERVATION_TIMEOUT_SECONDS", 0.05)
+    c_to, p_to = _cli(
+        s_to,
+        "models update --id 10 --description slow --wait --wait-timeout 0.05 --wait-interval 0.01 --yes",
+    )
+    assert c_to != 0
+    assert p_to["errors"][0]["details"]["reason"] == "readiness_read_timeout"
+
+
+def test_backend_parameters_error_messages_and_untouched_legacy_entries() -> None:
+    s = _svc()
+    non_size_cases = (
+        ["--backend-parameters-json", '["not-a-flag"]'],
+        ["--backend-parameters-json", '["--tp=1", "--tp=2"]'],
+        ["--backend-parameter=--max-model-len 4096"],
+    )
+    for extra in non_size_cases:
+        c, _, _, p = _f.invoke_cli(
+            ["models", "update", "--id", "10", "--yes", "--output", "json", *extra],
+            service=s,
+        )
+        assert c == 2
+        assert p["errors"][0]["details"]["reason"] == "invalid_backend_parameters"
+        assert "exceed size limits" not in p["errors"][0]["message"]
+
+    c_cc, _, _, p_cc = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--yes",
+            "--output",
+            "json",
+            "--backend-parameters-json",
+            '["--compilation-config", "{bad"]',
+        ],
+        service=s,
+    )
+    assert c_cc == 2
+    assert p_cc["errors"][0]["details"]["reason"] == "invalid_backend_parameters"
+    assert "compilation-config" in p_cc["errors"][0]["message"]
+    assert "exceed size limits" not in p_cc["errors"][0]["message"]
+
+    too_many = json.dumps([f"--f{i}=1" for i in range(129)])
+    too_long = json.dumps([f"--x={'a' * 8200}"])
+    for big_json in (too_many, too_long):
+        c_b, _, _, p_b = _f.invoke_cli(
+            [
+                "models",
+                "update",
+                "--id",
+                "10",
+                "--yes",
+                "--output",
+                "json",
+                "--backend-parameters-json",
+                big_json,
+            ],
+            service=s,
+        )
+        assert c_b == 2
+        assert p_b["errors"][0]["details"]["reason"] == "invalid_backend_parameters"
+        assert "exceed size limits" in p_b["errors"][0]["message"]
+
+    # Untouched legacy space-separated entry survives unrelated --set-backend-parameter and no-op --remove-backend-parameter
+    s.models[10]["backend_parameters"] = [
+        "--max-model-len 4096",
+        "--trust-remote-code",
+    ]
+    c_set, _, _, p_set = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--set-backend-parameter=--dtype=float16",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_set == 0 and p_set["data"]["phase"] == "written"
+    assert p_set["data"]["model_after"]["backend_parameters"] == [
+        "--max-model-len 4096",
+        "--trust-remote-code",
+        "--dtype=float16",
+    ]
+
+    s.models[10]["backend_parameters"] = [
+        "--max-model-len 4096",
+        "--trust-remote-code",
+    ]
+    puts_before = sum(1 for r in s.calls if r.method == "PUT")
+    c_noop, _, _, p_noop = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--nonexistent",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_noop == 0
+    assert sum(1 for r in s.calls if r.method == "PUT") == puts_before
+    assert p_noop["data"]["phase"] == "no_changes"
+    assert p_noop["data"]["request_outcome"] == "not_sent"
+    assert p_noop["warnings"][0]["code"] == "backend_parameter_not_found"
+    assert p_noop["data"]["model_after"]["backend_parameters"] == [
+        "--max-model-len 4096",
+        "--trust-remote-code",
+    ]
+
+    # Delete-only removing another flag still preserves untouched legacy entry
+    c_del, _, _, p_del = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--trust-remote-code",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_del == 0
+    assert p_del["data"]["model_after"]["backend_parameters"] == [
+        "--max-model-len 4096"
+    ]
+
+    # Delete-only no-op still enforces residual secret and size checks
+    s.models[10]["backend_parameters"] = ["--api-key secret", "--trust-remote-code"]
+    puts_before = sum(1 for r in s.calls if r.method == "PUT")
+    c_sec, _, _, p_sec = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--nonexistent",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_sec == 2 and p_sec["errors"][0]["details"]["reason"] == "redacted_secret"
+    assert sum(1 for r in s.calls if r.method == "PUT") == puts_before
+
+    s.models[10]["backend_parameters"] = [f"--f{i}=1" for i in range(129)]
+    c_sz, _, _, p_sz = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--nonexistent",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_sz == 2
+    assert p_sz["errors"][0]["details"]["reason"] == "invalid_backend_parameters"
+    assert "exceed size limits" in p_sz["errors"][0]["message"]
+    assert sum(1 for r in s.calls if r.method == "PUT") == puts_before
+
+    # Whole-collection validation remains strict
+    s.models[10]["backend_parameters"] = ["--trust-remote-code"]
+    c_wc, _, _, p_wc = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--backend-parameters-json",
+            '["--max-model-len 4096"]',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_wc == 2
+    assert p_wc["errors"][0]["details"]["reason"] == "invalid_backend_parameters"
+    assert "exceed size limits" not in p_wc["errors"][0]["message"]
+
+
+def test_remove_backend_parameter_flag_and_exact_value_matching() -> None:
+    s = _svc()
+    s.models[10]["backend_parameters"] = [
+        "--tp",
+        "2",
+        "--tp=4",
+        "--max-model-len=8192",
+        "--dtype bfloat16",
+        "--trust-remote-code",
+    ]
+
+    # Exact --flag=VALUE removes matching normalized entries only
+    c, _, _, p = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--tp=2",
+            "--remove-backend-parameter=--dtype=bfloat16",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c == 0
+    assert s.models[10]["backend_parameters"] == [
+        "--tp=4",
+        "--max-model-len=8192",
+        "--trust-remote-code",
+    ]
+    assert p["warnings"] == []
+
+    # Value mismatch preserves existing parameter, warns, and skips PUT on pure no-op
+    puts_before = sum(1 for r in s.calls if r.method == "PUT")
+    c_nm, _, _, p_nm = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--max-model-len=4096",
+            "--remove-backend-parameter=--token=mysecretvalue123",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    puts_after = sum(1 for r in s.calls if r.method == "PUT")
+    assert c_nm == 0 and puts_after == puts_before
+    assert p_nm["data"]["phase"] == "no_changes"
+    assert {w["code"] for w in p_nm["warnings"]} == {"backend_parameter_not_found"}
+    assert "mysecretvalue123" not in json.dumps(p_nm)
+
+    # Multiple distinct --flag=VALUE removals for the same canonical flag are allowed,
+    # while duplicate exact entries or mixing bare --flag with --flag=VALUE fail as bp_dup
+    s.models[10]["backend_parameters"] = ["--tp=2", "--tp=4", "--tp=8"]
+    c_multi, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--tp=2",
+            "--remove-backend-parameter=--tp=4",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_multi == 0
+    assert s.models[10]["backend_parameters"] == ["--tp=8"]
+
+    for dup_args in (
+        ["--remove-backend-parameter=--tp=2", "--remove-backend-parameter=--tp=2"],
+        ["--remove-backend-parameter=--tp", "--remove-backend-parameter=--tp=2"],
+        ["--remove-backend-parameter=--tp=2", "--remove-backend-parameter=--tp"],
+    ):
+        c_dup, _, _, _ = _f.invoke_cli(
+            ["models", "update", "--id", "10", *dup_args, "--yes", "--output", "json"],
+            service=s,
+        )
+        assert c_dup == 2
+
+    # Flag-only removal removes all canonical entries with that flag
+    s.models[10]["backend_parameters"] = [
+        "--tp",
+        "2",
+        "--tp=4",
+        "--trust-remote-code",
+    ]
+    c_all, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--remove-backend-parameter=--tp",
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_all == 0
+    assert s.models[10]["backend_parameters"] == ["--trust-remote-code"]
+
+    # Set + remove conflict rejects canonical flag collisions across --flag and --flag=VAL
+    for rem in ("--remove-backend-parameter=--tp", "--remove-backend-parameter=--tp=4"):
+        c_cf, _, _, p_cf = _f.invoke_cli(
+            [
+                "models",
+                "update",
+                "--id",
+                "10",
+                "--set-backend-parameter=--tp=2",
+                rem,
+                "--yes",
+                "--output",
+                "json",
+            ],
+            service=s,
+        )
+        assert c_cf == 2
+        assert p_cf["errors"][0]["details"]["fields"] == ["tp"]
+
+
+def test_image_name_and_backend_version_mutual_exclusion_preflight() -> None:
+    s = _svc()
+    puts0 = sum(1 for r in s.calls if r.method == "PUT")
+
+    # Reject explicit non-null image_name + backend_version together even when model has neither
+    s.models[10]["backend_version"] = None
+    s.models[10]["image_name"] = None
+    c_both, _, _, p_both = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"image_name":"custom/vllm:1","backend_version":"0.11.0"}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_both == 2
+    assert p_both["errors"][0]["details"]["reason"] == "image_backend_version_conflict"
+
+    # Reject non-null image_name when model already has truthy backend_version
+    s.models[10]["backend_version"] = "0.11.0"
+    s.models[10]["image_name"] = None
+    c_ib, _, _, p_ib = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"image_name":"custom/vllm:1"}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_ib == 2
+    assert p_ib["errors"][0]["details"]["reason"] == "image_backend_version_conflict"
+    assert sum(1 for r in s.calls if r.method == "PUT") == puts0
+
+    # Allow setting image_name when backend_version=None is explicitly cleared
+    c_clr_bv, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"image_name":"custom/vllm:1","backend_version":null}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_clr_bv == 0
+    assert s.models[10]["image_name"] == "custom/vllm:1"
+    assert s.models[10]["backend_version"] is None
+
+    # Allow setting image_name when switching backend even if existing model had backend_version
+    s.models[10]["backend"] = "vllm"
+    s.models[10]["backend_version"] = "0.11.0"
+    s.models[10]["image_name"] = None
+    c_sw1, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"backend":"sglang","image_name":"custom/sglang:1"}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_sw1 == 0
+    assert s.models[10]["backend"] == "sglang"
+    assert s.models[10]["image_name"] == "custom/sglang:1"
+
+    # Reject non-null backend_version when existing model has truthy image_name
+    s.models[10]["backend"] = "vllm"
+    s.models[10]["image_name"] = "custom/vllm:1"
+    s.models[10]["backend_version"] = None
+    puts_mid = sum(1 for r in s.calls if r.method == "PUT")
+    c_bi, _, _, p_bi = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"backend_version":"0.12.0"}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_bi == 2
+    assert p_bi["errors"][0]["details"]["reason"] == "image_backend_version_conflict"
+    assert sum(1 for r in s.calls if r.method == "PUT") == puts_mid
+
+    # Allow setting backend_version when clearing image_name=null or switching backend
+    c_clr_img, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"backend_version":"0.12.0","image_name":null}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_clr_img == 0
+    assert s.models[10]["backend_version"] == "0.12.0"
+    assert s.models[10]["image_name"] is None
+
+    s.models[10]["image_name"] = "custom/vllm:1"
+    s.models[10]["backend_version"] = None
+    c_sw2, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"backend":"sglang","backend_version":"0.4.0"}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_sw2 == 0
+    assert s.models[10]["backend_version"] == "0.4.0"
+
+    # Allow updating image_name when image_name was already truthy on existing model
+    s.models[10]["backend"] = "vllm"
+    s.models[10]["image_name"] = "custom/vllm:1"
+    s.models[10]["backend_version"] = "0.11.0"
+    c_keep_img, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"image_name":"custom/vllm:2"}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_keep_img == 0
+    assert s.models[10]["image_name"] == "custom/vllm:2"
+
+    # Allow clearing both to null together
+    c_nulls, _, _, _ = _f.invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--patch-json",
+            '{"image_name":null,"backend_version":null}',
+            "--yes",
+            "--output",
+            "json",
+        ],
+        service=s,
+    )
+    assert c_nulls == 0
+    assert s.models[10]["image_name"] is None
+    assert s.models[10]["backend_version"] is None
+
+
+def test_run_command_validation_snapshot_parity_and_restore(tmp_path: Path) -> None:
+    for ok_cmd in (
+        None,
+        "",
+        "python3 -m sglang.launch_server --model-path /models/qwen --port {{port}}",
+        "vllm serve /models/hf_qwen_7b --compilation-config '{\"level\": 3}' --port {{port}}",
+        'python3 -m custom.srv --label "model: {{model_name}}"',
+    ):
+        assert ci.run_command_issue(ok_cmd) is None
+
+    for bad_cmd in (
+        123,
+        ["serve"],
+        "   ",
+        "x" * 4097,
+        "serve\nrm -rf /",
+        "serve\rrm -rf /",
+        "serve\x00rm",
+        "serve\x1b[31m",
+        'serve "unclosed',
+        "serve; rm -rf /",
+        "serve && id",
+        "serve || id",
+        "serve | cat",
+        "serve > /tmp/out",
+        "serve < /tmp/in",
+        "serve $(whoami)",
+        'serve "`id`"',
+    ):
+        assert ci.run_command_issue(bad_cmd) == "unsafe_value", bad_cmd
+
+    for sec_cmd in (
+        "serve --note [REDACTED]",
+        "serve [REDACTED_CREDENTIAL]",
+        "serve [REDACTED_URL]",
+        "serve --url https://user:pass@gpu.example/model",
+        "serve --api-key supersecret123",
+        "env OPENAI_API_KEY=sk-secret123456 serve",
+        "serve --opt=hf_secret123456",
+    ):
+        assert ci.run_command_issue(sec_cmd) == "redacted_secret", sec_cmd
+
+    # Empty / None run_command preserves exact v3 snapshot hash and empty_external_fields
+    s_compat = _svc()
+    sch = ci.read_configuration_schema(s_compat.adapter)
+    s_compat.models[10]["run_command"] = None
+    rev_none = ci.configuration_revision(s_compat.models[10], schema=sch)
+    s_compat.models[10]["run_command"] = ""
+    rev_empty = ci.configuration_revision(s_compat.models[10], schema=sch)
+    assert rev_none == rev_empty
+    assert rev_none["version"] == 3
+    assert "run_command" in rev_none["empty_external_fields"]
+    assert "run_command" not in rev_none["configuration"]
+    expected_cfg = dict(rev_none["configuration"])
+    assert rev_none["hash"] == ci.configuration_digest(expected_cfg)
+
+    # Safe single-line run_command projects into v3 snapshot and clears back to "" on restore
+    s = _svc()
+    s.models[10]["backend"] = "custom"
+    s.models[10]["backend_version"] = None
+    sp_empty = tmp_path / "snap_empty_rc.json"
+    out_e, _ = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp_empty,
+    )
+    assert out_e["snapshot"]["restoration_complete"] is True
+    assert "run_command" in out_e["snapshot"]["empty_external_configuration_fields"]
+
+    cmd = "python3 -m custom_srv --model /models/demo --port {{port}}"
+    s.models[10]["run_command"] = cmd
+    sp_cmd = tmp_path / "snap_cmd.json"
+    cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp_cmd,
+    )
+    snap_c = cs.load_snapshot(sp_cmd)
+    assert snap_c["restoration_complete"] is True
+    assert snap_c["configuration"]["run_command"] == cmd
+    assert snap_c["configuration_revision"]["version"] == 3
+    assert "run_command" not in snap_c["empty_external_configuration_fields"]
+
+    # _rev_error validates version, non-empty string, and run_command safety
+    rev_c = snap_c["configuration_revision"]
+    assert ci._rev_error({**rev_c, "version": 2}) == "configuration_policy"
+    bad_empty_cfg = {**rev_c["configuration"], "run_command": ""}
+    assert (
+        ci._rev_error(
+            {
+                **rev_c,
+                "configuration": bad_empty_cfg,
+                "hash": ci.configuration_digest(bad_empty_cfg),
+            }
+        )
+        == "configuration_policy"
+    )
+    bad_inj_cfg = {**rev_c["configuration"], "run_command": "serve; rm -rf /"}
+    assert (
+        ci._rev_error(
+            {
+                **rev_c,
+                "configuration": bad_inj_cfg,
+                "hash": ci.configuration_digest(bad_inj_cfg),
+            }
+        )
+        == "configuration_policy"
+    )
+
+    # Restore against empty-run_command snapshot emits run_command="" and clears cleanly
+    rp = dc.build_restore_plan(
+        s.client,
+        snapshot_path=str(sp_empty),
+        server_url=s.base_url,
+        organization_id=None,
+    )[0]
+    assert rp["changes"] == {"run_command": ""}
+    assert rp["configuration_after"] == cs.load_snapshot(sp_empty)["configuration"]
+    dc.apply_model_change_plan(
+        s.client, plan=rp, confirmed=True, expected_url=s.base_url
+    )
+    assert s.models[10]["run_command"] == ""
+    rp_noop = dc.build_restore_plan(
+        s.client,
+        snapshot_path=str(sp_empty),
+        server_url=s.base_url,
+        organization_id=None,
+    )[0]
+    assert rp_noop["status"] == "no_changes"
+
+    # Schema-less snapshot restore also clears run_command back to ""
+    s_ns = _svc()
+    s_ns.models[10]["backend"] = "custom"
+    s_ns.models[10]["backend_version"] = None
+    s_ns.status_overrides[("GET", "/openapi.json")] = httpx.Response(404, json={})
+    sp_ns = tmp_path / "snap_noschema.json"
+    cs.create_snapshot(
+        s_ns.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s_ns.base_url,
+        organization_id=None,
+        path=sp_ns,
+    )
+    s_ns.models[10]["run_command"] = cmd
+    rp_ns = dc.build_restore_plan(
+        s_ns.client,
+        snapshot_path=str(sp_ns),
+        server_url=s_ns.base_url,
+        organization_id=None,
+    )[0]
+    assert rp_ns["changes"] == {"run_command": ""}

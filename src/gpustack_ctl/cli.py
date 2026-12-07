@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import re
+import shlex
 import sys
+from collections.abc import Sequence
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any
@@ -28,7 +31,22 @@ for _r in _HR.split("|"):
 _WP = "models list|models files|models my-models|instances list|workers list|gpu-devices list"
 _CP = "models snapshot|models restore-plan|models runtime|models rollout|models restore-verify|models benchmark"
 _TKS = "id model_id route_id provider_id resource_selector selector_name name route source replicas policy maintenance target_profile plan_file rollout_file"
-_GO_S = "--output -o|c|Response format (default: pretty on TTY, json when piped; json or jsonl for --follow/--watch streams).||--pretty|b|Shortcut for --output pretty (or indented JSON when combined with --jq).||--wide|b|Disable table cell truncation in pretty output.||--compact|b|Emit single-line JSON (incompatible with --pretty or --output pretty/jsonl).||--no-input|b|Disable prompts, even on a TTY; does not authorize writes or inference.||--debug|b|Include traceback details in unexpected error output.||--jq|m|Project/filter JSON response (supports '.', paths, '[]', '?', '|', '//', length, keys, values, select(...)); implies --output json.||--profile|s|Local gpustackctl config profile to read or write.||--organization-id|i|GPUStack organization ID (sets X-Organization-Id)."
+_STRIP_VAL_FLAGS = frozenset(
+    {"--output", "-o", "--jq", "--profile", "--organization-id"}
+)
+_STRIP_BOOL_FLAGS = frozenset(
+    {
+        "--pretty",
+        "--wide",
+        "--compact",
+        "--no-input",
+        "--debug",
+        "--yes",
+        "--confirm",
+        "--dry-run",
+    }
+)
+_GO_S = "--output -o|c|Response format (default: pretty on TTY, json when piped; json or jsonl for --follow/--watch streams).||--pretty|b|Shortcut for --output pretty (or indented JSON when combined with --jq).||--wide|b|Disable table cell truncation in pretty output.||--compact|b|Emit single-line JSON (incompatible with --pretty or --output pretty/jsonl).||--no-input|b|Disable prompts, even on a TTY; does not authorize writes or inference.||--debug|b|Include traceback details in unexpected error output.||--jq|m|Project/filter JSON response (supports '.', dotted paths, '[index]', '[]', '?', '|', '//', length, keys, keys_unsorted, values, type, first, last, empty, map(...), and select(...)); implies --output json.||--profile|s|Local gpustackctl config profile to read or write.||--organization-id|i|GPUStack organization ID (sets X-Organization-Id)."
 _JM = "--output jsonl is only supported on streaming commands with --follow or --watch."
 
 
@@ -208,6 +226,136 @@ def main(argv: Any = None) -> int:
         return int(ExitCode.OK)
 
 
+def _argv_prefix(opts: list[str]) -> tuple[str, ...]:
+    pfx = [PRIMARY_CLI_NAME]
+    if "--no-input" in opts:
+        pfx.append("--no-input")
+    for flag in ("--profile", "--organization-id"):
+        for idx, tok in enumerate(opts):
+            if (
+                tok == flag
+                and idx + 1 < len(opts)
+                and not opts[idx + 1].startswith("-")
+            ):
+                pfx.extend((flag, opts[idx + 1]))
+                break
+            if tok.startswith(f"{flag}="):
+                val = tok.split("=", 1)[1]
+                if val:
+                    pfx.extend((flag, val))
+                break
+    return tuple(pfx)
+
+
+def _ns_prefix(a: argparse.Namespace) -> tuple[str, ...]:
+    pfx = [PRIMARY_CLI_NAME]
+    if _g(a, "no_input", False):
+        pfx.append("--no-input")
+    if (prof := _g(a, "profile", None)) is not None:
+        pfx.extend(("--profile", str(prof)))
+    if (org := _g(a, "organization_id", None)) is not None:
+        pfx.extend(("--organization-id", str(org)))
+    return tuple(pfx)
+
+
+def _strip_suggestion_flags(raw_argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    raw = list(raw_argv)
+    if "--" in raw:
+        dash = raw.index("--")
+        head, tail = raw[:dash], raw[dash:]
+    else:
+        head, tail = raw, []
+    before: list[str] = []
+    i = 0
+    while i < len(head):
+        tok = head[i]
+        if (
+            tok in _STRIP_BOOL_FLAGS
+            or any(tok.startswith(f"{f}=") for f in _STRIP_VAL_FLAGS)
+            or (tok.startswith("-o") and len(tok) > 2 and not tok.startswith("--"))
+        ):
+            i += 1
+        elif tok in _STRIP_VAL_FLAGS:
+            i += 2 if i + 1 < len(head) else 1
+        else:
+            before.append(tok)
+            i += 1
+    return before, tail
+
+
+def _has_secret_json_token(red: Any, tokens: Sequence[str]) -> bool:
+    for tok in tokens:
+        val = tok.split("=", 1)[1] if tok.startswith("-") and "=" in tok else tok
+        if val.lstrip().startswith(("{", "[")):
+            with suppress(ValueError, RecursionError):
+                if red.object_contains_secrets(json.loads(val)):
+                    return True
+    return False
+
+
+def _confirm_suggestion(
+    a: argparse.Namespace,
+    pfx: tuple[str, ...],
+    attr: str,
+    raw_argv: Sequence[str] | None = None,
+) -> str | None:
+    red = _imp("core.redaction")
+    if raw_argv is not None:
+        before, tail = _strip_suggestion_flags(raw_argv)
+        rest = [*before, *tail]
+        if red.has_credential_arguments(rest) or _has_secret_json_token(red, rest):
+            return None
+        cmd = shlex.join([*pfx, *before, f"--{attr}", *tail])
+        return None if red.scrub_public_text(cmd) != cmd else cmd
+    cp = tuple(_g(a, "command_path", ()) or ())
+    toks = [*pfx, *cp]
+    ok_t = (str, int, bool)
+    for pos_k in ("target_profile", "resource_selector"):
+        pos_v = _g(a, pos_k, None)
+        if (
+            isinstance(pos_v, (str, int))
+            and not isinstance(pos_v, bool)
+            and str(pos_v) not in {"", "-"}
+        ):
+            toks.append(str(pos_v))
+    is_rt_up = cp[:2] == ("routes", "update")
+    id_v = _g(a, "id", None)
+    has_id = isinstance(id_v, ok_t) and not isinstance(id_v, bool)
+    mid_fl = (
+        "--model-id"
+        if has_id or cp[:2] in {("route-targets", "update"), ("deploy", "plan")}
+        else "--id"
+    )
+    pairs = (
+        ("id", "--id"),
+        ("model_id", mid_fl),
+        ("route_id", "--route-id"),
+        ("provider_id", "--provider-id"),
+        ("selector_name", "--name"),
+        ("route", "--route"),
+        ("plan_file", "-f"),
+        ("rollout_file", "-f"),
+        ("snapshot", "-f"),
+        ("name", "--new-name" if is_rt_up else "--name"),
+        ("replicas", "--replicas"),
+        ("policy", "--policy"),
+        ("weight", "--weight"),
+        ("maintenance", "--maintenance"),
+    )
+    seen: set[str] = set()
+    for fk, fl in pairs:
+        if fl in seen:
+            continue
+        v = _g(a, fk, None)
+        if isinstance(v, ok_t) and str(v) != "-":
+            seen.add(fl)
+            toks.extend((fl, str(v)))
+    toks.append(f"--{attr}")
+    if red.has_credential_arguments(toks[len(pfx) :]):
+        return None
+    return shlex.join(toks)
+
+
 def _emit_err(err: CLIError, **opt: Any) -> int:
     d, mode, cmp_ = opt.get("d"), opt.get("mode", "json"), opt.get("cmp_", False)
     if mode == "jsonl" or (d and d.log_events is not None):
@@ -216,10 +364,18 @@ def _emit_err(err: CLIError, **opt: Any) -> int:
         ev.error(err)
         return int(err.exit_code)
     out, rnd = _imp("output"), _imp("output.rendering")
-    rk = {"command": PRIMARY_CLI_NAME, "output": "json", "version": __version__}
+    rk = {
+        "command": opt.get("cmd") or PRIMARY_CLI_NAME,
+        "output": "json",
+        "version": __version__,
+    }
     m = opt.get("meta") or out.render_meta(**rk)
     dbg, rtid = d.debug if d else False, opt.get("rtid")
-    env = out.render_error(err, debug=dbg, meta=m, runtime_identity=rtid)
+    if pfx := opt.get("pfx"):
+        with _imp("output.follow_up").follow_up_scope(pfx):
+            env = out.render_error(err, debug=dbg, meta=m, runtime_identity=rtid)
+    else:
+        env = out.render_error(err, debug=dbg, meta=m, runtime_identity=rtid)
     if d and d.cfg_out:
         env = _imp("output.projection").project_deployment_response(env)
     w, c = d.wide if d else False, d.compact if d else cmp_
@@ -237,22 +393,32 @@ def _tty_err(lines: tuple[str, ...], rc: Any) -> int:
 
 def _emit_arg(err: CLIError, **opt: Any) -> int:
     req, cmp_ = opt.get("req"), opt.get("cmp_", False)
+    cmd, pfx = opt.get("cmd"), opt.get("pfx")
     if req == "jsonl":
         return _emit_err(err, mode="jsonl")
     tty = req != "json" and not opt.get("no_in", False) and _stream_is_tty(sys.stdout)
     if req == "pretty" or tty:
-        lns = opt.get("lns") or (f"{PRIMARY_CLI_NAME}: error: {err.message}",)
+        lns = opt.get("lns") or (f"{cmd or PRIMARY_CLI_NAME}: error: {err.message}",)
         return _tty_err(lns, err.exit_code)
-    return _emit_err(err, cmp_=cmp_)
+    return _emit_err(err, cmp_=cmp_, cmd=cmd, pfx=pfx)
 
 
 def _resolve_dispatch(a: argparse.Namespace) -> tuple[Any, Any]:
     exp, cmp_ = a.output, bool(_g(a, "compact", False))
     no_in, proj = bool(_g(a, "no_input", False)), _g(a, "jq", None)
-    kw = {"req": "pretty" if a.pretty or exp == "pretty" else exp, "no_in": no_in}
+    d_cmd = _build_command_name(a) if _g(a, "command_path", None) else PRIMARY_CLI_NAME
+    d_pfx = _ns_prefix(a)
+    kw = {
+        "req": "pretty" if a.pretty or exp == "pretty" else exp,
+        "no_in": no_in,
+        "cmd": d_cmd,
+        "pfx": d_pfx,
+    }
     if a.pretty and exp in {"json", "jsonl"}:
         m = f"--pretty cannot be combined with --output {exp}"
-        return None, _emit_arg(ArgumentError(m), req=exp, no_in=no_in, cmp_=cmp_)
+        return None, _emit_arg(
+            ArgumentError(m), req=exp, no_in=no_in, cmp_=cmp_, cmd=d_cmd, pfx=d_pfx
+        )
     if cmp_ and (a.pretty or exp in {"pretty", "jsonl"}):
         m = "--compact cannot be combined with --pretty or --output pretty/jsonl."
         return None, _emit_arg(ArgumentError(m), **kw)
@@ -272,11 +438,13 @@ def _resolve_dispatch(a: argparse.Namespace) -> tuple[Any, Any]:
     if proj is not None and st:
         m = f"--jq cannot be combined with a {'streaming' if wt else 'log'} event stream."
         rk = "pretty" if pretty else exp
-        return None, _emit_arg(ArgumentError(m), req=rk, no_in=no_in)
+        return None, _emit_arg(
+            ArgumentError(m), req=rk, no_in=no_in, cmd=d_cmd, pfx=d_pfx
+        )
     ev = None
-    if mode == "jsonl" or st:
+    if mode == "jsonl":
         es = _imp("output.event_stream").EventStream
-        ev = a.log_events = es(sys.stdout, jsonl=mode != "pretty")
+        ev = a.log_events = es(sys.stdout, jsonl=True)
     if not hasattr(a, "handler"):
         if mode == "jsonl":
             m = "Select --follow or --watch for JSONL output." if ss else _JM
@@ -389,7 +557,12 @@ def _main(argv: Any = None) -> int:
         hc = e.details.get("help_command", f"{p.prog} --help")
         lns = (u, f"{p.prog}: error: {e.message}", f"Run '{hc}' for more information.")
         kw = {"req": _requested_error_output(av, e.parser), "lns": lns}
-        kw |= {"no_in": "--no-input" in opts, "cmp_": "--compact" in opts}
+        kw |= {
+            "no_in": "--no-input" in opts,
+            "cmp_": "--compact" in opts,
+            "cmd": e.parser.prog,
+            "pfx": _argv_prefix(opts),
+        }
         return _emit_arg(e, **kw)
     d, early = _resolve_dispatch(a)
     if early is not None or d is None:
@@ -405,6 +578,11 @@ def _main(argv: Any = None) -> int:
 
     try:
         _validate_args(a, p, d)
+        if d.streaming and d.log_events is None:
+            es = _imp("output.event_stream").EventStream
+            d.log_events = a.log_events = es(
+                sys.stdout, jsonl=d.output_mode != "pretty"
+            )
         rs = r(a) if callable(r := _g(a, "requires_settings", False)) else bool(r)
         dc: Any = None
         kw = {"command": d.cmd, "version": __version__, "require_settings": rs}
@@ -414,7 +592,7 @@ def _main(argv: Any = None) -> int:
             dc, ctx = e, create_context(a, **{**kw, "require_settings": False})
         if d.log_events is not None:
             d.log_events.identity.update(_runtime_identity(ctx) or {})
-        _require_explicit_write(a, ctx)
+        _require_explicit_write(a, ctx, raw_argv=av)
         if dc is not None:
             raise dc
         rsec = _g(a, "read_timeout", None)
@@ -423,8 +601,11 @@ def _main(argv: Any = None) -> int:
             return int(ExitCode.OK)
         pfx, fu = cx.follow_up_prefix(a, ctx.settings), _imp("output.follow_up")
         with fu.follow_up_scope(pfx), cx.scoped_follow_up_errors(pfx):
-            chk = _g(a, "check", False) or _g(a, "check_tenant", False)
-            if _g(a, "watch", False) or (a.command == "configure" and not chk):
+            if (
+                _g(a, "watch", False)
+                or _g(a, "follow", False)
+                or a.command == "configure"
+            ):
                 rsec = None
             pl = _run_read(rsec, lambda: a.handler(a, ctx))
         _emit_payload(pl, ctx=ctx, d=d, pfx=pfx, get_m=_gm)
@@ -483,7 +664,11 @@ def _print_tgt(op: str, tgt: dict[str, object], ident: dict[str, object]) -> Non
     print(tt(" ".join(ps)), file=sys.stderr)
 
 
-def _require_explicit_write(a: argparse.Namespace, c: object) -> None:
+def _require_explicit_write(
+    a: argparse.Namespace,
+    c: object,
+    raw_argv: Sequence[str] | None = None,
+) -> None:
     """Require --yes/--confirm or TTY confirmation before remote writes."""
     no_in = bool(_g(a, "no_input", False))
     can_p = _stream_is_tty(sys.stdin) and not no_in and not _stdin_req(a)
@@ -530,6 +715,10 @@ def _require_explicit_write(a: argparse.Namespace, c: object) -> None:
             m_c = "Write operation cancelled by user."
             raise UserActionRequiredError(m_c, details={**det, "cancelled": True})
         alt, kind = ("yes", "plan") if is_pc else ("confirm", "effective target")
+        if sug := _confirm_suggestion(
+            a, cx.follow_up_prefix(a, s), attr, raw_argv=raw_argv
+        ):
+            det["suggested_commands"] = [sug]
         msg = f"This write requires explicit --{attr} (or --{alt}), including on a TTY; review the {kind} first."
         raise UserActionRequiredError(msg, details=det)
     if _g(c, "pretty", False):

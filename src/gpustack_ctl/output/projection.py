@@ -84,7 +84,10 @@ def _bad(p: str, why: str = "", code: str = "unsupported_path", **kw):
     if code != "unsupported_path":
         m = why or "The projection path does not exist in this response."
         return ValidationError(m, details={"reason": code, **kw})
-    msg = _M1 if p.lstrip().startswith("{") else _M2
+    st_hint = p
+    if (parts := _scan(p, "|")) and len(parts) > 1:
+        st_hint = next((x for x in parts if x.lstrip().startswith("{")), p)
+    msg = _M1 if st_hint.lstrip().startswith("{") else _M2
     m = f"{msg} ({why})" if why else msg
     return ValidationError(m, details={"reason": code, "path": p})
 
@@ -130,8 +133,16 @@ def _resolve_steps(cur, steps, walked: str = "", stream: bool = False):
                     return _F() if stream else []
                 raise _miss("not_a_list", f"{walked}[]")
             sub = steps[idx + 1 :]
-            res = [_resolve_steps(e, sub, f"{walked}[{i}]") for i, e in enumerate(cur)]
-            return _F(res) if stream else res
+            raw = [
+                _resolve_steps(e, sub, f"{walked}[{i}]", stream=stream)
+                for i, e in enumerate(cur)
+            ]
+            if not stream:
+                return raw
+            flat = []
+            for item in raw:
+                flat.extend(item) if isinstance(item, _F) else flat.append(item)
+            return _F(flat)
         is_i = isinstance(seg, int)
         walked += f"[{seg}]" if is_i else (f".{seg}" if walked else seg)
         ok_i = is_i and isinstance(cur, list) and seg < len(cur)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -716,3 +717,170 @@ def test_write_workflow_helpers_and_redaction():
         "ngram_max_match_length",
     )
     assert "ngram" in INV.CATALOG_SPECULATIVE_ALGORITHMS
+
+
+def test_wave4_access_unique_dry_run_api_keys_name_and_capabilities_degrade(
+    monkeypatch,
+) -> None:
+    sv = _SVC()
+    sv.models[10]["owner_principal_id"] = sv.routes[7]["owner_principal_id"] = 1
+    sv.clusters[1]["owner_principal_id"] = 1
+    k1 = AM.create_route_access(
+        sv.client, management_base_url=sv.base_url, route_name="demo"
+    )[0]["api_key"]["name"]
+    k2 = AM.create_route_access(
+        sv.client, management_base_url=sv.base_url, route_name="demo"
+    )[0]["api_key"]["name"]
+    assert (
+        k1 != k2
+        and k1.startswith("gpustack-route-demo-")
+        and k2.startswith("gpustack-route-demo-")
+    )
+
+    seen_reqs = len(sv.calls)
+    before_keys = set(sv.api_keys)
+    c_dry, _, _, p_dry = _run("access create --route demo --dry-run -o json", svc=sv)
+    assert c_dry == 0 and p_dry["data"]["dry_run"] is True
+    assert p_dry["data"]["planned_request"]["path"] == "/v2/api-keys"
+    assert set(sv.api_keys) == before_keys
+    assert not any(r.method == "POST" for r in sv.calls[seen_reqs:])
+
+    c_ak, _, _, p_ak = _run(
+        "api-keys update --name ci-key --description updated --dry-run -o json",
+        svc=sv,
+    )
+    assert c_ak == 0 and p_ak["data"]["dry_run"] is True
+
+    monkeypatch.setattr(CM, "remaining_seconds", lambda: 1.0)
+    res_c, warns_c = CM.discover_capabilities_with_warnings(sv.client)
+    v23 = res_c["environment"]["capabilities"]["server"]["v2_3_resources"]["resources"]
+    assert v23["benchmark_profiles"]["status"] == "unknown"
+    assert (
+        v23["benchmark_profiles"]["evidence"][0]["code"]
+        == "optional_probe_skipped_deadline"
+    )
+    assert any(w["code"] == "optional_capability_probes_skipped" for w in warns_c)
+
+
+def test_access_create_save_key_to_atomic_and_redacted(tmp_path: Path) -> None:
+    sv = _SVC()
+    sv.models[10]["owner_principal_id"] = sv.routes[7]["owner_principal_id"] = 1
+    sv.clusters[1]["owner_principal_id"] = 1
+
+    key_dest = tmp_path / "keys" / "inf.key"
+    seen_reqs = len(sv.calls)
+    c_dry, _, _, p_dry = _run(
+        f"access create --route demo --save-key-to {key_dest} --dry-run -o json",
+        svc=sv,
+    )
+    assert c_dry == 0 and p_dry["data"]["save_key_to"] == str(key_dest)
+    assert not key_dest.exists() and not any(
+        r.method == "POST" for r in sv.calls[seen_reqs:]
+    )
+
+    c, out_raw, _, p = _run(
+        f"access create --route demo --key-name saved-inf --save-key-to {key_dest} --yes -o json",
+        svc=sv,
+    )
+    assert c == 0
+    assert key_dest.exists() and (key_dest.stat().st_mode & 0o777) == 0o600
+    secret_val = key_dest.read_text(encoding="utf-8").strip()
+    assert secret_val and secret_val not in out_raw
+    assert p["data"]["key_file"] == str(key_dest)
+    assert p["data"]["api_key"]["value"] is None
+    assert p["data"]["api_key"]["saved_to"] == str(key_dest)
+    assert p["data"]["access"]["api_key"] is None
+    assert p["data"]["snippets"]["openai"]["api_key"] is None
+
+    # Refuses overwriting existing file, '-', control-char path (incl. trailing newline), or file-ancestor path BEFORE any HTTP call
+    existing_file = tmp_path / "existing_file"
+    existing_file.write_text("not-a-dir", encoding="utf-8")
+    before_calls = len(sv.calls)
+    for bad_dst, exp_reason in (
+        (str(key_dest), "destination_exists"),
+        ("-", "invalid_output_path"),
+        (str(key_dest.parent / "bad\n.key"), "invalid_output_path"),
+        (str(key_dest.parent / "bad\x00.key"), "invalid_output_path"),
+        (str(key_dest.parent / "trail.key") + "\n", "invalid_output_path"),
+        ("\r" + str(key_dest.parent / "lead.key"), "invalid_output_path"),
+        (str(existing_file / "sub" / "k.txt"), "destination_unavailable"),
+    ):
+        for flag in ("--yes", "--dry-run"):
+            c_b, _, _, p_b = _run(
+                [
+                    "access",
+                    "create",
+                    "--route",
+                    "demo",
+                    "--save-key-to",
+                    bad_dst,
+                    flag,
+                    "-o",
+                    "json",
+                ],
+                svc=sv,
+            )
+            assert c_b == 2, (bad_dst, flag, p_b)
+            assert p_b["errors"][0]["details"]["reason"] == exp_reason
+    assert len(sv.calls) == before_calls
+
+    # Cleans up reserved destination when POST /v2/api-keys fails
+    fail_dest = tmp_path / "keys" / "failed.key"
+    sv.status_overrides[("POST", "/v2/api-keys")] = 500
+    c_f, _, _, _ = _run(
+        f"access create --route demo --save-key-to {fail_dest} --yes -o json",
+        svc=sv,
+    )
+    assert c_f != 0 and not fail_dest.exists()
+    sv.status_overrides.clear()
+
+
+def test_access_create_save_key_to_write_failure_cleans_up_remote_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_ctl.core import file_input as FI
+
+    sv = _SVC()
+    sv.models[10]["owner_principal_id"] = sv.routes[7]["owner_principal_id"] = 1
+    sv.clusters[1]["owner_principal_id"] = 1
+
+    def _boom_commit(self) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(FI.PrivateFileReservation, "commit", _boom_commit)
+
+    # 1. Cleanup DELETE succeeds -> remote key removed, cleanup.succeeded is True
+    dst_ok = tmp_path / "keys" / "clean.key"
+    c1, raw1, _, p1 = _run(
+        f"access create --route demo --key-name write-fail-ok --save-key-to {dst_ok} --yes -o json",
+        svc=sv,
+    )
+    assert c1 == 2 and not dst_ok.exists()
+    det1 = p1["errors"][0]["details"]
+    assert det1["reason"] == "destination_unavailable"
+    assert det1["request_outcome"] == "succeeded"
+    assert det1["api_key_name"] == "write-fail-ok"
+    assert det1["cleanup"]["succeeded"] is True
+    assert "cleanup_required" not in det1
+    assert any(r.method == "DELETE" for r in sv.calls)
+    assert "k-write-fail" not in raw1
+
+    # 2. Cleanup DELETE fails -> cleanup_required=True and key id/name reported
+    def _fail_del(_r: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"message": "cleanup unavailable"})
+
+    sv.status_overrides[("DELETE", "/v2/api-keys/402")] = _fail_del
+    dst_orphan = tmp_path / "keys" / "orphan.key"
+    c2, _, _, p2 = _run(
+        f"access create --route demo --key-name write-fail-orphan --save-key-to {dst_orphan} --yes -o json",
+        svc=sv,
+    )
+    assert c2 == 2 and not dst_orphan.exists()
+    det2 = p2["errors"][0]["details"]
+    assert det2["reason"] == "destination_unavailable"
+    assert det2["api_key_id"] == 402
+    assert det2["api_key_name"] == "write-fail-orphan"
+    assert det2["cleanup"]["succeeded"] is None
+    assert det2["cleanup"]["request_outcome"] == "unknown"
+    assert det2["cleanup_required"] is True
+    sv.status_overrides.clear()

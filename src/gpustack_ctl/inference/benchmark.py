@@ -28,8 +28,8 @@ from . import inference_execution as _ie
 
 D = dict[str, Any]
 BENCHMARK_RESULT_VERSION = "v1"
-MAX_ITERATIONS, MAX_CONCURRENCY, MAX_WARMUP = 1000, 32, 100
-MAX_REQUESTS, MAX_PROMPTS_BYTES = 1000, 8_000_000
+MAX_ITERATIONS, MAX_CONCURRENCY, MAX_WARMUP = 10_000, 256, 100
+MAX_REQUESTS, MAX_PROMPTS_BYTES = 10_000, 8_000_000
 _LIMS = {"max_response_bytes": 2_000_000, "max_line_bytes": 262_144}
 _K_WL = "dataset_digest iterations concurrency warmup max_tokens timeout_seconds"
 _K_CNT = "planned sent succeeded failed cancelled warmup_sent"
@@ -111,8 +111,8 @@ def run_benchmark(client, **o):
         m_mt = "Benchmark max tokens must be a positive integer."
         bv(bad_i(mt, 1), m_mt, max_tokens=mt)
         over = it * len(prompts) + wm > MAX_REQUESTS
-        bv(over, "Benchmark allows at most 1000 requests including warmup.")
-        tl_m = "Benchmark time limits must be finite and between 0 and 3600 seconds."
+        bv(over, f"Benchmark allows at most {MAX_REQUESTS} requests including warmup.")
+        tl_m = "Benchmark time limits must be finite and between 0 and 86400 seconds."
         bv(bad_t(ts), tl_m, option="timeout_seconds")
         bv(bad_t(md), tl_m, option="max_duration_seconds")
         rb, lb = _ie.response_limits(o.get("max_response_bytes"))
@@ -154,8 +154,19 @@ def run_benchmark(client, **o):
                 ur = "request" if planned == 1 else "requests"
                 m_b = f"Benchmarking {it} {uw} ({planned} {ur}, concurrency={conc})"
                 _notify_progress(on_prog, m_b)
+                exec_cb = (
+                    (
+                        lambda done, tot: _notify_progress(
+                            on_prog, f"Benchmarking {done}/{tot} completed"
+                        )
+                    )
+                    if on_prog is not None and planned > 1
+                    else None
+                )
                 t0 = perf_counter()
-                meas = await run.execute(_payloads(planned), concurrency=conc, **to_d)
+                meas = await run.execute(
+                    _payloads(planned), concurrency=conc, **to_d, on_progress=exec_cb
+                )
                 el = perf_counter() - t0
         except _er.CLIError as exc:
             if exc.code != "inference_cleanup_failed":
@@ -474,7 +485,7 @@ def run_trials(client, **o):
     bad_t = _ie._bad_timeout
     ts_bad = bad_t(ts, lo=0.01, strict_lo=False)
     ts_bad = ts_bad or bad_t(options["max_duration_seconds"], lo=0.01, strict_lo=False)
-    bv(ts_bad, "Trial time limits must be finite and between 0.01 and 3600 seconds.")
+    bv(ts_bad, "Trial time limits must be finite and between 0.01 and 86400 seconds.")
     bad_pol = cp != "uncontrolled" or (sn is None) == (pln is None)
     m_pol = "Trials require exactly one snapshot or correlated runtime plan; cache policy is uncontrolled."
     bv(bad_pol, m_pol)
@@ -507,6 +518,24 @@ def run_trials(client, **o):
     if asf:
         rep |= {"measurement_valid": False, "metric_scope": dict(_SCOPE2)}
     env, cmp_d, warnings = rep["environment"], rep["comparison"], []
+    md_s = options["max_duration_seconds"]
+    if trials * ts > md_s:
+        m_cap = (
+            f"Requested trial budget ({trials} * {ts:g}s = {trials * ts:g}s) exceeds "
+            f"--max-duration ({md_s:g}s); the outer deadline limits total runtime."
+        )
+        warnings.append(
+            {
+                "code": "trial_budget_exceeds_max_duration",
+                "message": m_cap,
+                "details": {
+                    "trials": trials,
+                    "trial_seconds": ts,
+                    "max_duration_seconds": md_s,
+                    "requested_trial_budget_seconds": trials * ts,
+                },
+            }
+        )
 
     def check_step(prev_rt, prev_env, drift_msg):
         if pln is not None:
@@ -522,9 +551,19 @@ def run_trials(client, **o):
             vs = [i.get("backend_version_evidence", {}) for i in rt["instances"]]
             ok_v = vs and all(v.get("status") == "observed" for v in vs)
             obs = {v.get("version") for v in vs} if ok_v else set()
+            is_gen = rt.get("scope") == "configuration_and_instance_generation"
             if len(obs) == 1 and None not in obs:
                 env["backend_version"] = obs.pop()
+                if is_gen:
+                    srcs = {
+                        v.get("source") for v in vs if isinstance(v.get("source"), str)
+                    }
+                    env["backend_version_source"] = (
+                        srcs.pop() if len(srcs) == 1 else "instance_metadata"
+                    )
             else:
+                if is_gen:
+                    env["backend_version_source"] = "instance_metadata"
                 rsns.append("backend_version_unobserved_or_mixed")
         if ev["status"] == "unknown" and "server_version_unobserved" not in rsns:
             rsns.append("server_version_unobserved")
@@ -605,6 +644,8 @@ def run_trials(client, **o):
         cmp_d["reasons"].append(rep["reason"])
         rep["elapsed_seconds"] = time.monotonic() - started
         exc.data = rep
+        if warnings:
+            exc.warnings = [*warnings, *(w for w in exc.warnings if w not in warnings)]
         raise
     rep["elapsed_seconds"] = time.monotonic() - started
     return rep, warnings

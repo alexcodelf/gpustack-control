@@ -22,7 +22,7 @@ PROFILE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 ASCII_DIGITS_RE = re.compile(r"^0*[1-9][0-9]*$")
 _NF = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
 _TESC = {c: f"\\{k}" for c, k in zip('\\"\b\t\n\f\r', '\\"btnfr', strict=True)}
-_PFIELDS = ("url", "api_key", "organization_id")
+_PFIELDS = ("url", "api_key", "organization_id", "inference_api_key_file")
 _M_PRIV = "Credential configuration must be private (0600), owned by this user, with one link and a non-shared parent. Fix permissions before retrying."
 _M_UPAR = "Configuration parent must be an owned directory without group or other write access; symlinks are not accepted."
 _M_UDST = "Configuration destination must be a regular file owned by this user with one hard link."
@@ -41,6 +41,7 @@ class Settings:
     gpustack_organization_id: str | None = None
     profile: str | None = field(default=None, compare=False)
     sources: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
+    gpustack_inference_api_key_file: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +51,7 @@ class ConfigProfile:
     url: str | None = None
     api_key: str | None = field(default=None, repr=False)
     organization_id: str | None = None
+    inference_api_key_file: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,17 +98,43 @@ def load_settings(env: Any = None, *, profile: Any = None, **kw: Any) -> Setting
     if not psrc:
         df = doc and doc.default_profile == sel_n
         psrc = "unset" if sel_n is None else f"config:{'default_' if df else ''}profile"
-    url, key, org = (env_string(s, f"GPUSTACK_{f.upper()}") for f in _PFIELDS)
-    if url and sel and sel.api_key and not key:
-        b = derive_public_server_base
-        if not sel.url or b(url) != b(sel.url):
-            raise _err(_M_SRV, reason="credential_server_mismatch", profile=sel_n)
+    url, key, org, inf_file_env = (
+        env_string(s, f"GPUSTACK_{f.upper()}") for f in _PFIELDS
+    )
+    b = derive_public_server_base
+    same_srv = not url
+    if url and sel and sel.url:
+        with suppress(ValueError):
+            same_srv = b(url) == b(sel.url)
+    if url and sel and sel.api_key and not key and not same_srv:
+        raise _err(_M_SRV, reason="credential_server_mismatch", profile=sel_n)
+    sel_org = sel.organization_id if sel and same_srv else None
+    sel_inf = sel.inference_api_key_file if sel and same_srv else None
     srcs = {"profile": psrc}
-    for fn, ev in zip(_PFIELDS, (url, key, org), strict=True):
+    for fn, ev in zip(_PFIELDS[:2], (url, key), strict=True):
         pf = f"profile:{sel_n}" if sel and getattr(sel, fn) else "unset"
         srcs[fn] = f"environment:GPUSTACK_{fn.upper()}" if ev else pf
+    srcs["organization_id"] = (
+        "environment:GPUSTACK_ORGANIZATION_ID"
+        if org
+        else (f"profile:{sel_n}" if sel_org else "unset")
+    )
+    if inf_file_env:
+        srcs["inference_api_key_file"] = "environment:GPUSTACK_INFERENCE_API_KEY_FILE"
+    elif sel_inf:
+        srcs["inference_api_key_file"] = f"profile:{sel_n}"
+    else:
+        srcs["inference_api_key_file"] = "unset"
     u, k = url or (sel.url if sel else None), key or (sel.api_key if sel else None)
-    return Settings(u, k, org or (sel.organization_id if sel else None), sel_n, srcs)
+    inf_f = inf_file_env or sel_inf
+    return Settings(
+        u,
+        k,
+        org or sel_org,
+        sel_n,
+        srcs,
+        inf_f,
+    )
 
 
 def default_config_path(env: Any = None) -> Path:
@@ -273,7 +301,12 @@ def save_config_profile(*, profile: str, settings: Settings, make_default=True, 
     validate_settings(settings)
     pn, doc = _load_mut(profile, kw.get("env"), kw.get("path"))
     u, k = settings.gpustack_url, settings.gpustack_api_key
-    pr = ConfigProfile(u, k, settings.gpustack_organization_id)
+    pr = ConfigProfile(
+        u,
+        k,
+        settings.gpustack_organization_id,
+        settings.gpustack_inference_api_key_file,
+    )
     dp = pn if make_default or doc.default_profile is None else doc.default_profile
     return _write_doc(ConfigDocument(doc.path, True, dp, {**doc.profiles, pn: pr}))
 
@@ -318,6 +351,17 @@ def validate_settings(settings: Settings) -> None:
     org = settings.gpustack_organization_id
     if org is not None and not ASCII_DIGITS_RE.fullmatch(org):
         raise _err("GPUSTACK_ORGANIZATION_ID must be a positive integer.", value=org)
+    inf_f = settings.gpustack_inference_api_key_file
+    if inf_f is not None and (
+        not isinstance(inf_f, str)
+        or not inf_f.strip()
+        or any(c in inf_f for c in "\n\r\x00")
+    ):
+        raise _err(
+            "GPUSTACK_INFERENCE_API_KEY_FILE must be a non-empty single-line path.",
+            field="GPUSTACK_INFERENCE_API_KEY_FILE",
+            reason="inference_api_key_file_invalid",
+        )
 
 
 def _profile_name(val: Any) -> str:

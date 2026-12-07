@@ -2,6 +2,7 @@
 
 import re
 import shlex
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -251,7 +252,17 @@ def _raise_wf(c, ctx, cur, ri, att, wi, to, end=None, insts=(), blk=None):
         _emit(prog, cb, be)
     if to:
         _emit(prog, cb, _base_prog("timeout", att, el))
-        cmds = [_cmd(mid), *(f"{_cmd(mid, o, '--pretty ')} {s}" for o, s in _TO_A)]
+        sel = diags.get("selected_instance") if isinstance(diags, dict) else None
+        iid = (
+            sel.get("id")
+            if isinstance(sel, dict) and type(sel.get("id")) is int
+            else None
+        )
+        tail = []
+        for o, s in _TO_A:
+            ic = f" --instance-id {iid}" if o == "logs" and iid is not None else ""
+            tail.append(f"{_cmd(mid, o)}{ic} {s}")
+        cmds = [_cmd(mid), *tail]
     else:
         cmds = [_cmd(mid), *erem.get("suggested_commands", [])]
     mdl = normalize_model_info(cur, fallback_name=None)
@@ -387,24 +398,37 @@ def wait_for_existing_model_readiness(
     """Wait for an existing model and its route to become ready."""
     t, iv, st, m = timeout_seconds, interval_seconds, None, initial_model
     validate_wait_options(wait_timeout_seconds=t, wait_interval_seconds=iv)
-    if _gf(m, "roles") and generation_check is None:
-        st, ad, mid0 = monotonic(), adapt_client(client), required_int(m, "id", "model")
+    mid = required_int(m, "id", "model")
 
-        def generation_check(cur, _i):
-            return _gf(cur, "state") == "running"
+    def _check_replicas(model_obj):
+        rep = required_int(model_obj, "replicas", "model")
+        if rep <= 0:
+            cmd, base = _cmd(mid), _p(14, "preflight", mid, rep, _cmd(mid))
+            if _gf(_gf(model_obj, "scaling_schedule"), "enabled") is True:
+                _raise(_UA, "sched0", **base, reason=_R_SZ, suggested_commands=[cmd])
+            _raise(_VE, "stopped", **base, **_p(48, "model_stopped", "not_sent"))
+        return rep
 
+    r = _check_replicas(m)
+    need_raw = isinstance(m, Mapping) and (
+        "roles" not in m
+        or "state" not in m
+        or (bool(_gf(m, "roles")) and "role_status" not in m)
+    )
+    if (_gf(m, "roles") and generation_check is None) or need_raw:
+        st, ad = monotonic(), adapt_client(client)
         try:
             rem = (t or SINGLE_OBSERVATION_TIMEOUT_SECONDS) - (monotonic() - st)
-            m = _br(rem, ad.get_item_json, "models", mid0, resource_name="model")
+            m = _br(rem, ad.get_item_json, "models", mid, resource_name="model")
         except ReadDeadlineExpired:
-            d = _p(29, _R_RTO, "preflight", mid0, False, t, [_cmd(mid0, "wait")])
+            d = _p(29, _R_RTO, "preflight", mid, False, t, [_cmd(mid, "wait")])
             raise _WT(_MSG["read_to"], details=d) from None
-    mid, r = required_int(m, "id", "model"), required_int(m, "replicas", "model")
-    if r <= 0:
-        cmd, base = _cmd(mid), _p(14, "preflight", mid, r, _cmd(mid))
-        if _gf(_gf(m, "scaling_schedule"), "enabled") is True:
-            _raise(_UA, "sched0", **base, reason=_R_SZ, suggested_commands=[cmd])
-        _raise(_VE, "stopped", **base, **_p(48, "model_stopped", "not_sent"))
+        r = _check_replicas(m)
+        if _gf(m, "roles") and generation_check is None:
+
+            def generation_check(cur, _i):
+                return _gf(cur, "state") == "running"
+
     rn = _str(default_route_name) or _str(_gf(m, "name")) or f"model-{mid}"
     er, cb, gc = expected_route_id, progress_callback, generation_check
     disc = default_route_name is None and er is None
@@ -443,10 +467,19 @@ def _require_route_choice(warning, *, operation="wait"):
         raise _UA(_MSG["rt_ch"].format(op=operation), details=full)
 
 
-def wait_for_instances_stopped(client, *, model_id, timeout_seconds, interval_seconds):
+def wait_for_instances_stopped(
+    client,
+    *,
+    model_id,
+    timeout_seconds,
+    interval_seconds,
+    progress_callback=None,
+    start_time=None,
+):
     """Wait until no instance of a model remains active."""
     t, iv = timeout_seconds, interval_seconds
     validate_wait_options(wait_timeout_seconds=t, wait_interval_seconds=iv)
+    st = monotonic() if start_time is None else start_time
     dl = monotonic() + (t or SINGLE_OBSERVATION_TIMEOUT_SECONDS)
     while True:
         try:
@@ -455,6 +488,15 @@ def wait_for_instances_stopped(client, *, model_id, timeout_seconds, interval_se
         except ReadDeadlineExpired:
             raise _WT(_MSG["shut_to"], details=_p(23, model_id, t)) from None
         sts = [_state_str(i) or "unknown" for i in insts]
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "phase": "stopping",
+                    "elapsed_seconds": round(max(0.0, monotonic() - st), 3),
+                    "instances": [_ni(i) for i in insts],
+                    "message": "Waiting for existing instances to stop.",
+                }
+            )
         if not insts or all(s in STOPPED_INSTANCE_STATES for s in sts):
             return _p(25, model_id, sts, len(insts))
         if t == 0 or monotonic() >= dl:
@@ -478,6 +520,16 @@ def _final_diagnostics(
     else:
         ok_a = ev.get("status") == "available"
         diags["logs"] = ev.get("logs", {}) if ok_a else ev
+        if ok_a:
+            for key in ("previous_logs", "worker"):
+                if key in ev and key not in diags:
+                    diags[key] = ev[key]
+            if (
+                isinstance(ev.get("analysis"), dict)
+                and ev["analysis"].get("status") == "matched"
+                and (diags.get("analysis") or {}).get("status") != "matched"
+            ):
+                diags["analysis"] = ev["analysis"]
         if ok_a and diags.get("selection", {}).get("reason") == _C_FAIL_NOR:
             diags.update(ev)
     diags["budget_seconds"] = DIAGNOSTIC_TIMEOUT_SECONDS
@@ -490,12 +542,143 @@ def _final_diagnostics(
     return diags, rem
 
 
+def _diag_budget_deadline() -> float:
+    rem = _rd.remaining_seconds()
+    budget = (
+        DIAGNOSTIC_TIMEOUT_SECONDS
+        if rem is None
+        else min(DIAGNOSTIC_TIMEOUT_SECONDS, rem)
+    )
+    return monotonic() + budget
+
+
+def _bounded_log_payload(res: Mapping[str, object]) -> dict[str, object]:
+    logs = res.get("logs") if isinstance(res.get("logs"), Mapping) else {}
+    lr = res.get("log_request") if isinstance(res.get("log_request"), Mapping) else {}
+    txt = "\n".join(str(logs.get("text") or "").splitlines()[-200:])
+    txt = txt.encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
+    return _p(11, lr.get("tail"), lr.get("previous"), logs.get("line_count"), txt)
+
+
+def _is_404_error(exc: _e.CLIError) -> bool:
+    det = exc.details if isinstance(exc.details, Mapping) else {}
+    return (
+        getattr(exc, "code", None) == "remote_not_found"
+        or det.get("status_code") == 404
+    )
+
+
+def _fetch_worker_summary(client, selected_instance, *, diag_dl: float):
+    if not isinstance(selected_instance, Mapping):
+        return None
+    wid = _int(_gf(selected_instance, "worker_id"), coerce=True)
+    if wid is None or monotonic() >= diag_dl:
+        return None
+    try:
+        w = adapt_client(client).get_item_json("workers", wid, resource_name="worker")
+    except (_AE, _e.DependencyError):
+        return None
+    if not isinstance(w, Mapping):
+        return None
+    m = _gf(w, "maintenance")
+    wstate = _sa(w, "state") or None
+    maint = bool(
+        (isinstance(m, Mapping) and _gf(m, "enabled") is True)
+        or (wstate or "").lower() == "maintenance"
+    )
+    unreach = bool(
+        _gf(w, "unreachable") is True or (wstate or "").lower() == "unreachable"
+    )
+    return {
+        "worker_id": wid,
+        "worker_state": wstate,
+        "maintenance": maint,
+        "unreachable": unreach,
+    }
+
+
+def _select_restart_candidate(client, observation, *, li, instance_id):
+    if instance_id is not None:
+        return li[0] if li else None
+    if len(li) == 1:
+        return li[0]
+    try:
+        sel_i, _, _, _ = _ml.select_log_source(
+            client,
+            observation,
+            instance_id=None,
+            worker_id=None,
+            container_name=None,
+            previous=False,
+        )
+        return sel_i
+    except _e.CLIError:
+        return None
+
+
+def _merge_diagnostic_warnings(base: list, extra: list) -> list:
+    out = list(base)
+    seen = {w.get("code") for w in out if isinstance(w, Mapping) and w.get("code")}
+    for w in extra:
+        if not isinstance(w, Mapping) or w.get("code") not in seen:
+            out.append(w)
+            if isinstance(w, Mapping) and w.get("code"):
+                seen.add(w["code"])
+    return out
+
+
+def _recover_404_with_previous(
+    client,
+    observation,
+    *,
+    exc: _e.CLIError,
+    instance_id,
+    li,
+    warnings: list,
+    diag_dl: float,
+):
+    cand = _select_restart_candidate(
+        client, observation, li=li, instance_id=instance_id
+    )
+    rc = _int(_gf(cand, "restart_count"), coerce=True) or 0
+    cid = _int(_gf(cand, "id"), coerce=True)
+    prev_res, prev_warns = None, []
+    if cand is not None and rc > 0 and cid is not None and monotonic() < diag_dl:
+        try:
+            p_kw = {
+                "tail": 200,
+                "instance_id": cid,
+                "previous": True,
+                "warnings": warnings,
+            }
+            prev_res, prev_warns = _ml.collect_model_log_evidence(
+                client, observation, **p_kw
+            )
+        except _e.CLIError:
+            prev_res = None
+    cur_unavail = _diag_unavail(exc.code, exc.message, exc.details)
+    if prev_res is None:
+        w_sum = _fetch_worker_summary(client, cand, diag_dl=diag_dl)
+        if w_sum is not None:
+            cur_unavail["worker"] = w_sum
+        return cur_unavail
+    prev_an = rv if isinstance(rv := prev_res.get("analysis"), dict) else _IE_AN
+    si, sl = prev_res.get("selected_instance"), prev_res.get("selection")
+    out = _p(44, "available", list(prev_warns), si, sl, prev_an) | {
+        "logs": cur_unavail,
+        "previous_logs": _bounded_log_payload(prev_res),
+    }
+    if (w_sum := _fetch_worker_summary(client, si, diag_dl=diag_dl)) is not None:
+        out["worker"] = w_sum
+    return out
+
+
 def _collect_wait_timeout_diagnostics(
     client, *, model_id, observation=None, instance_id=None
 ):
-    iid = instance_id
+    iid, diag_dl = instance_id, _diag_budget_deadline()
+    li, ow = [], []
     try:
-        ow = []
         if observation is None:
             sel_m = _mo.ModelSelector(model_id=model_id)
             kw = {"selector": sel_m, "include_route_targets": False}
@@ -507,15 +690,46 @@ def _collect_wait_timeout_diagnostics(
         kw = {"tail": 200, "instance_id": iid, "warnings": ow}
         res, warns = _ml.collect_model_log_evidence(client, observation, **kw)
     except _e.CLIError as exc:
+        if observation is not None and _is_404_error(exc):
+            return _recover_404_with_previous(
+                client,
+                observation,
+                exc=exc,
+                instance_id=iid,
+                li=li,
+                warnings=ow,
+                diag_dl=diag_dl,
+            )
         return _diag_unavail(exc.code, exc.message, exc.details)
-    logs = res.get("logs", {}) if isinstance(res.get("logs"), dict) else {}
     an = rv if isinstance(rv := res.get("analysis"), dict) else _IE_AN
-    lr = res.get("log_request", {})
-    txt = "\n".join(str(logs.get("text") or "").splitlines()[-200:])
-    txt = txt.encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
-    lg = _p(11, lr.get("tail"), lr.get("previous"), logs.get("line_count"), txt)
+    lg = _bounded_log_payload(res)
     si, sl = res.get("selected_instance"), res.get("selection")
-    return _p(44, "available", list(warns), si, sl, an) | {"logs": lg}
+    warns_out = list(warns)
+    out = _p(44, "available", warns_out, si, sl, an) | {"logs": lg}
+    rc = _int(_gf(si, "restart_count"), coerce=True) or 0
+    si_id = _int(_gf(si, "id"), coerce=True) if isinstance(si, Mapping) else iid
+    if (
+        rc > 0
+        and an.get("status") == "insufficient_evidence"
+        and si_id is not None
+        and monotonic() < diag_dl
+    ):
+        try:
+            p_kw = {"tail": 200, "instance_id": si_id, "previous": True, "warnings": []}
+            prev_res, prev_warns = _ml.collect_model_log_evidence(
+                client, observation, **p_kw
+            )
+        except _e.CLIError:
+            prev_res, prev_warns = None, []
+        if prev_res is not None:
+            out["previous_logs"] = _bounded_log_payload(prev_res)
+            prev_an = prev_res.get("analysis")
+            if isinstance(prev_an, dict) and prev_an.get("status") == "matched":
+                out["analysis"] = prev_an
+            out["warnings"] = _merge_diagnostic_warnings(warns_out, list(prev_warns))
+    if (w_sum := _fetch_worker_summary(client, si, diag_dl=diag_dl)) is not None:
+        out["worker"] = w_sum
+    return out
 
 
 def _build_readiness_remediation(client, model, diagnostics):
@@ -679,6 +893,29 @@ def _empty_route_info(default_route_name):
     return _p(4, _pub(default_route_name), None, 0, None, [], None)
 
 
+def _aggregate_instance_download_progress(instances):
+    if not instances:
+        return None
+    dl_progs: list[float] = []
+    all_progs: list[float] = []
+    has_unreported_dl = False
+    for inst in instances:
+        is_dl = (_sa(inst, "state") or "").lower() == "downloading"
+        prog = _dp(_gf(inst, _DL))
+        if prog is None:
+            if is_dl:
+                has_unreported_dl = True
+            continue
+        all_progs.append(prog)
+        if is_dl:
+            dl_progs.append(prog)
+    if dl_progs:
+        return min(dl_progs)
+    if has_unreported_dl or not all_progs:
+        return None
+    return min(all_progs)
+
+
 def build_wait_progress_entry(
     *,
     attempt,
@@ -697,7 +934,10 @@ def build_wait_progress_entry(
     exp = mr if _gf(model, "roles") and type(mr) is int else expected_replicas
     if (rc := role_replica_counts(model)) is not None:
         rr, exp = rc
-    ms, dl, ins = _sa(model, "state"), _dp(_gf(model, _DL)), instances or []
+    ins = instances or []
+    ms, dl = _sa(model, "state"), _dp(_gf(model, _DL))
+    if dl is None:
+        dl = _aggregate_instance_download_progress(ins)
     sl, m_r, r_r = (ms or "").lower(), model_ready, route_ready
     if sl in _FAIL_STATES or instances_failed_without_restart(model, ins):
         ph = "blocked"

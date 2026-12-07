@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from time import monotonic, perf_counter
 from typing import Any, TypeVar
 
@@ -81,8 +82,10 @@ def _bad_int(v: Any, lo: int = 1, hi: int | None = None) -> B:
     return type(v) is not int or v < lo or (hi is not None and v > hi)
 
 
-def _bad_timeout(v: Any, lo: float = 0.0, *, strict_lo: B = True) -> B:
-    if type(v) not in (int, float) or not math.isfinite(v) or v > 3600:
+def _bad_timeout(
+    v: Any, lo: float = 0.0, *, strict_lo: B = True, hi: float = 86400.0
+) -> B:
+    if type(v) not in (int, float) or not math.isfinite(v) or v > hi:
         return True
     return v <= lo if strict_lo else v < lo
 
@@ -181,11 +184,19 @@ def _text_reason(ct, fin):
     return "invalid_finish_reason" if inv else "missing_finish_reason"
 
 
-def parse_response(response: Any, *, stream: B, protocol: str = "chat_completions"):
+def parse_response(
+    response: Any,
+    *,
+    stream: B,
+    protocol: str = "chat_completions",
+    allow_reasoning_only: B = False,
+):
     """Validate one inference response for the selected protocol."""
     st = int_or_none(get_field(response, "status_code"), coerce=True) or 0
     if stream:
-        return parse_stream_response(response, status=st)
+        return parse_stream_response(
+            response, status=st, allow_reasoning_only=allow_reasoning_only
+        )
     try:
         p = response.json()
     except Exception as exc:
@@ -200,13 +211,21 @@ def parse_response(response: Any, *, stream: B, protocol: str = "chat_completion
             raise _perr(m, st, "missing_choices", response_shape=sorted(p))
         ch = cs[0] if isinstance(cs[0], dict) else {}
         msg = ch["message"] if isinstance(ch.get("message"), dict) else {}
-        ct, fin = msg.get("content"), ch.get("finish_reason")
-        if _bad_str(ct) or not isinstance(fin, str) or not fin:
-            msg = "Inference response did not contain completed text output"
-            rsn, f, cp = _text_reason(ct, fin), fin, bool(ct)
-            raise _perr(msg, st, rsn, finish_reason=f, content_present=cp)
-        out = {"http_status": st, "content": ct}
-        return out | {"finish_reason": fin, "usage": p.get("usage")}
+        ct, fin, usage = msg.get("content"), ch.get("finish_reason"), p.get("usage")
+        rfs = ("reasoning", "reasoning_content")
+        rsn_ok = any(isinstance(msg.get(f), str) and bool(msg[f].strip()) for f in rfs)
+        bad_ct = _bad_str(ct)
+        if bad_ct or not isinstance(fin, str) or not fin:
+            rsn = _text_reason(ct, fin)
+            if allow_reasoning_only and rsn_ok and fin == "length" and bad_ct:
+                tk = completion_tokens(usage)
+                rsn = "invalid_completion_usage" if tk is None or tk <= 0 else None
+            if rsn is not None:
+                m = "Inference response did not contain completed text output"
+                raise _perr(m, st, rsn, finish_reason=fin, content_present=bool(ct))
+        out = {"http_status": st, "content": ct or ""}
+        out |= {"finish_reason": fin, "usage": usage}
+        return out | {"reasoning_present": rsn_ok, "final_text_present": not bad_ct}
     if protocol not in ("embeddings", "rerank", "decision"):
         raise ValueError(f"Unsupported inference protocol: {protocol}")
     ct, fin, extra = None, protocol, {}
@@ -356,7 +375,12 @@ def parse_stream_response(response: Any, *, status: int, **o) -> D:
     """Parse pre-supplied SSE lines under byte, deadline, and stop checks."""
     mb = o.get("max_bytes", MAX_RESPONSE_BYTES)
     deadline, stop_event = o.get("deadline"), o.get("stop_event")
-    parser = StreamResponseParser(status=status, started=o.get("started"), max_bytes=mb)
+    parser = StreamResponseParser(
+        status=status,
+        started=o.get("started"),
+        max_bytes=mb,
+        allow_reasoning_only=o.get("allow_reasoning_only", False),
+    )
     try:
         for raw in response.iter_lines():
             if stop_event is not None and stop_event.is_set():
@@ -441,15 +465,19 @@ class InferenceRun:
                 self.stop_reason = "deadline_exceeded"
         return self.stop_reason is not None
 
-    async def execute(self, payloads, *, concurrency, timeout_seconds):
+    async def execute(
+        self, payloads, *, concurrency, timeout_seconds, on_progress=None
+    ):
         """Execute planned payloads with bounded concurrency and teardown."""
         if self.http is None:
             raise RuntimeError("InferenceRun must be entered before execute().")
         samples = [{**_S0, "execution": {**_EX0}} for _ in payloads]
         self.samples.extend(samples)
-        work = iter(enumerate(payloads))
+        work, total = iter(enumerate(payloads)), len(payloads)
+        done_cnt, last_p = 0, monotonic()
 
         async def worker():
+            nonlocal done_cnt
             for idx, payload in work:
                 if self._stopped():
                     return
@@ -473,6 +501,7 @@ class InferenceRun:
                     m, et = "Inference request failed.", type(err).__name__
                     s["error"] = s["error"] or _api(m, exception_type=et)
                 finally:
+                    done_cnt += 1
                     s["latency_seconds"] = perf_counter() - started
                     self._record_execution(s)
                     if s["execution"]["response_cleanup"] == "failed":
@@ -487,6 +516,10 @@ class InferenceRun:
             while pending and not self._stopped():
                 to = min(0.02, max(0.0, self.work_deadline - monotonic()))
                 _, pending = await asyncio.wait(pending, timeout=to, return_when=fc)
+                if on_progress is not None and (now_t := monotonic()) - last_p >= 15.0:
+                    last_p = now_t
+                    with suppress(Exception):
+                        on_progress(done_cnt, total)
         except asyncio.CancelledError:
             self.stop_reason = "user_interrupted"
         finally:
@@ -595,7 +628,12 @@ class InferenceRun:
                 res = parser.finish()
             else:
                 r0 = httpx.Response(response.status_code, content=bytes(body))
-                res = parse_response(r0, stream=False, protocol=self.protocol)
+                res = parse_response(
+                    r0,
+                    stream=False,
+                    protocol=self.protocol,
+                    allow_reasoning_only=self.allow_reasoning_only,
+                )
         except errors.APIError as err:
             rsn = err.details.get("validation_reason")
             if rsn is not None and (not stream or rsn not in _STREAM_INCOMP):

@@ -267,7 +267,6 @@ def test_log_fragments_and_rolling_scrubbing() -> None:
 
     frags = list(log_scrubbing.log_fragments(_Resp(["line1\r", "\nline2\n", "tail"])))
     assert frags == ["line1\r\n", "line2\n", "tail"]
-
     big = ('"tok ' + "a " * 32000 + 'end" ') + ("Authorization: Bearer " + ("z" * 4000))
     big_frags = list(log_scrubbing.log_fragments(_Resp([big])))
     assert len(big_frags) >= 2 and "".join(big_frags) == big
@@ -289,3 +288,193 @@ def test_log_fragments_and_rolling_scrubbing() -> None:
         )
     )
     assert "mysecret123" not in scrubbed and "[REDACTED_CREDENTIAL]" in scrubbed
+
+
+def test_agent_ux_redaction_precision_and_file_error_details(tmp_path: Path) -> None:
+    for ml_key in (
+        "bos_token_id",
+        "eos_token_id",
+        "pad_token_id",
+        "token_id",
+        "token_type_ids",
+        "token_healing",
+        "session_cache",
+    ):
+        assert not redaction.is_sensitive_field(ml_key), ml_key
+    assert not redaction.has_credential_arguments(
+        ["--bos-token-id", "1", "--token-healing"]
+    )
+    assert (
+        redaction.scrub_log_text("token_type_ids: [0, 1]") == "token_type_ids: [0, 1]"
+    )
+
+    for line in (
+        "ValueError: HuggingFace token missing or invalid",
+        "Token generation failed: CUDA out of memory",
+        "Basic model loading took 12.3s",
+        "Digest mismatch for shard weights",
+        "ERROR: token classification head failed",
+    ):
+        assert redaction.scrub_log_text(line) == line, line
+
+    b64 = base64.b64encode(b"alice:secret").decode()
+    assert redaction.scrub_log_text("Token gsk-secret123") == "[REDACTED_CREDENTIAL]"
+    assert (
+        redaction.scrub_log_text("ERROR upstream rejected Token abc123def456")
+        == "ERROR upstream rejected [REDACTED_CREDENTIAL]"
+    )
+    assert redaction.scrub_log_text("Token AbCdEfGhIjKl") == "[REDACTED_CREDENTIAL]"
+    assert redaction.scrub_log_text("Token deadbeef12345678") == "[REDACTED_CREDENTIAL]"
+    assert (
+        redaction.scrub_log_text("Token deadbeef_deadbeef") == "[REDACTED_CREDENTIAL]"
+    )
+    assert redaction.has_inline_auth_scheme("Token abc123def456") is True
+    assert redaction.redact_url_credentials("Token abc123def456") == (
+        "[REDACTED_CREDENTIAL]"
+    )
+    assert redaction.redact_error_payload(
+        {"message": "ERROR upstream rejected Token abc123def456"}
+    ) == {"message": "ERROR upstream rejected [REDACTED_CREDENTIAL]"}
+    assert redaction.object_contains_secrets(
+        {"notes": "ERROR upstream rejected Token abc123def456"}
+    )
+    for ml_line in (
+        "token cross-attention failed",
+        "token self-regularization failed",
+        "token 151645",
+        "token bfloat16",
+        "token float16",
+        "token float32",
+        "token uint32",
+        "token fp8",
+        "token is invalid",
+    ):
+        assert redaction.scrub_log_text(ml_line) == ml_line, ml_line
+        assert not redaction.has_inline_auth_scheme(ml_line), ml_line
+    assert redaction.scrub_log_text(f"Basic {b64}") == "[REDACTED_CREDENTIAL]"
+    assert (
+        redaction.scrub_log_text(
+            "GET https://huggingface.co/Qwen/Qwen4/resolve/main/config.json?sig=1 401"
+        )
+        == "GET https://huggingface.co/Qwen/Qwen4/resolve/main/config.json 401"
+    )
+
+    bad_cred = tmp_path / "open.key"
+    bad_cred.write_text("k\n", encoding="utf-8")
+    bad_cred.chmod(0o644)
+    with _BAD(errors.ArgumentError) as cred_exc:
+        file_input.read_credential(path=str(bad_cred))
+    assert cred_exc.value.details["path"] == str(bad_cred)
+    assert cred_exc.value.details["cause"] == "unsafe_permissions"
+    assert cred_exc.value.details["mode"] == "0o644"
+    assert "chmod 600" in cred_exc.value.details["suggested_commands"][0]
+
+    with _BAD(errors.ValidationError) as rec_exc:
+        file_input.read_record_bytes_with_privacy(bad_cred, require_private=True)
+    assert rec_exc.value.details["path"] == str(bad_cred)
+    assert rec_exc.value.details["mode"] == "0o644"
+    assert "chmod 600" in rec_exc.value.details["suggested_commands"][0]
+
+    prov = redaction.redact_error_payload(
+        {"details": {"inference_api_key_file": "/tmp/inf.key", "api_key": "sec"}}
+    )
+    assert prov["details"] == {"inference_api_key_file": "/tmp/inf.key"}
+
+    mixed = redaction.redact_sensitive_fields(
+        {
+            "Args": ["--api-key=secret123", "--model=qwen"],
+            "API_Tokens": [{"Input": "raw-tok", "sha256": "abc123"}],
+            "Files": {"secret.pem": "CERT-DATA", "readme.txt": "safe"},
+            "Parameters": {"Command": "--token=sk-secret-123"},
+        }
+    )
+    assert "Args" not in mixed
+    assert mixed["API_Tokens"] == [{"sha256": "abc123"}]
+    assert "secret.pem" not in mixed["Files"]
+    assert mixed["Files"] == {"readme.txt": "safe"}
+    assert "Command" not in mixed.get("Parameters", {})
+
+    for ctrl in ("bad\nname.key", "bad\rname.key", "bad\x00name.key"):
+        with (
+            _BAD(errors.ValidationError) as pf_exc,
+            file_input.reserve_private_file(tmp_path / ctrl),
+        ):
+            pass
+        assert pf_exc.value.details["reason"] == "invalid_output_path"
+        assert not (tmp_path / "bad").exists()
+
+
+def test_prose_flag_scrubbing_camelcase_redaction_and_broken_k8s_data(
+    tmp_path: Path,
+) -> None:
+    for msg in (
+        "configure requires explicit connection inputs with --no-input or outside a TTY; use --api-key-file or --api-key-stdin for the key.",
+        "Cannot reuse saved management API key for a different GPUStack Server URL; provide --api-key-file or --api-key-stdin.",
+        "gpustackctl models runtime verify --plan-file PLAN --apply-result-file RECEIPT --api-key-file KEYFILE",
+        "pass --inference-api-key-file /tmp/inf.key and --api-key-file /tmp/mgmt.key",
+        "Flag --token is required when --api-key for prod is unset",
+    ):
+        assert redaction.scrub_log_text(msg) == msg
+        assert redaction.redact_error_payload({"message": msg}) == {"message": msg}
+
+    assert (
+        redaction.scrub_log_text("--api-key-stdin foo --api-key secret123")
+        == "--api-key-stdin foo --api-key [REDACTED]"
+    )
+    assert (
+        redaction.scrub_log_text("--api-key-file /tmp/k.pem Bearer tok123")
+        == "--api-key-file /tmp/k.pem [REDACTED_CREDENTIAL]"
+    )
+    assert redaction.scrub_log_text("--token=for") == "--token=[REDACTED]"
+    assert redaction.scrub_log_text('--token "for"') == "--token [REDACTED]"
+
+    cam_params = {
+        "parameters": {"clientSecret": "RAW", "sessionKeys": ["k"], "maxTokens": 64}
+    }
+    assert redaction.redact_sensitive_fields(cam_params) == {
+        "parameters": {"sessionKeys": ["k"], "maxTokens": 64}
+    }
+    assert "RAW" not in str(
+        redaction.redact_error_payload(
+            {"details": {"parameters": {"clientSecret": "RAW"}}}
+        )
+    )
+    assert redaction.redact_sensitive_fields({"apiTokens": "raw"}) == {}
+    assert redaction.redact_sensitive_fields({"apiTokens": ["raw"]}) == {
+        "apiTokens": []
+    }
+    assert redaction.redact_sensitive_fields(
+        {"apiTokens": [{"input": "raw", "hash": "h"}]}
+    ) == {"apiTokens": [{"hash": "h"}]}
+    assert redaction.redact_sensitive_fields(
+        {"cacheConfig": {"Env": {"FOO": "API_KEY=pw", "LOG_LEVEL": "info"}}}
+    ) == {"cacheConfig": {"Env": {"LOG_LEVEL": "info"}}}
+    assert (
+        redaction.redact_sensitive_fields(
+            {"cacheConfig": {"ENV": {"FOO": "PASSWORD=pw"}}}
+        )
+        == {}
+    )
+    assert (
+        redaction.redact_sensitive_fields(
+            {"cacheConfig": {"ENV": ["--api-key=secret"]}}
+        )
+        == {}
+    )
+
+    k8s_missing = tmp_path / "k8s_missing"
+    k8s_missing.mkdir(mode=0o755)
+    (k8s_missing / "token").symlink_to("..data/token")
+    with _BAD(errors.ValidationError) as exc_m:
+        file_input.read_credential_file_bytes(k8s_missing / "token")
+    assert exc_m.value.details["reason"] == "credential_input_invalid"
+    assert exc_m.value.details["cause"] == "missing_file"
+
+    (k8s_missing / "..data").symlink_to("..2026_missing")
+    with _BAD(errors.ValidationError) as exc_d:
+        file_input.read_credential_file_bytes(k8s_missing / "token")
+    assert exc_d.value.details["reason"] == "credential_input_invalid"
+    assert exc_d.value.details["cause"] == "missing_file"
+    with _BAD(errors.ArgumentError) as exc_rc:
+        file_input.read_credential(path=str(k8s_missing / "token"))
+    assert exc_rc.value.details["cause"] == "missing_file"

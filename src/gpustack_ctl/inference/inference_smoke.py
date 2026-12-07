@@ -13,7 +13,9 @@ from ..resources.route_management import resolve_route_identity
 from . import inference_execution as _ie
 from .inference_execution import InferenceRun, parse_response, parse_stream_response
 
-DEFAULT_INFERENCE_KEY_ENV, MAX_SMOKE_TOKENS = "GPUSTACK_INFERENCE_API_KEY", 256
+DEFAULT_INFERENCE_KEY_ENV = "GPUSTACK_INFERENCE_API_KEY"
+DEFAULT_INFERENCE_KEY_FILE_ENV = "GPUSTACK_INFERENCE_API_KEY_FILE"
+MAX_SMOKE_TOKENS = 4096
 _SUP_CATS = ["llm", "embedding", "reranker", "decision"]
 _SP1 = "chat_completions:/chat/completions embeddings:/embeddings rerank:/rerank decision:/systemone"
 _SP2 = "llm:chat_completions embedding:embeddings reranker:rerank decision:decision unknown:chat_completions"
@@ -87,12 +89,13 @@ def run_inference_smoke(client, **o):
     rn, key = o["route_name"], o["api_key"]
     prompt, max_tokens = o.get("prompt", "Reply with OK."), o.get("max_tokens", 32)
     ts, stream = o.get("timeout_seconds", 30.0), o.get("stream", False)
+    allow_ro = o.get("allow_reasoning_only", True)
     bv, bad_s, mt_s = _ie._bv, _ie._bad_str, MAX_SMOKE_TOKENS
     bv(bad_s(key), "Inference smoke requires a non-empty restricted API key.")
     bv(bad_s(prompt), "Inference smoke prompt cannot be empty.")
-    m_mt = "Smoke max tokens must be between 1 and 256."
+    m_mt = f"Smoke max tokens must be between 1 and {mt_s}."
     bv(_ie._bad_int(max_tokens, 1, mt_s), m_mt, max_tokens=max_tokens, maximum=mt_s)
-    m_to = "Smoke timeout must be finite and between 0 and 3600 seconds."
+    m_to = "Smoke timeout must be finite and between 0 and 86400 seconds."
     bv(_ie._bad_timeout(ts), m_to, timeout_seconds=ts)
     rb, lb = _ie.response_limits(o.get("max_response_bytes"))
     started, dl = perf_counter(), monotonic() + ts
@@ -128,7 +131,11 @@ def run_inference_smoke(client, **o):
 
     async def _once():
         rk = {"endpoint": ep, "api_key": key, "deadline": dl, "protocol": proto}
-        rk |= {"max_bytes": rb, "max_line_bytes": lb}
+        rk |= {
+            "max_bytes": rb,
+            "max_line_bytes": lb,
+            "allow_reasoning_only": allow_ro,
+        }
         async with InferenceRun(client, **rk) as run:
             ex_s = await run.execute([payload], concurrency=1, timeout_seconds=ts)
             if (s := ex_s[0])["error"] is not None:
@@ -151,6 +158,8 @@ def run_inference_smoke(client, **o):
     r |= {"usage": res.get("usage"), "response_content_length": len(ct)}
     r["response_excerpt"] = ct.replace(key, "[REDACTED]")[:200]
     r |= {"elapsed_seconds": el, "request_limits": lm}
+    r["reasoning_present"] = bool(res.get("reasoning_present", False))
+    r["final_text_present"] = bool(res.get("final_text_present", bool(ct.strip())))
     if (ps := res.get("protocol_summary")) is not None:
         if isinstance(chv := ps.get("choice"), str):
             ps = ps | {"choice": chv.replace(key, "[REDACTED]")}
@@ -158,14 +167,41 @@ def run_inference_smoke(client, **o):
     return r, warns
 
 
-def load_inference_key(*, use_stdin=False, key_file=None, env=None):
-    """Load a restricted key without exposing its value in metadata."""
-    src = "stdin" if use_stdin else "file" if key_file is not None else "environment"
+def load_inference_key(
+    *, use_stdin=False, key_file=None, profile_key_file=None, env=None
+):
+    """Load a restricted inference key without exposing its value in metadata."""
     em = os.environ if env is None else env
-    ev = em.get(DEFAULT_INFERENCE_KEY_ENV) if src == "environment" else None
-    if not (val := read_credential(path=key_file, use_stdin=use_stdin, value=ev)):
-        d = {"source": src, "env_var": DEFAULT_INFERENCE_KEY_ENV}
-        m = "A restricted inference key is required; use stdin, a protected file, or GPUSTACK_INFERENCE_API_KEY."
+    env_file = (
+        str(ef).strip() or None
+        if (ef := em.get(DEFAULT_INFERENCE_KEY_FILE_ENV)) is not None
+        else None
+    )
+    env_val = em.get(DEFAULT_INFERENCE_KEY_ENV)
+    has_env_val = env_val is not None and bool(str(env_val).strip())
+    if use_stdin:
+        src, kf, kv = "stdin", None, None
+    elif key_file is not None:
+        src, kf, kv = "file", key_file, None
+    elif env_file is not None:
+        src, kf, kv = "env_file", env_file, None
+    elif has_env_val:
+        src, kf, kv = "environment", None, env_val
+    elif profile_key_file is not None:
+        src, kf, kv = "profile_file", profile_key_file, None
+    else:
+        src, kf, kv = "environment", None, None
+    if not (val := read_credential(path=kf, use_stdin=use_stdin, value=kv)):
+        d = {
+            "source": src,
+            "env_var": DEFAULT_INFERENCE_KEY_ENV,
+            "file_env_var": DEFAULT_INFERENCE_KEY_FILE_ENV,
+        }
+        m = (
+            "A restricted inference key is required; use --api-key-stdin, "
+            "--api-key-file, GPUSTACK_INFERENCE_API_KEY_FILE, "
+            "GPUSTACK_INFERENCE_API_KEY, or configure --inference-api-key-file."
+        )
         raise _er.ValidationError(m, details=d)
     return val, src
 

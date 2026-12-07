@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -261,10 +263,29 @@ def test_instance_rollout_prepare_execute_and_verify(tmp_path: Path) -> None:
     _fail(_V, pr, s.client, plan=plan, applied_result=rcpt, path=rf2, ttl_seconds=0)
     _fail(_V, pr, s.client, plan=plan, applied_result=rcpt, path=rf2, snapshot_path="x")
     _fail(_C, vr_fn, s.client, path=None, plan=plan, applied_result=rcpt)
-    ca_b = {**plan["configuration_after"], "run_command": "x"}
-    bad_cf = {**plan, "changes": {"run_command": "x"}, "configuration_after": ca_b}
+    ca_b = {**plan["configuration_after"], "access_policy": "public"}
+    bad_cf = {
+        **plan,
+        "changes": {"access_policy": "public"},
+        "configuration_after": ca_b,
+    }
     b_rc = {**rcpt, "plan_id": bad_cf["plan_id"], "plan_hash": bad_cf["plan_hash"]}
     _fail(_C, vr_fn, s.client, path=rf, plan=bad_cf, applied_result=b_rc)
+    ca_vrc = {
+        **plan["configuration_after"],
+        "run_command": "python3 -m vllm.srv --port {{port}}",
+    }
+    bad_vrc = {
+        **plan,
+        "changes": {"run_command": ca_vrc["run_command"]},
+        "configuration_after": ca_vrc,
+    }
+    b_vrc_rc = {
+        **rcpt,
+        "plan_id": bad_vrc["plan_id"],
+        "plan_hash": bad_vrc["plan_hash"],
+    }
+    _fail(_C, vr_fn, s.client, path=rf, plan=bad_vrc, applied_result=b_vrc_rc)
     sr = _svc()
     spr = tmp_path / "rec_snap.json"
     _sn(sr, spr)
@@ -342,3 +363,1065 @@ def test_runtime_and_rollouts_cli_commands(tmp_path: Path) -> None:
         s, f"{rv1} --rollout-file {rf} --result-file {rv} --api-key-stdin", "inf\n"
     )
     assert c == 0 and p["data"]["runtime_success"]
+
+    ro_open = tmp_path / "ro_open.json"
+    ro_open.write_text("{}", encoding="utf-8")
+    ro_open.chmod(0o644)
+    err_ro = _fail(_V, rec_m.load_rollout_record, str(ro_open))
+    assert err_ro.details["reason"] == "rollout_record_not_private"
+    assert err_ro.details["path"] == str(ro_open)
+    assert err_ro.details["mode"] == "0o644"
+    assert "chmod 600" in err_ro.details["suggested_commands"][0]
+
+
+def test_runtime_observe_unverified_and_rollout_intent_fast_fail(
+    tmp_path: Path,
+) -> None:
+    # cudagraph_mode FULL_AND_PIECEWISE + multi-engine latest block selection
+    cc_fp = '--compilation-config={"cudagraph_mode":"FULL_AND_PIECEWISE"}'
+    cfg_fp = {
+        "backend": "vllm",
+        "backend_parameters": ["--max-model-len=8192", cc_fp],
+    }
+    log_old = (
+        "INFO 2026-09-20 00:00:00 [api_server.py:1] non-default args: {'max_model_len': 4096}\n"
+        "INFO 2026-09-20 00:00:01 [llm_engine.py:2] Initializing a V1 LLM engine (v0.10.0) with config: max_seq_len=4096, compilation_config={'cudagraph_mode': 'NONE'}\n"
+    )
+    log_new = (
+        "INFO 2026-09-20 00:00:02 [api_server.py:1] non-default args: {'max_model_len': 8192}\n"
+        "INFO 2026-09-20 00:00:03 [llm_engine.py:2] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, enforce_eager=False, compilation_config={'cudagraph_mode': 'FULL_AND_PIECEWISE', 'cudagraph_capture_sizes': [1, 2]}\n"
+        f"{_LF3}"
+    )
+    parsed = re_m.parse_startup(cfg_fp, log_old + log_new)
+    assert parsed["status"] == "matched"
+    assert parsed["backend_version_evidence"]["version"] == "v0.11.0"
+
+    # Selector mode: generation_verified on SGLang vs unverified zero-check vLLM
+    s_sg = _svc(bps=["--mem-fraction-static=0.85"])
+    s_sg.models[10]["backend"] = "sglang"
+    c_sg, p_sg = _cli(s_sg, "models runtime observe --id 10")
+    assert c_sg == 0
+    rc_sg = p_sg["data"]["runtime_configuration"]
+    assert rc_sg["status"] == "generation_verified"
+    assert rc_sg["scope"] == "configuration_and_instance_generation"
+    assert (
+        "backend_parameters.mem-fraction-static" in rc_sg["unverified_runtime_fields"]
+    )
+    assert {chk["field"] for chk in rc_sg["instances"][0]["checks"]} == {
+        "instance_state",
+        "instance_generation",
+    }
+
+    s_v0 = _svc(bps=["--trust-remote-code"])
+    s_v0.logs_by_instance[20] = _LM
+    c_v0, p_v0 = _cli(s_v0, "models runtime observe --id 10")
+    assert c_v0 == 0
+    assert p_v0["data"]["runtime_configuration"]["status"] == "unverified"
+
+    # Resuming a rollout whose DELETE outcome was unknown must fast-fail when old instance still running
+    sf = _svc()
+    pf_x, rf_x = _cp(sf)
+    rfx = str(tmp_path / "ro_intent.json")
+    ir.prepare_rollout(sf.client, plan=pf_x, applied_result=rf_x, path=rfx)
+    sf.status_overrides[("DELETE", "/v2/model-instances/20")] = httpx.Response(
+        500, json={"error": "timeout"}
+    )
+    ek = dict(
+        confirmed=True,
+        allow_downtime=True,
+        timeout_seconds=5.0,
+        interval_seconds=0.01,
+        inference_api_key="inf",
+    )
+    e1 = _fail(_C, ir.execute_rollout, sf.client, path=rfx, **ek)
+    assert e1.details["reason"] == "rollout_delete_outcome_unknown"
+    e2 = _fail(_C, ir.execute_rollout, sf.client, path=rfx, **ek)
+    assert e2.details["reason"] == "rollout_delete_intent_still_running"
+
+
+def test_parse_startup_epoch_isolation_regressions() -> None:
+    cc = '--compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    old_srv = "INFO 2026-09-20 00:00:00 [api_server.py:1] non-default args: {'max_model_len': 8192, 'gpu_memory_utilization': 0.9}\n"
+    old_eng = "INFO 2026-09-20 00:00:01 [llm_engine.py:2] Initializing a V1 LLM engine (v0.10.0) with config: max_seq_len=8192, enforce_eager=False, compilation_config={'cudagraph_mode': 'FULL_DECODE_ONLY', 'cudagraph_capture_sizes': [1, 2]}\n"
+    new_srv = "INFO 2026-09-20 00:00:04 [api_server.py:1] non-default args: {'max_model_len': 8192}\n"
+    new_eng_cc = "INFO 2026-09-20 00:00:05 [llm_engine.py:3] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, enforce_eager=False, compilation_config={'cudagraph_mode': 'FULL_DECODE_ONLY', 'cudagraph_capture_sizes': [1, 2]}\n"
+    new_eng_plain = "INFO 2026-09-20 00:00:05 [llm_engine.py:3] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, kv_cache_dtype=fp8, enforce_eager=False, speculative_config=None\n"
+
+    # 1. Old graph capture before new engine without graph capture -> compilation-config is unknown
+    cfg_cc = {"backend": "vllm", "backend_parameters": ["--max-model-len=8192", cc]}
+    res_cc = re_m.parse_startup(cfg_cc, old_srv + old_eng + _LF3 + new_srv + new_eng_cc)
+    chk_cc = {c["field"]: c["status"] for c in res_cc["checks"]}
+    assert chk_cc["compilation-config"] == "unknown"
+    assert res_cc["status"] == "unknown"
+    assert res_cc["startup_records"] == {"engine": 2, "server": 2, "selected": "latest"}
+    assert res_cc["backend_version_evidence"]["version"] == "v0.11.0"
+
+    # 2. Old server args + old engine + new engine without new server args -> server option unknown
+    cfg_gmu = {
+        "backend": "vllm",
+        "backend_parameters": ["--max-model-len=8192", "--gpu-memory-utilization=0.9"],
+    }
+    res_srv = re_m.parse_startup(cfg_gmu, old_srv + old_eng + new_eng_plain)
+    chk_srv = {c["field"]: c["status"] for c in res_srv["checks"]}
+    assert chk_srv["max-model-len"] == "matched"
+    assert chk_srv["gpu-memory-utilization"] == "unknown"
+    assert res_srv["status"] == "unknown"
+
+    # 3. Old cascade warning + old engine + new engine without new cascade warning -> unknown
+    cfg_cas = {
+        "backend": "vllm",
+        "backend_parameters": ["--max-model-len=8192", "--disable-cascade-attn"],
+    }
+    res_cas = re_m.parse_startup(
+        cfg_cas, old_srv + _LF1 + old_eng + new_srv + new_eng_plain
+    )
+    chk_cas = {c["field"]: c["status"] for c in res_cas["checks"]}
+    assert chk_cas["disable-cascade-attn"] == "unknown"
+    assert res_cas["status"] == "unknown"
+
+    # 4. Truncated earlier epoch (old server + old cascade + old graph, old engine scrolled off)
+    res_trunc = re_m.parse_startup(
+        {
+            "backend": "vllm",
+            "backend_parameters": [
+                "--max-model-len=8192",
+                "--gpu-memory-utilization=0.9",
+                "--disable-cascade-attn",
+            ],
+        },
+        old_srv + _LF1 + _LF3 + new_eng_plain,
+    )
+    chk_tr = {c["field"]: c["status"] for c in res_trunc["checks"]}
+    assert chk_tr["max-model-len"] == "matched"
+    assert chk_tr["gpu-memory-utilization"] == "unknown"
+    assert chk_tr["disable-cascade-attn"] == "unknown"
+
+
+def test_unrouted_runtime_observe_mid_drift_and_prep_timeout() -> None:
+    # Unchanged unrouted model succeeds
+    s_ok = _svc(bps=["--max-model-len=8192"])
+    s_ok.route_targets.clear()
+    c_ok, p_ok = _cli(s_ok, "models runtime observe --id 10")
+    assert c_ok == 0 and p_ok["data"]["runtime_configuration"]["status"] == "matched"
+
+    # Mid-observation backend_parameters change on unrouted model must block with rollout_configuration_drift
+    s_drift = _svc(bps=["--max-model-len=8192"])
+    s_drift.route_targets.clear()
+
+    def _mut_on_logs(_req: httpx.Request) -> httpx.Response:
+        s_drift.models[10]["backend_parameters"] = ["--max-model-len=4096"]
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text=_LM)
+
+    s_drift.status_overrides[("GET", "/v2/model-instances/20/logs")] = _mut_on_logs
+    c_dr, p_dr = _cli(s_drift, "models runtime observe --id 10")
+    assert c_dr != 0
+    assert p_dr["errors"][0]["details"]["reason"] == "rollout_configuration_drift"
+
+    # Unrouted environment mismatch, identity drift, and invalid instance set
+    from gpustack_ctl.models import configuration_identity as ci
+
+    rev_ok = ci.configuration_revision(s_ok.models[10])
+    bad_url_id = {
+        "server_url": "https://other.example",
+        "requested_organization_id": None,
+        "model_id": 10,
+        "model_name": "demo",
+        "cluster_id": 1,
+        "route_id": None,
+    }
+    e_env = _fail(
+        _U,
+        re_m.observe_current_runtime,
+        s_ok.client,
+        identity=bad_url_id,
+        revision=rev_ok,
+    )
+    assert e_env.details["reason"] == "rollout_environment_mismatch"
+
+    bad_name_id = {**bad_url_id, "server_url": s_ok.base_url, "model_name": "other"}
+    e_id = _fail(
+        _U,
+        re_m.observe_current_runtime,
+        s_ok.client,
+        identity=bad_name_id,
+        revision=rev_ok,
+    )
+    assert e_id.details["reason"] == "rollout_identity_drift"
+
+    s_many = _svc(bps=["--max-model-len=8192"])
+    s_many.route_targets.clear()
+    s_many.instances = {
+        i: _f.make_instance(id=i, name=f"demo-inst-{i}", state="running")
+        for i in range(1, 258)
+    }
+    c_many, p_many = _cli(s_many, "models runtime observe --id 10")
+    assert c_many != 0
+    assert p_many["errors"][0]["details"]["reason"] == "rollout_instance_set_invalid"
+
+    # Initial model GET sleeping longer than --timeout must fail with runtime_observation_timeout
+    s_to = _svc()
+
+    def _slow_model(_req: httpx.Request) -> httpx.Response:
+        time.sleep(0.15)
+        return httpx.Response(200, json=s_to.models[10])
+
+    s_to.status_overrides[("GET", "/v2/models/10")] = _slow_model
+    c_to, p_to = _cli(s_to, "models runtime observe --id 10 --timeout 0.05")
+    assert c_to != 0
+    assert p_to["errors"][0]["details"]["reason"] == "runtime_observation_timeout"
+
+
+def test_rollout_record_and_prepare_limits(tmp_path: Path) -> None:
+    # Positive: 33 replicas with 1800s TTL
+    s33 = _svc()
+    s33.models[10]["replicas"] = 33
+    s33.models[10]["ready_replicas"] = 33
+    s33.instances = {
+        i: _f.make_instance(id=i, name=f"demo-inst-{i}", state="running")
+        for i in range(20, 53)
+    }
+    pl33, rc33 = _cp(s33)
+    ro33 = str(tmp_path / "ro33.json")
+    prep33 = ir.prepare_rollout(
+        s33.client, plan=pl33, applied_result=rc33, path=ro33, ttl_seconds=1800
+    )
+    assert len(prep33["rollout"]["spec"]["old_instances"]) == 33
+    assert len(rec_m.load_rollout_record(ro33)["spec"]["old_instances"]) == 33
+
+    # Positive: 1 replica with 7200s TTL
+    s1 = _svc()
+    pl1, rc1 = _cp(s1)
+    ro1 = str(tmp_path / "ro7200.json")
+    prep1 = ir.prepare_rollout(
+        s1.client, plan=pl1, applied_result=rc1, path=ro1, ttl_seconds=7200
+    )
+    assert prep1["rollout"]["spec"]["replicas"] == 1
+    assert len(rec_m.load_rollout_record(ro1)["spec"]["old_instances"]) == 1
+
+    # Negative boundaries: 86401s TTL and 257 replicas
+    def _seal(spec: dict[str, Any]) -> dict[str, Any]:
+        dels = {str(i["id"]): "pending" for i in spec["old_instances"]}
+        r = {
+            "version": 2,
+            "spec": spec,
+            "spec_hash": _f._digest(spec),
+            "phase": "planned",
+            "deletions": dels,
+            "replacements": [],
+            "last_error": None,
+        }
+        return r | {"record_hash": _f._digest(r)}
+
+    base_spec = _f.make_rollout()["spec"]
+    t0 = datetime.fromisoformat(base_spec["created_at"])
+
+    rec_86400 = _seal(
+        {**base_spec, "expires_at": (t0 + timedelta(seconds=86400)).isoformat()}
+    )
+    rec_m.validate_record(rec_86400)
+
+    rec_86401 = _seal(
+        {**base_spec, "expires_at": (t0 + timedelta(seconds=86401)).isoformat()}
+    )
+    e_ttl = _fail(_V, rec_m.validate_record, rec_86401)
+    assert e_ttl.details["reason"] == "rollout_record_invalid"
+
+    insts_256 = [_f.make_instance(id=i) for i in range(1, 257)]
+    rec_256 = _seal({**base_spec, "replicas": 256, "old_instances": insts_256})
+    rec_m.validate_record(rec_256)
+
+    insts_257 = [_f.make_instance(id=i) for i in range(1, 258)]
+    rec_257 = _seal({**base_spec, "replicas": 257, "old_instances": insts_257})
+    e_rep = _fail(_V, rec_m.validate_record, rec_257)
+    assert e_rep.details["reason"] == "rollout_record_invalid"
+
+
+def test_modern_vllm_startup_rust_frontend_and_mtp_passthrough() -> None:
+    log_modern = (
+        "(MainProcess pid=1) INFO 12-06 03:51:31 [startup.py:96] non-default args: "
+        "{'tool_call_parser': 'qwen4', 'reasoning_parser': 'qwen4', 'kv_cache_dtype': 'nvfp4', "
+        "'max_model_len': 262144, 'trust_remote_code': True, 'max_num_batched_tokens': 16384, "
+        "'attention_config': AttentionConfig(backend=None, indexer_kv_dtype='fp8'), "
+        "'engram_config': EngramConfig(cpu_offload=False)}\n"
+        "(MainProcess pid=1) INFO 12-06 03:51:36 [utils.py:464] Launching Rust frontend: "
+        '/usr/local/bin/vllm-rs frontend --args-json {"max_model_len": 262144, "reasoning_parser": "qwen4", "tool_call_parser": "qwen4"}\n'
+        "(EngineCore pid=43) INFO 12-06 03:51:44 [core.py:156] Initializing a V1 LLM engine "
+        "(v0.1.dev26393+gf247de72b) with config: model='/m', "
+        "speculative_config=SpeculativeConfig(method='mtp', model='/m', num_spec_tokens=3), "
+        "trust_remote_code=True, max_seq_len=262144, kv_cache_dtype=nvfp4, enable_prefix_caching=True\n"
+    )
+    cfg_mtp = {
+        "backend": "vllm",
+        "backend_parameters": [
+            "--trust-remote-code",
+            "--max-model-len=262144",
+            "--kv-cache-dtype=nvfp4",
+            "--tool-call-parser=qwen4",
+            "--reasoning-parser=qwen4",
+            "--max-num-batched-tokens=16384",
+            '--speculative-config={"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}',
+            "--disable-flashinfer-autotune",
+        ],
+        "speculative_config": None,
+    }
+    res = re_m.parse_startup(cfg_mtp, log_modern)
+    assert res["status"] == "matched"
+    assert res["backend_version_evidence"] == {
+        "status": "observed",
+        "source": "engine_initialization.version",
+        "version": "v0.1.dev26393+gf247de72b",
+        "build_identity": "unknown",
+    }
+    assert res["startup_records"] == {"engine": 1, "server": 1, "rust_frontend": 1}
+    checks = {c["field"]: c for c in res["checks"]}
+    assert checks["tool-call-parser"]["status"] == "matched"
+    assert checks["reasoning-parser"]["status"] == "matched"
+    assert checks["max-num-batched-tokens"]["status"] == "matched"
+    assert checks["speculative_config"]["status"] == "matched"
+
+    unv = re_m.unverified_runtime_fields(cfg_mtp)
+    assert "backend_parameters.speculative-config.index_share_for_mtp_iteration" in unv
+    assert "backend_parameters.speculative-config" not in unv
+    assert "backend_parameters.disable-flashinfer-autotune" in unv
+
+    # Rust frontend provides server args even if Python non-default args omits them
+    log_rust_only = "\n".join(log_modern.splitlines()[1:]) + "\n"
+    cfg_rust = {
+        "backend": "vllm",
+        "backend_parameters": [
+            "--trust-remote-code",
+            "--max-model-len=262144",
+            "--kv-cache-dtype=nvfp4",
+            "--tool-call-parser=qwen4",
+            "--reasoning-parser=qwen4",
+            '--speculative-config={"method":"mtp","num_speculative_tokens":3}',
+        ],
+    }
+    res_rust = re_m.parse_startup(cfg_rust, log_rust_only)
+    assert res_rust["status"] == "matched"
+    assert res_rust["startup_records"] == {"engine": 1, "server": 0, "rust_frontend": 1}
+
+    # Passthrough MTP mismatch on num_speculative_tokens is caught cleanly
+    cfg_bad_tok = {
+        **cfg_mtp,
+        "backend_parameters": [
+            '--speculative-config={"method":"mtp","num_speculative_tokens":5}'
+        ],
+    }
+    res_mis = re_m.parse_startup(cfg_bad_tok, log_modern)
+    assert res_mis["status"] == "mismatched"
+
+    # Non-MTP passthrough speculative-config stays unverified, never falsely mismatched
+    cfg_eagle = {
+        "backend": "vllm",
+        "backend_parameters": [
+            "--max-model-len=262144",
+            '--speculative-config={"method":"eagle","num_speculative_tokens":3}',
+        ],
+        "speculative_config": None,
+    }
+    res_eagle = re_m.parse_startup(cfg_eagle, log_modern)
+    assert res_eagle["status"] == "matched"
+    assert "speculative_config" not in re_m.expected_sources(cfg_eagle)
+    assert "backend_parameters.speculative-config" in re_m.unverified_runtime_fields(
+        cfg_eagle
+    )
+
+    # Disagreement between enabled top-level speculative_config and passthrough stays unknown
+    cfg_conflict = {
+        **cfg_mtp,
+        "speculative_config": {
+            "enabled": True,
+            "algorithm": "mtp",
+            "num_draft_tokens": 5,
+        },
+    }
+    res_conf = re_m.parse_startup(cfg_conflict, log_modern)
+    conf_c = {c["field"]: c for c in res_conf["checks"]}
+    assert conf_c["speculative_config"]["status"] == "unknown"
+
+
+def test_runtime_evidence_parens_and_unparseable_server_args() -> None:
+    log_paren = (
+        "(MainProcess pid=1) INFO 12-06 03:51:31 [startup.py:96] non-default args: "
+        "{'tool_call_parser': 'qwen4', 'weird': <Foo object at 0xdeadbeef>}\n"
+        "(EngineCore pid=43) INFO 12-06 03:51:44 [core.py:156] Initializing a V1 LLM engine "
+        "(v0.1.dev26393+gf247de72b) with config: model='org/Qwen(7B)', "
+        "speculative_config=SpeculativeConfig(method='mtp', model='org/Qwen(7B)', num_spec_tokens=3), "
+        "max_seq_len=8192, kv_cache_dtype=fp8\n"
+    )
+    cfg = {
+        "backend": "vllm",
+        "backend_parameters": [
+            "--max-model-len=8192",
+            "--kv-cache-dtype=fp8",
+            "--tool-call-parser=qwen4",
+            '--speculative-config={"method":"mtp","num_speculative_tokens":3}',
+        ],
+    }
+    res_ok = re_m.parse_startup(cfg, log_paren)
+    assert res_ok["status"] == "matched"
+    c_ok = {c["field"]: c for c in res_ok["checks"]}
+    assert c_ok["speculative_config"]["status"] == "matched"
+    assert c_ok["tool-call-parser"]["status"] == "matched"
+
+    res_mis = re_m.parse_startup(
+        {
+            **cfg,
+            "backend_parameters": [
+                '--speculative-config={"method":"mtp","num_speculative_tokens":5}'
+            ],
+        },
+        log_paren,
+    )
+    assert res_mis["status"] == "mismatched"
+
+    # Completely malformed Python non-default args degrades server-only keys without dropping engine evidence
+    log_corrupt = (
+        "(MainProcess pid=1) INFO 12-06 03:51:31 [startup.py:96] non-default args: {broken syntax\n"
+        + log_paren.splitlines()[1]
+        + "\n"
+    )
+    res_deg = re_m.parse_startup(cfg, log_corrupt)
+    c_deg = {c["field"]: c for c in res_deg["checks"]}
+    assert res_deg.get("reason") is None
+    assert res_deg["status"] == "unknown"
+    assert c_deg["max-model-len"]["status"] == "matched"
+    assert c_deg["kv-cache-dtype"]["status"] == "matched"
+    assert c_deg["speculative_config"]["status"] == "matched"
+    assert c_deg["tool-call-parser"]["status"] == "unknown"
+
+    # Comparison '<' and quoted '>' do not hijack _mask_angle_reprs across <...> object reprs
+    log_cmp = (
+        "(MainProcess pid=1) INFO 12-06 03:51:31 [startup.py:96] non-default args: "
+        "{'cmp': 1 < 2, 'note': 'a > b', 'cls': <class 'vllm.Attention'>, "
+        "'tool_call_parser': 'qwen4', 'weird': <Foo object at 0xdeadbeef>}\n"
+        + log_paren.splitlines()[1]
+        + "\n"
+    )
+    res_cmp = re_m.parse_startup(cfg, log_cmp)
+    c_cmp = {c["field"]: c for c in res_cmp["checks"]}
+    assert c_cmp["tool-call-parser"]["status"] == "matched"
+    assert res_cmp["status"] == "matched"
+
+
+def test_runtime_observe_missing_fields_angle_quotes_log_cap_and_distributed(
+    tmp_path: Path,
+) -> None:
+    # 1. Passive observe degrades cleanly on missing_fields (secret env / unsafe run_command)
+    for extra in (
+        {"env": {"HF_TOKEN": "supersecret"}},
+        {"run_command": "python -m vllm.entrypoints.openai.api_server; rm -rf /"},
+    ):
+        for routed in (True, False):
+            s_m = _svc(bps=["--max-model-len=8192"])
+            s_m.models[10].update(extra)
+            if not routed:
+                s_m.route_targets.clear()
+            c_m, p_m = _cli(s_m, "models runtime observe --id 10")
+            assert c_m == 0, (extra, routed, p_m)
+            rc = p_m["data"]["runtime_configuration"]
+            assert rc["status"] == "unverified"
+            assert rc["reason"] == "runtime_starting_configuration_unknown"
+            assert rc["instances"][0]["status"] == "matched"
+    s_vrc = _svc(bps=["--max-model-len=8192"])
+    s_vrc.models[10]["run_command"] = (
+        "python3 -m vllm.entrypoints.openai.api_server --port {{port}}"
+    )
+    c_vrc, p_vrc = _cli(s_vrc, "models runtime observe --id 10")
+    assert c_vrc == 0, p_vrc
+    rc_vrc = p_vrc["data"]["runtime_configuration"]
+    assert rc_vrc["status"] == "unverified"
+    assert rc_vrc["reason"] == "runtime_verification_unsupported"
+    assert "run_command" in rc_vrc["unsupported_fields"]
+
+    # Actual mismatch mid-observation still blocks even with secret env and allow_unverified=True
+    s_mm = _svc(bps=["--max-model-len=8192"])
+    s_mm.models[10]["env"] = {"HF_TOKEN": "supersecret"}
+
+    def _drift_on_logs(_req: httpx.Request) -> httpx.Response:
+        s_mm.models[10]["backend_parameters"] = ["--max-model-len=4096"]
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text=_LM)
+
+    s_mm.status_overrides[("GET", "/v2/model-instances/20/logs")] = _drift_on_logs
+    c_mm, p_mm = _cli(s_mm, "models runtime observe --id 10")
+    assert c_mm != 0
+    assert p_mm["errors"][0]["details"]["reason"] == "rollout_configuration_drift"
+
+    # rollout=True always forbids allow_unverified inside _check_obs_revision
+    s_ro = _svc(bps=["--max-model-len=8192"])
+    s_ro.models[10]["env"] = {"HF_TOKEN": "supersecret"}
+    from gpustack_ctl.models import configuration_identity as ci
+
+    rev_secret = ci.configuration_revision(s_ro.models[10])
+    e_ro = _fail(
+        _U,
+        re_m._check_obs_revision,
+        s_ro.adapter,
+        s_ro.models[10],
+        rev_secret,
+        rollout=True,
+        allow_unverified=True,
+    )
+    assert e_ro.details["reason"] == "rollout_configuration_drift"
+
+    # 2. Angle reprs with '>' inside quotes mask cleanly without dropping server args
+    log_q_angle = (
+        "(MainProcess pid=1) INFO 12-06 03:51:31 [startup.py:96] non-default args: "
+        "{'cb': <Foo val='a>b'>, 'esc': <Bar val='x\\'y>z'>, "
+        "'dbl': <Baz expr=\"1>0\">, 'reasoning_parser': 'qwen3'}\n" + _LM2
+    )
+    cfg_rp = {
+        "backend": "vllm",
+        "backend_parameters": ["--max-model-len=8192", "--reasoning-parser=qwen3"],
+    }
+    res_qa = re_m.parse_startup(cfg_rp, log_q_angle)
+    c_qa = {c["field"]: c for c in res_qa["checks"]}
+    assert res_qa["status"] == "matched"
+    assert c_qa["reasoning-parser"]["status"] == "matched"
+
+    # 3a. Skipping escalation when rem_b <= len(raw) degrades to runtime_log_byte_limit
+    s_cap1 = _svc(bps=["--max-model-len=8192"])
+    big_2k = ("INFO 2026-09-20 00:00:00 [worker.py:1] " + ("x" * 1000) + "\n") * 2000
+    seen_tails: list[str] = []
+
+    def _cap1_logs(req: httpx.Request) -> httpx.Response:
+        seen_tails.append(req.url.params["tail"])
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text=big_2k)
+
+    s_cap1.status_overrides[("GET", "/v2/model-instances/20/logs")] = _cap1_logs
+    c_cap1, p_cap1 = _cli(s_cap1, "models runtime observe --id 10")
+    assert c_cap1 == 0, p_cap1
+    assert seen_tails == ["2000"]
+    rc_cap1 = p_cap1["data"]["runtime_configuration"]
+    assert rc_cap1["status"] == "unverified"
+    assert rc_cap1["reason"] == "runtime_log_byte_limit"
+    assert rc_cap1["instances"][0]["log_observation"]["requests"] == 1
+
+    # 3b. Tail escalation hitting APIError(runtime_log_byte_limit) degrades instead of crashing
+    s_cap2 = _svc(bps=["--max-model-len=8192"])
+    w1_txt = ("INFO 2026-09-20 00:00:00 [worker.py:1] " + ("y" * 700) + "\n") * 2000
+    w2_txt = ("INFO 2026-09-20 00:00:00 [worker.py:1] " + ("z" * 700) + "\n") * 4500
+
+    def _cap2_logs(req: httpx.Request) -> httpx.Response:
+        txt = w1_txt if req.url.params["tail"] == "2000" else w2_txt
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text=txt)
+
+    s_cap2.status_overrides[("GET", "/v2/model-instances/20/logs")] = _cap2_logs
+    c_cap2, p_cap2 = _cli(s_cap2, "models runtime observe --id 10")
+    assert c_cap2 == 0, p_cap2
+    rc_cap2 = p_cap2["data"]["runtime_configuration"]
+    assert rc_cap2["status"] == "unverified"
+    assert rc_cap2["reason"] == "runtime_log_byte_limit"
+    assert rc_cap2["instances"][0]["log_observation"]["requests"] == 2
+
+    e_strict_cap = _fail(
+        _U,
+        re_m.read_runtime_evidence,
+        s_cap2.adapter,
+        s_cap2.models[10],
+        [s_cap2.instances[20]],
+        allow_unverified=False,
+    )
+    assert e_strict_cap.details["reason"] == "runtime_configuration_unknown"
+    assert e_strict_cap.details["evidence"]["reason"] == "runtime_log_byte_limit"
+
+    # 3c. Distributed subordinate workers degrade to unverified in passive observe, still block strictly
+    s_dist = _svc(bps=["--max-model-len=8192"])
+    s_dist.instances[20]["distributed_servers"] = {
+        "subordinate_workers": [{"worker_id": 12}]
+    }
+    c_dist, p_dist = _cli(s_dist, "models runtime observe --id 10")
+    assert c_dist == 0, p_dist
+    rc_dist = p_dist["data"]["runtime_configuration"]
+    assert rc_dist["status"] == "unverified"
+    assert rc_dist["reason"] == "distributed_runtime_verification_unsupported"
+    assert rc_dist["instances"][0]["status"] == "unknown"
+
+    e_strict_dist = _fail(
+        _U,
+        re_m.read_runtime_evidence,
+        s_dist.adapter,
+        s_dist.models[10],
+        [s_dist.instances[20]],
+        allow_unverified=False,
+    )
+    assert (
+        e_strict_dist.details["reason"]
+        == "distributed_runtime_verification_unsupported"
+    )
+
+
+def test_runtime_evidence_rules_expansion_unverified_and_engine_facts() -> None:
+    inst, ar = _f.make_instance(id=20, state="error"), re_m.analyze_runtime_evidence
+
+    # 1. Preventive OOM phrases must NOT trigger insufficient_vram or memory_pressure_unknown
+    for benign in (
+        "INFO Pre-load weights during engine init to avoid CUDA OOM.",
+        "WARNING Reduce batch size to prevent GPU out of memory errors.",
+        "INFO Configured chunked prefill to mitigate HBM OOM.",
+    ):
+        assert (
+            ar(log_text=benign, selected_instance=inst)["status"]
+            == "insufficient_evidence"
+        )
+    for real_oom in (
+        "RuntimeError: CUDA error: CUDA_ERROR_OUT_OF_MEMORY",
+        "Pre-load to avoid CUDA OOM.\ntorch.OutOfMemoryError: CUDA out of memory. Tried 2.00 GiB",
+        "RuntimeError: NPU out of memory on device 0",
+        "HBM memory exhausted during KV allocation",
+    ):
+        causes = ar(log_text=real_oom, selected_instance=inst)["probable_causes"]
+        assert causes[0]["code"] == "insufficient_vram", real_oom
+
+    # 2. Container image pull errors -> runner_image_pull_failed
+    for pull_err in (
+        "rpc error: code = NotFound desc = failed to pull: manifest unknown",
+        "Pod status: ErrImagePull for ghcr.io/org/runner:v1",
+        "Back-off pulling image (ImagePullBackOff)",
+        "failed to resolve reference docker.io/library/missing:latest",
+    ):
+        causes = ar(log_text=pull_err, selected_instance=inst)["probable_causes"]
+        assert causes[0]["code"] == "runner_image_pull_failed", pull_err
+
+    # 3. NVIDIA CUDA/driver/PTX/sm and NCCL//dev/shm incompatibility vs healthy logs
+    for hw_err in (
+        "CUDA driver version is insufficient for CUDA runtime version",
+        "cudaErrorUnsupportedPtxVersion: the provided PTX was compiled with an unsupported toolchain",
+        "NVIDIA H100 with CUDA capability sm_90 is not compatible with current PyTorch",
+        "NCCL error: unhandled system error (ncclSystemError)",
+        "RuntimeError: ncclUnhandledCudaError: CUDA failure",
+        "ERROR: Unexpected bus error encountered in worker; insufficient space on /dev/shm",
+    ):
+        causes = ar(log_text=hw_err, selected_instance=inst)["probable_causes"]
+        assert causes[0]["code"] == "runtime_hardware_incompatible", hw_err
+    for healthy in (
+        "WARNING Disabling the extensible KV cache: GPU driver error 999",
+        "INFO dist_init backend=nccl 'nccl_port': None",
+        "INFO compiled kernel for sm120a_cute_dsl",
+        "INFO mounted /dev/shm volume",
+    ):
+        assert (
+            ar(log_text=healthy, selected_instance=inst)["status"]
+            == "insufficient_evidence"
+        ), healthy
+
+    # 4. Non-vLLM unverified_runtime_fields lists sorted parameters, speculation, extended_kv_cache, env
+    for bk in ("sglang", "mindie", "custom"):
+        cfg_nv = {
+            "backend": bk,
+            "env": {"B_VAR": "2", "A_VAR": "1"},
+            "backend_parameters": ["--tp-size=4", "--mem-fraction-static", "0.88"],
+            "speculative_config": {"enabled": True, "algorithm": "eagle"},
+            "extended_kv_cache": {"enabled": True, "ram_ratio": 1.5},
+        }
+        assert re_m.unverified_runtime_fields(cfg_nv) == [
+            "env.A_VAR",
+            "env.B_VAR",
+            "backend_parameters.mem-fraction-static",
+            "backend_parameters.tp-size",
+            "speculative_config",
+            "extended_kv_cache",
+        ]
+    assert re_m.unverified_runtime_fields({"backend": "sglang"}) == []
+
+    # 5. Tail expansion when engine record is present in tail=2000 but server args are further up
+    s_exp = _svc(bps=["--max-model-len=8192", "--reasoning-parser=qwen3"])
+    log_full = (
+        "INFO 2026-09-20 00:00:00 [startup.py:1] non-default args: {'max_model_len': 8192, 'reasoning_parser': 'qwen3'}\n"
+        + ("INFO 2026-09-20 00:00:01 [worker.py:1] loading shard\n" * 5)
+        + "INFO 2026-09-20 00:00:02 [core.py:2] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, enforce_eager=False, speculative_config=None\n"
+    )
+    tails_seen: list[str] = []
+
+    def _exp_logs(req: httpx.Request) -> httpx.Response:
+        tails_seen.append(req.url.params["tail"])
+        if req.url.params["tail"] == "2000":
+            # Partial tail has engine config line but omits earlier non-default args line
+            partial = "\n".join(log_full.splitlines()[1:]) + "\n"
+            return httpx.Response(200, text=partial)
+        return httpx.Response(200, text=log_full)
+
+    s_exp.status_overrides[("GET", "/v2/model-instances/20/logs")] = _exp_logs
+    ev = re_m.read_runtime_evidence(
+        s_exp.adapter, s_exp.models[10], [s_exp.instances[20]]
+    )
+    assert tails_seen == ["2000", "10000"]
+    assert ev[0]["status"] == "matched"
+    assert ev[0]["log_observation"]["requests"] == 2
+
+    # SGLang does NOT expand tail beyond 2000 since startup verification is unsupported
+    s_sg_noexp = _svc(bps=["--mem-fraction-static=0.85"])
+    s_sg_noexp.models[10]["backend"] = "sglang"
+    sg_tails: list[str] = []
+
+    def _sg_logs(req: httpx.Request) -> httpx.Response:
+        sg_tails.append(req.url.params["tail"])
+        return httpx.Response(200, text="plain log\n")
+
+    s_sg_noexp.status_overrides[("GET", "/v2/model-instances/20/logs")] = _sg_logs
+    re_m.read_runtime_evidence(
+        s_sg_noexp.adapter,
+        s_sg_noexp.models[10],
+        [s_sg_noexp.instances[20]],
+        allow_unverified=True,
+    )
+    assert sg_tails == ["2000"]
+
+    # 6. P2.2 engine_facts in parse_startup (single epoch, multi-epoch isolation, and same_runtime_observation)
+    cfg_ef = {
+        "backend": "vllm",
+        "backend_parameters": ["--max-model-len=8192"],
+    }
+    stale_epoch = (
+        "INFO 2026-09-20 00:00:00 [api_server.py:1] non-default args: {'max_model_len': 4096, 'override_generation_config': {'temperature': 0.1}}\n"
+        "INFO 2026-09-20 00:00:01 [core.py:2] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=4096, enforce_eager=False\n"
+        "INFO 2026-09-20 00:00:02 [kv_cache_utils.py:10] GPU KV cache size: 1,000 tokens, Maximum concurrency for 1,000 tokens per request: 1.00x\n"
+        "INFO 2026-09-20 00:00:03 [gpu_model_runner.py:4] Graph capturing finished in 5 secs, took 0.25 GiB\n"
+    )
+    latest_epoch = (
+        "INFO 2026-09-20 00:01:00 [startup.py:96] non-default args: {'max_model_len': 8192, 'override_generation_config': {'temperature': 0.6, 'top_p': 0.95}}\n"
+        "INFO 2026-09-20 00:01:01 [core.py:2] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, enforce_eager=False, generation_config='auto'\n"
+        "INFO 2026-09-20 00:01:02 [kv_cache_utils.py:1218] GPU KV cache size: 2,888,561 tokens, Maximum concurrency for 262,144 tokens per request: 11.02x\n"
+        "INFO 2026-09-20 00:01:03 [model_runner.py:1248] Graph capturing finished in 39 secs, took 1.35 GiB\n"
+    )
+    parsed_ef = re_m.parse_startup(cfg_ef, stale_epoch + latest_epoch)
+    assert parsed_ef["status"] == "matched"
+    assert parsed_ef["unknown_fields"] == []
+    assert parsed_ef["engine_facts"] == {
+        "kv_cache_tokens": 2888561,
+        "max_concurrency": 11.02,
+        "graph_capture": {"duration_seconds": 39.0, "memory_gib": 1.35},
+        "generation_config_overrides": {"temperature": 0.6, "top_p": 0.95},
+    }
+
+    # same_runtime_observation treats unchanged logs identically across timestamps
+    s_obs = _svc(bps=["--max-model-len=8192"])
+    s_obs.logs_by_instance[20] = latest_epoch
+    _, p1 = _cli(s_obs, "models runtime observe --id 10")
+    _, p2 = _cli(s_obs, "models runtime observe --id 10")
+    assert re_m.same_runtime_observation(
+        p1["data"]["runtime_configuration"], p2["data"]["runtime_configuration"]
+    )
+
+
+def test_extract_apply_receipt_chains_post_write_wait_failure_receipts(
+    tmp_path: Path,
+) -> None:
+    s = _svc()
+    plan, rcpt = _cp(s)
+    pf = tmp_path / "plan.json"
+    _wpf(pf, json.dumps(plan) + "\n", label="plan")
+    base_data = {
+        **rcpt,
+        "write_performed": True,
+        "request_outcome": "succeeded",
+        "source_plan_file": str(pf),
+    }
+
+    # ok=False post-write wait-failure receipt envelope unwraps and chains via -f
+    fail_env = {
+        "ok": False,
+        "data": base_data,
+        "errors": [{"code": "wait_timeout", "message": "Timed out"}],
+    }
+    assert rec_m.extract_apply_receipt(fail_env) == base_data
+
+    rf_wait = tmp_path / "wait_fail_receipt.json"
+    _wpf(rf_wait, json.dumps(fail_env) + "\n", label="receipt")
+    loaded_plan, loaded_rcpt = rec_m.load_plan_and_receipt(
+        None, None, linked_receipt_file=str(rf_wait)
+    )
+    assert loaded_plan["plan_id"] == plan["plan_id"]
+    assert loaded_rcpt["plan_hash"] == plan["plan_hash"]
+
+    ro_out = tmp_path / "chained_rollout.json"
+    c, p = _cli(s, f"models rollout plan -f {rf_wait} --save-to {ro_out}")
+    assert c == 0, p
+    assert p["data"]["rollout"]["phase"] == "planned"
+
+    # Non-succeeded / incomplete ok=False envelopes remain rejected
+    for bad_env in (
+        {"ok": False},
+        {"ok": False, "data": None},
+        {"ok": False, "data": {**base_data, "write_performed": False}},
+        {"ok": False, "data": {**base_data, "request_outcome": "unknown"}},
+        {
+            "ok": False,
+            "data": {"write_performed": True, "request_outcome": "succeeded"},
+        },
+    ):
+        err = _fail(_V, rec_m.extract_apply_receipt, bad_env)
+        assert err.details["reason"] == "restore_receipt_incomplete"
+
+
+def test_multi_backend_generation_verification_and_negative_paths(
+    tmp_path: Path,
+) -> None:
+    from gpustack_ctl.models import configuration_identity as ci
+    from gpustack_ctl.resources import inventory as inv
+
+    assert inv.canonicalize_backend_name("vLLM") == "vllm"
+    assert inv.canonicalize_backend_name("ascend_mindie") == "mindie"
+    assert inv.canonicalize_backend_name("Ascend MindIE") == "mindie"
+    assert inv.canonicalize_backend_name("voxbox") == "vox-box"
+    assert inv.canonicalize_backend_name("Custom") == "custom"
+    assert inv.canonicalize_backend_name("trt-llm") == "trt-llm"
+    assert inv.canonicalize_backend_name("   ") is None
+    assert (
+        inv.runtime_verification_scope("vllm")
+        == "explicit_vllm_backend_parameters_and_speculation"
+    )
+    for bk in (
+        "sglang",
+        "ascend_mindie",
+        "Ascend MindIE",
+        "custom",
+        "lmdeploy",
+        "tgi",
+        "ollama",
+        "voxbox",
+        "trt-llm",
+    ):
+        assert (
+            inv.runtime_verification_scope(bk)
+            == "configuration_and_instance_generation"
+        )
+        assert (
+            re_m.parse_startup({"backend": bk}, _LM)["reason"]
+            == "runtime_probe_unsupported"
+        )
+        assert (
+            re_m.parse_runtime_startup({"backend": bk}, _LM)["reason"]
+            == "runtime_verification_unsupported"
+        )
+    assert inv.runtime_verification_scope("  ") is None
+    assert inv.runtime_verification_scope(None) is None
+
+    assert (
+        re_m.runtime_support(
+            {"backend": "sglang", "backend_parameters": ["--mem-fraction-static=0.85"]},
+            {"backend_parameters": ["--mem-fraction-static=0.9"]},
+        )
+        == []
+    )
+    assert (
+        re_m.runtime_support(
+            {"backend": "custom", "run_command": "python3 -m app --port {{port}}"},
+            {"run_command": "python3 -m app --port {{port}} --tp 2"},
+        )
+        == []
+    )
+    assert re_m.runtime_support({"backend": "sglang"}, {"access_policy": "public"}) == [
+        "access_policy"
+    ]
+    assert re_m.runtime_support({"backend": "custom"}, {"run_command": "app; rm"}) == [
+        "run_command"
+    ]
+    assert re_m.runtime_support({"backend": ""}, {}) == ["backend"]
+
+    # SGLang generation_verified with api_detected_backend_version and single tail=2000 read
+    s_sg = _svc(bps=["--mem-fraction-static=0.85"])
+    s_sg.models[10]["backend"] = "sglang"
+    s_sg.models[10]["backend_version"] = "0.4.6"
+    s_sg.instances[20]["api_detected_backend_version"] = "0.4.6"
+    tails_seen: list[str] = []
+
+    def _sg_log(req: httpx.Request) -> httpx.Response:
+        tails_seen.append(req.url.params["tail"])
+        return httpx.Response(200, text="SGLang worker ready\n")
+
+    s_sg.status_overrides[("GET", "/v2/model-instances/20/logs")] = _sg_log
+    c_sg, p_sg = _cli(s_sg, "models runtime observe --id 10")
+    assert c_sg == 0, p_sg
+    assert tails_seen == ["2000"]
+    rc_sg = p_sg["data"]["runtime_configuration"]
+    assert rc_sg["status"] == "generation_verified"
+    assert rc_sg["scope"] == "configuration_and_instance_generation"
+    assert "startup-log parameter" in p_sg["summary"]
+    assert rc_sg["instances"][0]["backend_version_evidence"] == {
+        "status": "observed",
+        "source": "instance.api_detected_backend_version",
+        "version": "0.4.6",
+        "build_identity": "unknown",
+    }
+    assert rc_sg["unverified_runtime_fields"] == [
+        "backend_parameters.mem-fraction-static"
+    ]
+
+    rev_sg = ci.configuration_revision(s_sg.models[10])
+    id_sg = rc_sg["binding"]["identity"]
+    assert re_m.runtime_evidence_matches(rc_sg, identity=id_sg, revision=rev_sg)
+    assert not re_m.runtime_evidence_matches(
+        {**rc_sg, "status": "matched"}, identity=id_sg, revision=rev_sg
+    )
+    assert not re_m.runtime_evidence_matches(
+        {**rc_sg, "unverified_runtime_fields": []}, identity=id_sg, revision=rev_sg
+    )
+    bad_chks = [
+        c
+        for c in rc_sg["instances"][0]["checks"]
+        if c["field"] != "instance_generation"
+    ]
+    bad_insts = [{**rc_sg["instances"][0], "checks": bad_chks}]
+    assert not re_m.runtime_evidence_matches(
+        {**rc_sg, "instances": bad_insts}, identity=id_sg, revision=rev_sg
+    )
+
+    # Ascend MindIE + Custom run_command end-to-end rollout verify
+    s_mi = _svc()
+    s_mi.models[10]["backend"] = "ascend_mindie"
+    s_mi.models[10]["backend_parameters"] = []
+    s_mi.models[10]["backend_version"] = "2.1.0"
+    s_mi.models[10]["env"] = {"NPU_VISIBLE_DEVICES": "0"}
+    s_mi.instances[20]["backend_version"] = "2.1.0"
+    pl_mi = dc.build_model_change_plan(
+        s_mi.client,
+        selector=mo.ModelSelector(model_id=10),
+        changes={"env": {"NPU_VISIBLE_DEVICES": "0,1"}},
+        server_url=s_mi.base_url,
+        organization_id=None,
+    )[0]
+    rc_mi = dc.apply_model_change_plan(
+        s_mi.client, plan=pl_mi, confirmed=True, expected_url=s_mi.base_url
+    )[0]
+    rf_mi = str(tmp_path / "mi-ro.json")
+    ir.prepare_rollout(s_mi.client, plan=pl_mi, applied_result=rc_mi, path=rf_mi)
+
+    def _swap_mi(_r: httpx.Request) -> httpx.Response:
+        s_mi.instances.clear()
+        s_mi.instances[21] = _f.make_instance(
+            id=21, name="demo-inst-21", state="running", backend_version="2.1.0"
+        )
+        s_mi.logs_by_instance[21] = "MindIE service started\n"
+        return httpx.Response(204)
+
+    s_mi.status_overrides[("DELETE", "/v2/model-instances/20")] = _swap_mi
+    ek = dict(
+        confirmed=True,
+        allow_downtime=True,
+        timeout_seconds=5.0,
+        interval_seconds=0.01,
+        inference_api_key="inf-secret",
+    )
+    ir.execute_rollout(s_mi.client, path=rf_mi, **ek)
+    vr_mi = ir.verify_rollout_runtime(
+        s_mi.client, path=rf_mi, plan=pl_mi, applied_result=rc_mi
+    )
+    assert vr_mi["status"] == "generation_verified"
+    assert vr_mi["instance_replacement"] == "verified"
+    assert vr_mi["unverified_runtime_fields"] == ["env.NPU_VISIBLE_DEVICES"]
+
+    s_cu = _svc(bps=[])
+    s_cu.models[10]["backend"] = "custom"
+    s_cu.models[10]["backend_version"] = None
+    cmd = "python3 -m custom_runner.server --model /models/demo --port {{port}}"
+    pl_cu = dc.build_model_change_plan(
+        s_cu.client,
+        selector=mo.ModelSelector(model_id=10),
+        changes={"run_command": cmd},
+        server_url=s_cu.base_url,
+        organization_id=None,
+    )[0]
+    rc_cu = dc.apply_model_change_plan(
+        s_cu.client, plan=pl_cu, confirmed=True, expected_url=s_cu.base_url
+    )[0]
+    rf_cu = str(tmp_path / "cu-ro.json")
+    ir.prepare_rollout(s_cu.client, plan=pl_cu, applied_result=rc_cu, path=rf_cu)
+    _swap_del(s_cu, 22, log_m=False)
+    s_cu.logs_by_instance[22] = "custom server listening\n"
+    ir.execute_rollout(s_cu.client, path=rf_cu, **ek)
+    vr_cu = ir.verify_rollout_runtime(
+        s_cu.client, path=rf_cu, plan=pl_cu, applied_result=rc_cu
+    )
+    assert vr_cu["status"] == "generation_verified"
+    assert "run_command" in vr_cu["unverified_runtime_fields"]
+
+    # Negative paths: missing, non-running, stale, contradictory versions, generation change
+    s_sg.instances.clear()
+    err_miss = _fail(
+        _U, re_m.observe_current_runtime, s_sg.client, identity=id_sg, revision=rev_sg
+    )
+    assert err_miss.details["reason"] == "runtime_generation_unverified"
+
+    s_sg.instances[20] = _f.make_instance(id=20, state="starting")
+    err_start = _fail(
+        _U, re_m.observe_current_runtime, s_sg.client, identity=id_sg, revision=rev_sg
+    )
+    assert err_start.details["reason"] == "runtime_generation_unverified"
+
+    s_sg.instances[20] = _f.make_instance(id=20, state="running", stale=True)
+    err_stale = _fail(
+        _U, re_m.observe_current_runtime, s_sg.client, identity=id_sg, revision=rev_sg
+    )
+    assert err_stale.details["reason"] == "runtime_generation_unverified"
+    ev_stale = re_m.read_runtime_evidence(
+        s_sg.adapter, s_sg.models[10], [s_sg.instances[20]], allow_unverified=True
+    )
+    assert ev_stale[0]["status"] == "unknown"
+    assert ev_stale[0]["reason"] == "runtime_instance_stale"
+
+    s_sg.instances[20] = _f.make_instance(
+        id=20,
+        state="running",
+        backend_version="0.4.5",
+        api_detected_backend_version="0.4.6",
+    )
+    err_bv = _fail(
+        _U, re_m.observe_current_runtime, s_sg.client, identity=id_sg, revision=rev_sg
+    )
+    assert err_bv.details["reason"] == "runtime_configuration_mismatched"
+
+    s_sg.instances[20] = _f.make_instance(
+        id=20, state="running", backend_version="0.4.5"
+    )
+    err_cfg_bv = _fail(
+        _U, re_m.observe_current_runtime, s_sg.client, identity=id_sg, revision=rev_sg
+    )
+    assert err_cfg_bv.details["reason"] == "runtime_configuration_mismatched"
+
+    s_2 = _svc(bps=[])
+    s_2.models[10]["backend"] = "sglang"
+    s_2.models[10]["backend_version"] = None
+    s_2.models[10]["replicas"] = 2
+    s_2.instances[20] = _f.make_instance(
+        id=20, state="running", backend_version="0.4.6"
+    )
+    s_2.instances[21] = _f.make_instance(
+        id=21, name="demo-inst-21", state="running", backend_version="0.4.5"
+    )
+    s_2.logs_by_instance[21] = "ok\n"
+    rev_2 = ci.configuration_revision(s_2.models[10])
+    err_mix = _fail(
+        _U,
+        re_m.observe_current_runtime,
+        s_2.client,
+        identity={**id_sg, "route_id": 7},
+        revision=rev_2,
+    )
+    assert err_mix.details["reason"] == "runtime_backend_version_mismatch"
+
+    s_bk = _svc(bps=[])
+    s_bk.models[10]["backend"] = "sglang"
+    s_bk.models[10]["backend_version"] = None
+    s_bk.instances[20]["backend"] = "mindie"
+    rev_bk = ci.configuration_revision(s_bk.models[10])
+    err_bk = _fail(
+        _U, re_m.observe_current_runtime, s_bk.client, identity=id_sg, revision=rev_bk
+    )
+    assert err_bk.details["reason"] == "runtime_configuration_mismatched"
+
+    s_gc = _svc(bps=[])
+    s_gc.models[10]["backend"] = "sglang"
+    s_gc.models[10]["backend_version"] = None
+    rev_gc = ci.configuration_revision(s_gc.models[10])
+
+    def _bump_gen(_req: httpx.Request) -> httpx.Response:
+        s_gc.instances[20]["restart_count"] = 1
+        return httpx.Response(200, text="restarted\n")
+
+    s_gc.status_overrides[("GET", "/v2/model-instances/20/logs")] = _bump_gen
+    err_gc = _fail(
+        _U, re_m.observe_current_runtime, s_gc.client, identity=id_sg, revision=rev_gc
+    )
+    assert err_gc.details["reason"] == "runtime_generation_changed"

@@ -13,7 +13,11 @@ from ..core import control_input as _ci
 from ..core import errors as _er
 from ..core import redaction as _rd
 from ..core import value_utils as _vu
-from ..core.read_deadline import ReadDeadlineExpired, bounded_read
+from ..core.read_deadline import (
+    ReadDeadlineExpired,
+    bounded_read,
+    validate_read_deadline_runtime,
+)
 from ..deploy import deployment_readiness as _dr
 from ..deploy.deployment_identity import require_requested_model_scope
 from ..output.rendering import write_line
@@ -51,7 +55,7 @@ _REPO_F = {"model_scope": "model_scope_model_id", "huggingface": "huggingface_re
 _G = "previous_replicas stopped resumed readiness;;total_bytes unreferenced_bytes inactive_reference_bytes unknown_reference_bytes scope note;;id name replicas ready_replicas;;mode model_id previous_replicas model_name old_instance_ids request_outcome phase response readiness;;id dry_run remote_write model_before model_after changed_fields change_summary phase request_outcome verification;;model_before model_after changed_fields change_summary phase request_outcome verification restart_required update_payload next_actions;;routes_before routes_after removed_target_count status;;reference_status referenced_by referenced_model_count active_reference_count;;configuration runtime capacity_released"
 _GP = [_t(x) for x in _G.split(";;")]
 _RK, _DU_K, _MR_K, _RN_K, _DR_K, _WR_K, _RC_K, _SF_K, _VR_K = _GP
-_E_S = "sched_stop=scaling_schedule owns replicas for this model; disable or pause the schedule instead of manually setting replicas to 0.;;sched_scale=scaling_schedule owns replicas for this model; disable the schedule instead of manually setting replicas.;;upd_desc=Inspect saved configuration and runtime state; runtime activation remains unverified.;;scale_desc=Inspect replica convergence; saving the desired count does not prove instance convergence.;;rst_cap=Restart capability discovery was interrupted; no write was sent.;;rst_ctrl=Replica-based restart cannot safely restart a role group or a model controlled by scheduled scaling.;;rst_stop=Cannot restart a stopped model; scale it above zero first.;;rst_pre=Restart preflight was interrupted; no write was sent.;;rst_drift_pre=Model changed before restart; observe it and authorize a new attempt.;;rst_drift=Model changed while observing restart; do not repeat the write.;;rst_resp=Restart was accepted but its response cannot be verified; do not resubmit.;;rst_to=Restart was accepted, but the observation deadline expired.;;rst_obs=Restart observation was interrupted; the accepted operation is retained.;;rst_int=Restart was interrupted; completed stages are retained and no write was retried automatically.;;rst_bad_inv=Restart instance inventory is outside the selected model or exceeds 256 instances.;;del_sum=Deletion accepted for model {label}; managed stop-barrier cleanup is pending on the Server.;;del_desc=Observe whether Server stop-barrier cleanup has removed the model.;;del_warn=Managed stop-barrier cleanup is pending on the Server until workers confirm workload termination.;;del_obs_p=Model deletion was accepted and stop-barrier cleanup is pending; related-target observation failed.;;del_obs_d=Model deletion was accepted and the model is no longer visible; related-target observation failed.;;int_none=No visible deployment is available; use deploy to create one.;;int_rchg=The selected route identity or deployment link changed; select it again.;;int_can=Observation cancelled; no resources were changed or inference sent.;;du_note=Sizes cover returned records only, not filesystem usage or reclaimable space. Reference counts concern visible models; unknown is not zero. An unreferenced file is not authorisation to delete it; confirm the target and disk state first.;;upd_rb=Model update was accepted, but readback failed.;;rst_sch=Restart requires an observed Server API schema.;;rst_dup=Restart instance inventory contains duplicate identities.;;mf_bad=GPUStack returned an unexpected model file payload.;;mf_pos=Model file id must be a positive integer.;;mf_id=GPUStack returned a different model file identity than requested.;;int_chg=The selected deployment changed; select it again.;;int_no_rt=Routes for the selected deployment could not be observed.;;int_miss_rt=The selected deployment has no observed route.;;int_rt_nm=An observed route is missing its name.;;int_lnk=The selected route is no longer linked to the deployment.;;w_not={cap} was not submitted; no request reached the Server.;;w_obs={cap} was accepted, but its response could not be observed safely; do not resubmit.;;w_unk={cap} outcome is unknown; inspect before any new write.;;rep0=Replica count must be zero or greater.;;rt_one=Provide at least one runtime setting to update.;;inv_rcpt=Invalid restart receipt"
+_E_S = "sched_stop=scaling_schedule owns replicas for this model; disable or pause the schedule instead of manually setting replicas to 0.;;sched_scale=scaling_schedule owns replicas for this model; disable the schedule instead of manually setting replicas.;;upd_desc=Inspect saved configuration and runtime state; runtime activation remains unverified.;;scale_desc=Inspect replica convergence; saving the desired count does not prove instance convergence.;;rst_cap=Restart capability discovery was interrupted; no write was sent.;;rst_ctrl=Replica-based restart cannot safely restart a role group or a model controlled by scheduled scaling.;;rst_stop=Cannot restart a stopped model; scale it above zero first.;;rst_pre=Restart preflight was interrupted; no write was sent.;;rst_drift_pre=Model changed before restart; observe it and authorize a new attempt.;;rst_drift=Model changed while observing restart; do not repeat the write.;;rst_resp=Restart was accepted but its response cannot be verified; do not resubmit.;;rst_to=Restart was accepted, but the observation deadline expired.;;rst_obs=Restart observation was interrupted; the accepted operation is retained.;;rst_int=Restart was interrupted; completed stages are retained and no write was retried automatically.;;rst_bad_inv=Restart instance inventory is outside the selected model or exceeds 256 instances.;;del_sum=Deletion accepted for model {label}; managed stop-barrier cleanup is pending on the Server.;;del_desc=Observe whether Server stop-barrier cleanup has removed the model.;;del_warn=Managed stop-barrier cleanup is pending on the Server until workers confirm workload termination.;;del_obs_p=Model deletion was accepted and stop-barrier cleanup is pending; related-target observation failed.;;del_obs_d=Model deletion was accepted and the model is no longer visible; related-target observation failed.;;int_none=No visible deployment is available; use deploy to create one.;;int_rchg=The selected route identity or deployment link changed; select it again.;;int_can=Observation cancelled; no resources were changed or inference sent.;;du_note=Sizes cover returned records only, not filesystem usage or reclaimable space. Reference counts concern visible models; unknown is not zero. An unreferenced file is not authorisation to delete it; confirm the target and disk state first.;;upd_rb=Model update was accepted, but readback failed.;;rst_sch=Restart requires an observed Server API schema.;;rst_dup=Restart instance inventory contains duplicate identities.;;mf_bad=GPUStack returned an unexpected model file payload.;;mf_pos=Model file id must be a positive integer.;;mf_id=GPUStack returned a different model file identity than requested.;;int_chg=The selected deployment changed; select it again.;;int_no_rt=Routes for the selected deployment could not be observed.;;int_miss_rt=The selected deployment has no observed route.;;int_rt_nm=An observed route is missing its name.;;int_lnk=The selected route is no longer linked to the deployment.;;w_not={cap} was not submitted; no request reached the Server.;;w_obs={cap} was accepted, but its response could not be observed safely; do not resubmit.;;w_unk={cap} outcome is unknown; inspect before any new write.;;rep0=Replica count must be zero or greater.;;rt_one=Provide at least one runtime setting to update.;;inv_rcpt=Invalid restart receipt;;stop_wait_desc=Instances stopped; best-effort GPU device telemetry attached and capacity release remains unverified.;;scale_wait_desc=Replica update applied and readiness verified; inspect runtime telemetry if load balance changes.;;dry_wait=--dry-run cannot be combined with --wait; no write is submitted.;;wait_int=Model {op} write succeeded, but waiting for convergence was interrupted; inspect status before retrying.;;gpu_unavail=Best-effort GPU device snapshot failed after stop convergence (HTTP {sc})."
 _E = dict(p.split("=", 1) for p in _E_S.split(";;"))
 _RSN_S = "int_none=no_visible_deployments;;int_chg=model_identity_changed;;int_no_rt=deployment_routes_unobserved;;int_miss_rt=deployment_route_missing;;int_lnk=deployment_route_changed;;int_rchg=deployment_route_changed"
 _RSN = dict(p.split("=", 1) for p in _RSN_S.split(";;"))
@@ -105,13 +109,153 @@ def _rpre(cls, k, mid, rsn=None, na=True, **ex):
     return _err(k, rsn, cls, **d, **ex)
 
 
-def scale_model(client, *, selector, replicas, dry_run=False):
+def scale_model(
+    client,
+    *,
+    selector,
+    replicas,
+    dry_run=False,
+    wait=False,
+    wait_timeout_seconds=300.0,
+    wait_interval_seconds=2.0,
+    progress_callback=None,
+):
     """Update the desired replica count for a model."""
-    return _scale_model(client, selector, replicas, "scale", dry_run)
+    return _scale_model(
+        client,
+        selector,
+        replicas,
+        "scale",
+        dry_run,
+        wait=wait,
+        to=wait_timeout_seconds,
+        iv=wait_interval_seconds,
+        cb=progress_callback,
+    )
 
 
-def _scale_model(c, sel, reps, op, dry):
+def _gpu_devices_snapshot(ad, model, warns):
+    cid = _gf(model, "cluster_id")
+    params = {"cluster_id": cid} if isinstance(cid, int) else None
+    try:
+        items = bounded_read(
+            5.0,
+            lambda: ad.list_items_json(
+                "gpu_devices",
+                resource_name="GPU devices",
+                params=params,
+                paginate=True,
+            ),
+        )
+    except _A as exc:
+        sc = exc.details.get("status_code")
+        if sc in {403, 404}:
+            return None
+        warns.append(
+            _vu.render_issue(
+                code="gpu_devices_unavailable",
+                message=_E["gpu_unavail"].format(sc=sc),
+                details={"status_code": sc},
+            )
+        )
+        return None
+    except (_er.DependencyError, ReadDeadlineExpired):
+        return None
+    out = []
+    for raw in items:
+        if isinstance(cid, int) and _gf(raw, "cluster_id") not in (None, cid):
+            continue
+        mem = _gf(raw, "memory")
+        used = _gf(mem, "used") if mem is not None else _gf(raw, "memory_used")
+        total = _gf(mem, "total") if mem is not None else _gf(raw, "memory_total")
+        out.append(
+            {
+                "worker_id": _gf(raw, "worker_id"),
+                "index": _gf(raw, "index"),
+                "name": _pt(_gf(raw, "name"), preserve_url_locations=False),
+                "memory_used": used,
+                "memory_total": total,
+            }
+        )
+    return out
+
+
+def _wait_failure_state(res, v_c, *, reps, to, iv):
+    key = "stopped" if reps == 0 else "ready"
+    w_box = {
+        "requested": True,
+        "completed": False,
+        key: False,
+        "timeout_seconds": to,
+        "poll_interval_seconds": iv,
+    }
+    return {
+        **res,
+        "verification": res["verification"]
+        | _ver(v_c, replica_convergence="not_checked"),
+        "wait": w_box,
+    }
+
+
+def _annotate_scale_wait_error(cause, partial, *, mid, op, reps):
+    ed = cause.details
+    if "phase" in ed:
+        ed.setdefault("wait_phase", ed["phase"])
+    ed.setdefault("phase", "stop_wait" if reps == 0 else "readiness")
+    ed.setdefault("reason", "stop_wait_timeout" if reps == 0 else "wait_timeout")
+    ed.setdefault("model_id", mid)
+    ed.setdefault("operation", f"models {op}")
+    ed.setdefault("replicas", reps)
+    ed.setdefault("saved_replicas", partial["model_after"].get("replicas"))
+    ed.setdefault("write_performed", True)
+    ed.setdefault("request_outcome", "succeeded")
+    ed.setdefault("next_action", _scmd(mid))
+    c_data = dict(cause.data) if isinstance(cause.data, dict) else {}
+    pw = dict(partial["wait"])
+    if isinstance(c_data.get("wait"), dict):
+        pw |= c_data["wait"]
+        pw.setdefault("completed", False)
+        key = "stopped" if reps == 0 else "ready"
+        pw[key] = bool(pw.get("completed", False))
+    cause.data = {**partial, **c_data, "wait": pw}
+
+
+def _raise_scale_wait_interrupted(partial, *, mid, op, reps):
+    det = {
+        "reason": f"{op}_wait_interrupted",
+        "phase": "stop_wait" if reps == 0 else "readiness",
+        "model_id": mid,
+        "operation": f"models {op}",
+        "replicas": reps,
+        "saved_replicas": partial["model_after"].get("replicas"),
+        "write_performed": True,
+        "request_outcome": "succeeded",
+        "next_action": _scmd(mid),
+    }
+    err = _U(_E["wait_int"].format(op=op), details=det)
+    err.data = partial
+    raise err from None
+
+
+def _scale_model(
+    c,
+    sel,
+    reps,
+    op,
+    dry,
+    *,
+    wait=False,
+    to=300.0,
+    iv=2.0,
+    cb=None,
+):
     _req(reps < 0, "rep0", replicas=reps)
+    if wait and dry:
+        det = {"reason": "dry_run_conflicts_with_wait", "request_outcome": _NO}
+        raise _er.ArgumentError(_E["dry_wait"], details=det)
+    if wait:
+        _dr.validate_wait_options(wait_timeout_seconds=to, wait_interval_seconds=iv)
+        validate_read_deadline_runtime()
     req = ModelUpdateRequest({"replicas": reps})
     res, warns = _update_model_with_preflight(c, sel, req, op, dry)
     res["restart_required"] = False
@@ -121,8 +265,57 @@ def _scale_model(c, sel, reps, op, dry):
         p = f"/v2/models/{res['id']}"
         d = {"method": "PUT", "path": p, "payload": {"replicas": reps}}
         res["operation"], res["planned_request"] = f"models {op}", d
-    else:
-        res["next_actions"] = [_obs_act(res["model_after"]["id"], _E["scale_desc"])]
+        return res, warns
+    mid = res["model_after"]["id"]
+    if not wait:
+        res["next_actions"] = [_obs_act(mid, _E["scale_desc"])]
+        return res, warns
+    partial = _wait_failure_state(res, v_c, reps=reps, to=to, iv=iv)
+    try:
+        if reps == 0:
+            attempts = 0
+
+            def _on_prog(entry):
+                nonlocal attempts
+                attempts += 1
+                if cb is not None:
+                    cb(entry)
+
+            sr = wait_for_instances_stopped(
+                c,
+                model_id=mid,
+                timeout_seconds=to,
+                interval_seconds=iv,
+                progress_callback=_on_prog,
+            )
+            res["wait"] = {
+                "requested": True,
+                "completed": True,
+                "stopped": True,
+                "attempts": attempts,
+                "timeout_seconds": to,
+                "poll_interval_seconds": iv,
+                **sr,
+            }
+            res["verification"] |= _ver(v_c, replica_convergence="stopped")
+            gpus = _gpu_devices_snapshot(adapt_client(c), res["model_after"], warns)
+            if gpus is not None:
+                res["gpu_devices"] = gpus
+            res["next_actions"] = [_obs_act(mid, _E["stop_wait_desc"])]
+            return res, warns
+        erid = resolve_route_identity(c, sel.route)[0]["id"] if sel.route else None
+        rdn, wait_warns = _wready(c, res["model_after"], sel.route, erid, to, iv, cb)
+    except _er.CLIError as cause:
+        _annotate_scale_wait_error(cause, partial, mid=mid, op=op, reps=reps)
+        raise
+    except KeyboardInterrupt:
+        _raise_scale_wait_interrupted(partial, mid=mid, op=op, reps=reps)
+    warns = [*warns, *wait_warns]
+    wb = dict(rdn.get("wait") or {})
+    wb["ready"] = bool(wb.get("completed", True))
+    res["wait"] = wb
+    res["verification"] |= _ver(v_c, replica_convergence="ready") | {"readiness": rdn}
+    res["next_actions"] = [_obs_act(mid, _E["scale_wait_desc"])]
     return res, warns
 
 
@@ -170,13 +363,38 @@ def _update_model_with_preflight(c, sel, req, scale_op=None, dry_run=False):
         fs = ["replicas", "scaling_schedule"]
         d = {"operation": scale_op, "fields": fs, "request_outcome": _NO}
         raise _err(k, "replicas_managed_by_scaling_schedule", **d)
-    prep = _mup.prepare_model_update(snap, req)
-    fwd = {f for f in prep.expected_fields if f not in MODEL_UPDATE_SCHEMA}
-    chg = sorted(req.all_values())
+    resolved_req, inc_warns = _mup.resolve_incremental_model_update(snap, req)
+    warns = [*warns, *inc_warns]
+    prep = _mup.prepare_model_update(snap, resolved_req)
+    fwd = {
+        f for f in prep.expected_fields if f not in MODEL_UPDATE_SCHEMA or f == "env"
+    }
+    chg = sorted(resolved_req.all_values())
     if dry_run:
         b, a, cs = _diff(snap, {**snap, **prep.payload}, fwd, chg)
         vw = _ver("not_written")
         return _z(_DR_K, mid, True, False, b, a, chg, cs, "dry_run", _NO, vw), warns
+    b_pre, a_pre, cs_pre = _diff(snap, {**snap, **prep.payload}, fwd, chg)
+    if scale_op is None and cs_pre["changed_count"] == 0:
+        up = _rd.redact_sensitive_fields(_js(prep.payload), drop_fields={"env"})
+        up = _rd.redact_url_credentials(up)
+        up = _rd.scrub_inline_secrets(up, preserve_url_locations=True)
+        return (
+            _z(
+                _WR_K,
+                b_pre,
+                a_pre,
+                chg,
+                cs_pre,
+                "no_changes",
+                _NO,
+                _ver("matched"),
+                False,
+                up,
+                [],
+            ),
+            warns,
+        )
     rep = {"id": mid, "phase": "write", "request_outcome": "unknown"}
     rep |= {"changed_fields": chg, "recovery_command": f"{_scmd(mid)} --output json"}
     try:
@@ -204,9 +422,28 @@ def _update_model_with_preflight(c, sel, req, scale_op=None, dry_run=False):
     return _z(_WR_K, b, a, chg, cs, "written", "succeeded", vm, True, up, na), warns
 
 
-def stop_model(client, *, selector, dry_run=False):
+def stop_model(
+    client,
+    *,
+    selector,
+    dry_run=False,
+    wait=False,
+    wait_timeout_seconds=300.0,
+    wait_interval_seconds=2.0,
+    progress_callback=None,
+):
     """Stop a model by scaling it to zero replicas."""
-    return _scale_model(client, selector, 0, "stop", dry_run)
+    return _scale_model(
+        client,
+        selector,
+        0,
+        "stop",
+        dry_run,
+        wait=wait,
+        to=wait_timeout_seconds,
+        iv=wait_interval_seconds,
+        cb=progress_callback,
+    )
 
 
 def _rprev(model, mode, method, path, payload, pr):
@@ -288,11 +525,21 @@ def restart_model(
             cause.data = {**cause.data, **_rst_box(pr, stopped, resumed)}
             raise
 
-    wkw = {"model_id": mid, "timeout_seconds": to, "interval_seconds": iv}
+    from time import monotonic
+
+    start_t = monotonic()
+    wkw = {
+        "model_id": mid,
+        "timeout_seconds": to,
+        "interval_seconds": iv,
+        "progress_callback": cb,
+        "start_time": start_t,
+    }
     run_stage("wait_for_stop", wait_for_instances_stopped, client, **wkw)
     rkw = {"selector": pinned, "replicas": pr}
     resumed, resume_w = run_stage("resume", scale_model, client, **rkw)
-    args = (client, resumed["model_after"], selector.route, exp_route, to, iv, cb)
+    rem_to = max(0.0, to - (monotonic() - start_t))
+    args = (client, resumed["model_after"], selector.route, exp_route, rem_to, iv, cb)
     rdn, wait_w = run_stage("wait_for_readiness", _wready, *args)
     return _rst_box(pr, stopped, resumed, rdn), [*sel_w, *stop_w, *resume_w, *wait_w]
 
