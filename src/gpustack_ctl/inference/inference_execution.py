@@ -268,6 +268,12 @@ def completion_tokens(usage: Any) -> int | None:
     return v if type(v) is int and v >= 0 else None
 
 
+def prompt_tokens(usage: Any) -> int | None:
+    """Return non-negative prompt_tokens from a usage mapping, or None."""
+    v = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    return v if type(v) is int and v >= 0 else None
+
+
 def response_validation_details(details: D) -> D:
     """Project safe validation and byte-limit fields from an inference error."""
     out: D = {}
@@ -293,6 +299,8 @@ class StreamResponseParser:
         self.allow_reasoning_only = o.get("allow_reasoning_only", False)
         self.total_bytes, self.pending, self.content_parts = 0, bytearray(), []
         self.finish_reason = self.usage = self.ttft = self.generation_ttft = None
+        self.last_delta_at: float | None = None
+        self.itl_samples: list[float] = []
         self.reasoning_present = self.done = False
 
     def _cap(self, lk):
@@ -321,7 +329,7 @@ class StreamResponseParser:
             return
         try:
             payload = json.loads(text)
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             m = "Inference stream contained invalid JSON"
             raise _perr(m, self.status, "invalid_json") from None
         if not isinstance(payload, dict) or payload.get("error") is not None:
@@ -332,14 +340,20 @@ class StreamResponseParser:
         ct, rfs = dl.get("content"), ("reasoning", "reasoning_content")
         rsn = any(isinstance(dl.get(f), str) and bool(dl[f].strip()) for f in rfs)
         self.reasoning_present = self.reasoning_present or rsn
-        if isinstance(ct, str):
-            self.content_parts.append(ct)
         has_ct = isinstance(ct, str) and bool(ct)
-        g_ok = (has_ct or rsn) and self.generation_ttft is None
-        if self.started is not None and ((has_ct and self.ttft is None) or g_ok):
-            el = perf_counter() - self.started
+        if has_ct:
+            self.content_parts.append(ct)
+        if self.started is not None and (has_ct or rsn):
+            previous = (
+                self.started if self.last_delta_at is None else self.last_delta_at
+            )
+            now = max(previous, perf_counter())
+            el = now - self.started
             if self.generation_ttft is None:
                 self.generation_ttft = el
+            elif self.last_delta_at is not None:
+                self.itl_samples.append(max(0.0, now - self.last_delta_at))
+            self.last_delta_at = now
             if has_ct and self.ttft is None:
                 self.ttft = el
         if isinstance(fr := ch.get("finish_reason"), str):
@@ -367,6 +381,7 @@ class StreamResponseParser:
         out = {"http_status": self.status, "content": ct, "usage": self.usage}
         out |= {"ttft_seconds": ttft, "finish_reason": self.finish_reason}
         out |= {"generation_ttft_seconds": self.generation_ttft}
+        out |= {"itl_samples": list(self.itl_samples)}
         out["final_text_present"] = has
         return out | {"reasoning_present": self.reasoning_present}
 

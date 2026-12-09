@@ -631,14 +631,37 @@ class GPUStackAdapter:
         return {"bytes_written": n, "content_type": media, "archive_format": fmt}
 
     def read_runtime_logs(
-        self, instance_id: int, *, tail: int = 2000, max_bytes: int = 4_000_000
+        self,
+        instance_id: int,
+        *,
+        tail: int | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+        max_bytes: int = 4_000_000,
     ):
-        ok_t = type(tail) is int and 1 <= tail <= 50_000
-        if not (ok_t and type(max_bytes) is int and 1 <= max_bytes <= 4_000_000):
+        ok_b = type(max_bytes) is int and 1 <= max_bytes <= 4_000_000
+        if offset is not None or limit is not None:
+            ok_args = (
+                tail is None
+                and type(offset) is int
+                and offset >= 0
+                and type(limit) is int
+                and 1 <= limit <= 10_000
+            )
+            p = {
+                "offset": offset,
+                "limit": limit,
+                "follow": "false",
+                "previous": "false",
+            }
+        else:
+            eff_tail = 2000 if tail is None else tail
+            ok_args = type(eff_tail) is int and 1 <= eff_tail <= 50_000
+            p = {"tail": eff_tail, "follow": "false", "previous": "false"}
+        if not (ok_b and ok_args):
             raise errors.ValidationError("Runtime log bounds invalid.")
         c, path = self._get_httpx_client(), f"/v2/model-instances/{instance_id}/logs"
         url, chunks = f"{self.connection_identity()['server_url']}{path}", bytearray()
-        p = {"tail": tail, "follow": "false", "previous": "false"}
         kw = {"params": p, "headers": _ID_HDR, "timeout": 15.0}
         kw["follow_redirects"] = False
         try:

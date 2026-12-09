@@ -455,6 +455,8 @@ def verify_runtime_configuration(client: Any, **o) -> D:
     if path or _dc.assess_change_effect(cb, ca)["instance_replacement_required"]:
         return verify_rollout_runtime(client, **o)
     ch = correlate_receipt(client, plan, ar)
+    if unsup := _re.runtime_support(ch["configuration_after"], ch["changes"]):
+        _blocked("runtime_verification_unsupported", status="unknown", fields=unsup)
     bef, cb_cfg = ch.get("configuration_revision"), ch["configuration_before"]
     same_cfg = _map(bef) and bef.get("configuration") == cb_cfg
     rev_c = _ci.compare_configuration_revisions(bef, bef)["status"]

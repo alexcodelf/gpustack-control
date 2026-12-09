@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import re
 import time
 from collections.abc import Mapping
@@ -97,7 +98,11 @@ _P12, _P13 = tuple(_PACK[12].split("||")), tuple(_PACK[13].split("||"))
 STATE_CAUSE_ACTIONS = {_MF: _P12, _NR: _P13}
 _RP = dict.fromkeys(_BLOCKED_CAUSES, "blocked")
 RUNTIME_CAUSE_PHASES = _RP | {_MF: "downloading", _NR: _NR}
-_LOG_LIMIT = "At most three windows and 4000000 bytes total per instance; missing records remain unknown."
+_LOG_MAX_BYTES = 4_000_000
+_HEAD_LIMIT = 500
+_HEAD_MAX_BYTES = 256_000
+_HEAD_COMPAT_HTTP_STATUSES = frozenset({400, 404, 422, 501})
+_LOG_LIMIT = "At most four windows (three tail windows plus one bounded head fallback) and 4000000 bytes total per instance; missing records remain unknown."
 _BVE0 = {"status": "unknown", "source": f"{_EI}.version"}
 _BVE0 |= {"version": None, "build_identity": "unknown"}
 _SRES0 = {"status": "unknown", "source": "current_instance_startup_logs"}
@@ -1366,6 +1371,34 @@ def validate_instance_evidence_consistency(evidence_items: L) -> None:
         )
 
 
+def _rd_supports_head(rd: Any) -> bool:
+    try:
+        params = inspect.signature(rd).parameters.values()
+    except (ValueError, TypeError):
+        return False
+    return {"offset", "limit"} <= {p.name for p in params}
+
+
+def _decode_log_payload(got: Any) -> tuple[bytes, str]:
+    if isinstance(got, bytes):
+        return got, got.decode("utf-8", errors="replace")
+    if isinstance(got, str):
+        return got.encode("utf-8"), got
+    raise TypeError("Runtime log payload must be bytes or str.")
+
+
+def _adopt_head_startup_result(tail_res: D, head_res: D) -> D:
+    if head_res["status"] in {"matched", "mismatched"}:
+        return head_res
+    tail_missing = tail_res.get("reason") in {
+        "runtime_startup_record_missing",
+        "runtime_log_byte_limit",
+    }
+    if tail_missing and head_res.get("startup_records", {}).get("engine", 0) > 0:
+        return head_res
+    return tail_res
+
+
 def read_runtime_evidence(
     adapter, configuration, instances, *, deadline=None, allow_unverified=False
 ):
@@ -1374,6 +1407,7 @@ def read_runtime_evidence(
     rd = rb if callable(rb) else adapter.read_runtime_logs
     scope = _inv.runtime_verification_scope(configuration.get("backend"))
     is_vllm = scope == "explicit_vllm_backend_parameters_and_speculation"
+    head_supported = _rd_supports_head(rd)
     tails = (2000, 10_000, 50_000) if is_vllm else (2000,)
     for inst in sorted(instances, key=lambda i: i["id"]):
         gen, iid = instance_generation(inst), inst["id"]
@@ -1391,17 +1425,26 @@ def read_runtime_evidence(
             ev.append({"generation": gen, **res})
             continue
         log_dl = time.monotonic() + min(30.0, runtime_budget(deadline))
-        rem_b, wins, reqs = 4_000_000, [], 0
+        rem_b, wins, reqs = _LOG_MAX_BYTES, [], 0
+        head_reserve = _HEAD_MAX_BYTES if (is_vllm and head_supported) else 0
+        tail_exhausted_same = False
         res = None
         for idx, tail in enumerate(tails):
+            tail_cap = (
+                rem_b
+                if idx == 0
+                else (rem_b - head_reserve if rem_b > head_reserve else rem_b)
+            )
             reqs += 1
             try:
                 got = _ob(
-                    log_dl, lambda x=iid, t=tail, b=rem_b: rd(x, tail=t, max_bytes=b)
+                    log_dl,
+                    lambda x=iid, t=tail, b=tail_cap: rd(x, tail=t, max_bytes=b),
                 )
             except _er.APIError as exc:
                 if exc.details.get("reason") != "runtime_log_byte_limit":
                     raise
+                rem_b = max(0, rem_b - tail_cap)
                 if is_vllm:
                     res = parse_runtime_startup(configuration, "") | {
                         "reason": "runtime_log_byte_limit"
@@ -1412,10 +1455,8 @@ def read_runtime_evidence(
                         "reason": "runtime_log_byte_limit",
                     }
                 break
-            is_b = isinstance(got, bytes)
-            raw = got if is_b else got.encode("utf-8")
-            logs = got.decode("utf-8", errors="replace") if is_b else got
-            rem_b -= len(raw)
+            raw, logs = _decode_log_payload(got)
+            rem_b = max(0, rem_b - len(raw))
             hx = hashlib.sha256(raw).hexdigest()
             wins.append({"tail": tail, "bytes": len(raw), "sha256": hx})
             if not is_vllm:
@@ -1425,10 +1466,60 @@ def read_runtime_evidence(
             if not _should_expand_tail(res):
                 break
             if idx > 0 and hx == wins[-2]["sha256"]:
+                tail_exhausted_same = True
                 break
-            if idx < 2 and rem_b <= len(raw):
+            if idx < 2 and (rem_b - head_reserve) <= len(raw):
                 res["reason"] = "runtime_log_byte_limit"
                 break
+        if (
+            is_vllm
+            and head_supported
+            and not tail_exhausted_same
+            and res is not None
+            and res["status"] == "unknown"
+            and (
+                _should_expand_tail(res)
+                or res.get("reason") == "runtime_log_byte_limit"
+            )
+            and (head_cap := min(rem_b, _HEAD_MAX_BYTES)) >= 1
+        ):
+            reqs += 1
+            try:
+                h_got = _ob(
+                    log_dl,
+                    lambda x=iid, b=head_cap: rd(
+                        x, offset=0, limit=_HEAD_LIMIT, max_bytes=b
+                    ),
+                )
+            except _er.APIError as exc:
+                rsn = exc.details.get("reason")
+                compat_req = (
+                    rsn == "runtime_log_request_failed"
+                    and exc.details.get("status_code") in _HEAD_COMPAT_HTTP_STATUSES
+                )
+                if (
+                    rsn
+                    not in {
+                        "runtime_log_byte_limit",
+                        "runtime_log_encoding_unsupported",
+                    }
+                    and not compat_req
+                ):
+                    raise
+                h_got = None
+            if h_got is not None:
+                h_raw, h_logs = _decode_log_payload(h_got)
+                h_hx = hashlib.sha256(h_raw).hexdigest()
+                wins.append(
+                    {
+                        "offset": 0,
+                        "limit": _HEAD_LIMIT,
+                        "bytes": len(h_raw),
+                        "sha256": h_hx,
+                    }
+                )
+                h_res = parse_runtime_startup(configuration, h_logs)
+                res = _adopt_head_startup_result(res, h_res)
         assert res is not None
         lo = {"windows": wins, "requests": reqs, "current_container_only": True}
         lo |= {"observed_at": datetime.now(UTC).isoformat(), "limit": _LOG_LIMIT}

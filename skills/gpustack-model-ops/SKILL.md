@@ -22,6 +22,7 @@ Read the guide matching the task before acting (status or log checks skip deploy
 - Model discovery (`resolve`/`inspect`/`files`), status, wait, logs, lifecycle writes, and `smoke`/`benchmark`: [models-and-logs.md](references/models-and-logs.md)
 - Snapshots, rollouts, runtime verification, attributed trials, and recovery: [tuning.md](references/tuning.md)
 - GPUStack Server tuning clues, `models inspect --include-source-response` / Hugging Face & ModelScope lookup, and multi-backend knobs: [tuning-clues.md](references/tuning-clues.md)
+- Offline agent probe payload generation and result analysis (`not_run` for `/v1` checks outside `gpustackctl`): [probe_agent_route.py](scripts/probe_agent_route.py)
 
 ## Before the first call
 
@@ -38,6 +39,7 @@ Read the guide matching the task before acting (status or log checks skip deploy
 - Never return `GPUSTACK_API_KEY` as an inference key; verify `scope=["inference"]` and `allowed_model_names` on `access create`, inspecting `cleanup_required=true` read-only on `dependency_error`.
 - Separate configuration, readiness, instance replacement, runtime activation, and inference. Under ADR-0013 Clause 5, `vllm` parses startup logs (`scope="explicit_vllm_backend_parameters_and_speculation"`, `status="matched"`, additive `engine_facts`, supported-check gaps in `unknown_fields`), whereas non-vLLM backends (`sglang`, `ascend_mindie`, `custom`) verify configuration projection and running instance generations (`scope="configuration_and_instance_generation"`, `status="generation_verified"`) and list unchecked `backend_parameters.*`, `run_command`, `env`, and `speculative_config` in `unverified_runtime_fields` without faking engine checks (inspect `status`, `scope`, and `reason` together).
 - Per-call flags are not a cumulative hard budget; unattended multi-step work needing a hard total requires an external deterministic executor or Server quota.
+- Lock `models benchmark` sampling with `--temperature`, `--top-p`, `--seed`, and `--extra-body-json`, and verify runtime changes via `gpustackctl`. Mark checks outside `gpustackctl` (`needle`, `trajectory`, `canary`, `kl-spot`, multimodal `vision`) as `not_run` unless verified through `gpustackctl`; use [probe_agent_route.py](scripts/probe_agent_route.py) offline only for payload generation and saved response parsing.
 
 ## Stop Conditions
 

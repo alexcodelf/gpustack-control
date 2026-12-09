@@ -12,6 +12,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 
+import httpx
 import pytest
 
 import gpustack_ctl
@@ -1485,7 +1486,17 @@ def test_cli_help_and_schema_updates() -> None:
         ("models rollout apply --help", ("--result-file", "next_actions")),
         (
             "models benchmark --help",
-            ("--plan-file", "--receipt-file", "trial_budget_exceeds_max_duration"),
+            (
+                "--plan-file",
+                "--receipt-file",
+                "--temperature",
+                "--top-p",
+                "--seed",
+                "--extra-body-json",
+                "--cache-policy",
+                "--cache-buster",
+                "trial_budget_exceeds_max_duration",
+            ),
         ),
         (
             "models runtime observe --help",
@@ -1497,3 +1508,322 @@ def test_cli_help_and_schema_updates() -> None:
         assert c == 0
         for needle in needles:
             assert needle in txt, (cmd, needle)
+
+
+def test_models_benchmark_sampling_cli_schema_and_validation(tmp_path: Path) -> None:
+    _, _, _, pl = _run(
+        [
+            "capabilities",
+            "--local",
+            "--schema",
+            "--full-schema",
+            "--command",
+            "models benchmark",
+            "-o",
+            "json",
+        ]
+    )
+    entry = next(
+        e
+        for e in pl["data"]["environment"]["capabilities"]["cli"]["commands"]
+        if e["command"] == "models benchmark"
+    )
+    props = entry["arguments_schema"]["properties"]
+    required = set(entry["arguments_schema"].get("required", []))
+    assert props["cache_policy"]["type"] == "string"
+    assert props["cache_policy"]["enum"] == ["uncontrolled", "bust_prefix"]
+    assert "default" not in props["cache_policy"]
+    assert props["cache_buster"]["type"] == "boolean"
+    assert props["cache_buster"]["default"] is False
+    assert required.isdisjoint({"cache_policy", "cache_buster"})
+    assert props["temperature"]["type"] == "number"
+    assert props["top_p"]["type"] == "number"
+    assert props["seed"]["type"] == "integer"
+    assert props["extra_body_json"]["type"] == "string"
+    assert not (required & {"temperature", "top_p", "seed", "extra_body_json"})
+    flags_by_name = {o["name"]: o["flags"] for o in entry["options"]}
+    assert flags_by_name["temperature"] == ["--temperature"]
+    assert flags_by_name["top_p"] == ["--top-p"]
+    assert flags_by_name["seed"] == ["--seed"]
+    assert flags_by_name["extra_body_json"] == ["--extra-body-json"]
+
+    ns = cli.build_parser().parse_args(
+        [
+            "models",
+            "benchmark",
+            "demo",
+            "-f",
+            "prompts.txt",
+            "--temperature",
+            "0.6",
+            "--top-p",
+            "0.95",
+            "--seed",
+            "42",
+            "--extra-body-json",
+            '{"chat_template_kwargs":{"enable_thinking":false}}',
+        ]
+    )
+    assert ns.temperature == 0.6
+    assert ns.top_p == 0.95
+    assert ns.seed == 42
+    assert ns.extra_body_json == '{"chat_template_kwargs":{"enable_thinking":false}}'
+
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("hi\n", encoding="utf-8")
+    sv = fakes.FakeGPUStackService()
+
+    for argv in (
+        [
+            "models",
+            "benchmark",
+            "demo",
+            "-f",
+            str(pfile),
+            "--seed",
+            "1.5",
+            "-o",
+            "json",
+        ],
+        [
+            "models",
+            "benchmark",
+            "demo",
+            "-f",
+            str(pfile),
+            "--temperature",
+            "nan",
+            "-o",
+            "json",
+        ],
+        [
+            "models",
+            "benchmark",
+            "demo",
+            "-f",
+            str(pfile),
+            "--top-p",
+            "0",
+            "-o",
+            "json",
+        ],
+        [
+            "models",
+            "benchmark",
+            "demo",
+            "-f",
+            str(pfile),
+            "--extra-body-json",
+            '{"api_key":"secret-token-xyz"}',
+            "-o",
+            "json",
+        ],
+    ):
+        c, _, _, p_err = _run(argv, service=sv)
+        assert c == 2
+        assert "secret-token-xyz" not in json.dumps(p_err)
+    assert sv.calls == []
+
+
+@pytest.mark.parametrize(
+    ("flags", "policy", "buster"),
+    [
+        ([], None, False),
+        (["--cache-buster"], None, True),
+        (["--cache-policy", "bust_prefix"], "bust_prefix", False),
+        (["--cache-policy", "uncontrolled"], "uncontrolled", False),
+    ],
+)
+def test_benchmark_cache_options_parse(flags, policy, buster):
+    args = cli.build_parser().parse_args(
+        ["models", "benchmark", "demo", "-f", "-", *flags]
+    )
+    assert args.cache_policy == policy
+    assert args.cache_buster is buster
+
+
+def test_benchmark_cache_conflict_precedes_prompt_read(tmp_path: Path):
+    sv = fakes.FakeGPUStackService()
+    code, _, _, payload = _run(
+        [
+            "models",
+            "benchmark",
+            "demo",
+            "-f",
+            str(tmp_path / "missing"),
+            "--cache-buster",
+            "--cache-policy",
+            "uncontrolled",
+            "-o",
+            "json",
+        ],
+        service=sv,
+    )
+    assert code == 2
+    details = payload["errors"][0]["details"]
+    assert details["reason"] == "conflicting_cache_policy"
+    assert details["request_count"] == 0
+    assert details["remote_consumption_unknown"] is False
+    assert sv.calls == []
+
+
+@pytest.mark.parametrize("with_snapshot", [False, True], ids=["route", "trials"])
+def test_benchmark_cache_buster_requests_and_metrics(tmp_path: Path, with_snapshot):
+    sv = fakes.FakeGPUStackService()
+    sv.api_keys[402] = fakes.make_api_key(
+        id=402, name="inf", scope=["inference"], allowed_model_names=["demo"]
+    )
+    sv.status_overrides[("POST", "/v1/chat/completions")] = httpx.Response(
+        200,
+        text=(
+            'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"B"},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":8,"completion_tokens":2}}\n\n'
+            "data: [DONE]\n\n"
+        ),
+    )
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("hello\n", encoding="utf-8")
+    args = [
+        "models",
+        "benchmark",
+        "demo",
+        "-f",
+        str(prompts),
+        "--cache-buster",
+        "--api-key-stdin",
+        "-o",
+        "json",
+    ]
+    if with_snapshot:
+        sv.models[10].update(local_path="/models/demo", cluster_id=1, backend="vllm")
+        sv.logs_by_instance[20] = (
+            "INFO 2026-09-20 00:00:00 [api_server.py:1] non-default args: "
+            "{'max_model_len': 131072, 'kv_cache_dtype': 'fp8'}\n"
+            "INFO 2026-09-20 00:00:01 [llm_engine.py:2] Initializing a V1 LLM engine (v0.11.0) "
+            "with config: max_seq_len=131072, kv_cache_dtype=fp8, enforce_eager=False, speculative_config=None\n"
+        )
+        for resource in (sv.models[10], sv.routes[7], sv.clusters[1]):
+            resource["owner_principal_id"] = 1
+        snapshot = tmp_path / "snapshot.json"
+        code, _, _, payload = _run(
+            [
+                "models",
+                "snapshot",
+                "create",
+                "--route",
+                "demo",
+                "--save-to",
+                str(snapshot),
+                "-o",
+                "json",
+            ],
+            service=sv,
+        )
+        assert code == 0, payload
+        args.extend(["--snapshot-file", str(snapshot), "--trials", "2"])
+    code, _, _, payload = _run(args, service=sv, stdin_text="inf-secret\n")
+    assert code == 0, payload
+    data = payload["data"]
+    if with_snapshot:
+        assert data["trial_success"] is True
+        assert data["workload"]["cache_policy"] == "bust_prefix"
+        assert "cache_state_uncontrolled" not in data["comparison"]["reasons"]
+        reports = [trial["benchmark"] for trial in data["trials"]]
+        assert len(reports) == 2
+    else:
+        reports = [data]
+    sent = [
+        json.loads(req.content)["messages"][0]["content"]
+        for req in sv.calls
+        if req.url.path == "/v1/chat/completions"
+    ]
+    assert len(set(sent)) == len(sent) == len(reports)
+    assert all(
+        prompt.startswith("[cb:") and prompt.endswith("] hello") for prompt in sent
+    )
+    for report in reports:
+        assert report["load"]["cache_policy"] == "bust_prefix"
+        assert report["load"]["cache_buster"] is True
+        metrics = report["metrics"]
+        for name in ("tpot_seconds", "itl_seconds", "input_tokens_per_second"):
+            assert metrics[name]["count"] == 1
+            assert metrics[name]["p50"] >= 0
+        assert metrics["overall_input_tokens_per_second"] > 0
+        assert metrics["prompt_tokens_per_request"]["p50"] == 8
+
+
+def test_benchmark_compare_to_cli_schema_help_and_preflight(tmp_path: Path) -> None:
+    assert "compare_to" in cli_help._OPTION_HELP
+    c_h, out_h, err_h, _ = _run("models benchmark --help")
+    help_txt = out_h + err_h
+    assert c_h == 0
+    assert "--compare-to" in help_txt and "baseline_diff" in help_txt
+
+    _, _, _, pl = _run(
+        [
+            "capabilities",
+            "--local",
+            "--schema",
+            "--full-schema",
+            "--command",
+            "models benchmark",
+            "-o",
+            "json",
+        ]
+    )
+    entry = next(
+        e
+        for e in pl["data"]["environment"]["capabilities"]["cli"]["commands"]
+        if e["command"] == "models benchmark"
+    )
+    props = entry["arguments_schema"]["properties"]
+    required = set(entry["arguments_schema"].get("required", []))
+    assert props["compare_to"]["type"] == "string"
+    assert "compare_to" not in required
+    flags_by_name = {o["name"]: o["flags"] for o in entry["options"]}
+    assert flags_by_name["compare_to"] == ["--compare-to"]
+
+    # --compare-to validation runs in validate_benchmark_arguments before reading missing prompts
+    v1_base = tmp_path / "base-v1.json"
+    v1_base.write_text(
+        json.dumps(
+            {
+                "result_version": "v1",
+                "load": {"dataset_digest": "a" * 64},
+                "counts": {"planned": 1, "succeeded": 1},
+                "metrics": {},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    v1_base.chmod(0o600)
+    snap_stub = tmp_path / "snap.json"
+    snap_stub.write_text("{}\n", encoding="utf-8")
+    snap_stub.chmod(0o600)
+
+    sv = fakes.FakeGPUStackService()
+    code, _, _, err_pl = _run(
+        [
+            "models",
+            "benchmark",
+            "-f",
+            str(tmp_path / "missing-prompts.txt"),
+            "--snapshot-file",
+            str(snap_stub),
+            "--trials",
+            "2",
+            "--compare-to",
+            str(v1_base),
+            "-o",
+            "json",
+        ],
+        service=sv,
+    )
+    assert code == 2
+    det = err_pl["errors"][0]["details"]
+    assert det["reason"] == "baseline_report_kind_mismatch"
+    assert det["request_count"] == 0
+    assert det["remote_consumption_unknown"] is False
+    assert sv.calls == []

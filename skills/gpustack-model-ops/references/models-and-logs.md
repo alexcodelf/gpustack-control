@@ -45,39 +45,39 @@ gpustackctl instances list --model qwen-qwen3-8b --state running --no-input --ou
 
 - All five model-lifecycle writes accept `--yes`/`--confirm` and `--dry-run`. `scale`, `stop`, and `update` return `data.model_before`, `data.model_after`, and `data.update_payload` with secrets/`env` stripped. Enabled `scaling_schedule` blocks `scale`, `stop`, and replica edits (`replicas_managed_by_scaling_schedule`). `models stop` and `models scale` keep non-blocking defaults and accept `--wait` (`--progress`; mutually exclusive with `--dry-run`): `replicas=0` polls `wait_for_instances_stopped` and attaches `verification.replica_convergence="stopped"` plus a best-effort `gpu_devices` snapshot (`403`/`404` suppressed), while `replicas > 0` polls readiness (`replica_convergence="ready"`).
 - `models restart` accepts `v2.3.1` HTTP `202` stop-barrier receipts (`completed=false`) and waits across `Model.role_status`. `models delete` confirms 404 (`deleted=true`) or `202` pending (`deleted=false`, `cleanup_pending=true`), reporting `data.route_cleanup` targets.
-- `models update` supports sparse scalar/JSON flags, `native_anthropic_api`, `--patch-file`/`--patch-json`, `--wait`, ADR-0025 whole-list replacement (`--backend-parameters-json`/`--backend-parameter`, `--env-json`), and incremental edits (`--set-backend-parameter`, `--remove-backend-parameter` accepting `--flag` or `--flag=VALUE`, `--set-env KEY=VAL`, `--unset-env KEY`; up to `128` entries / `8192` chars, rejects secrets/unsafe flags, warns on missing removals, rejects `image_name` + `backend_version` conflicts with `image_backend_version_conflict`, conflicts if combined with whole-list options on the same field, and skips `PUT` with `phase=no_changes` on no-ops) while protecting `deleted_at`. Inspect `unverified_runtime_fields`, `unknown_fields`, `status`, and `reason` together. `models smoke` and `models benchmark` fall back to `GPUSTACK_INFERENCE_API_KEY_FILE` or profile `inference_api_key_file` when explicit flags are omitted; `models smoke` rejects `image`/`speech_to_text`/`text_to_speech` (`unsupported_route_category`); `models benchmark` rejects non-LLM routes, accepts `--plan-file`/`--receipt-file` aliases for `--runtime-plan-file`/`--runtime-receipt-file`, and warns with `trial_budget_exceeds_max_duration` when `trials * trial_seconds > max_duration`.
+- `models update` supports sparse scalar/JSON flags, `native_anthropic_api`, `--patch-file`/`--patch-json`, `--wait`, ADR-0025 whole-list replacement (`--backend-parameters-json`/`--backend-parameter`, `--env-json`), and incremental edits (`--set-backend-parameter`, `--remove-backend-parameter` accepting `--flag` or `--flag=VALUE`, `--set-env KEY=VAL`, `--unset-env KEY`; up to `128` entries / `8192` chars, rejects secrets/unsafe flags, warns on missing removals, rejects `image_name` + `backend_version` conflicts with `image_backend_version_conflict`, conflicts if combined with whole-list options on the same field, and skips `PUT` with `phase=no_changes` on no-ops) while protecting `deleted_at`. Inspect `unverified_runtime_fields`, `unknown_fields`, `status`, and `reason` together. `models smoke` and `models benchmark` fall back to `GPUSTACK_INFERENCE_API_KEY_FILE` or profile `inference_api_key_file` when explicit flags are omitted; `models smoke` rejects `image`/`speech_to_text`/`text_to_speech` (`unsupported_route_category`); `models benchmark` rejects non-LLM routes, accepts `--plan-file`/`--receipt-file` aliases for `--runtime-plan-file`/`--runtime-receipt-file`, warns with `trial_budget_exceeds_max_duration` when `trials * trial_seconds > max_duration`, and supports `--temperature` (`[0.0, 2.0]`, omitted defaults to `0`), `--top-p` (`(0.0, 1.0]`), `--seed`, and `--extra-body-json` (`<= 16384` chars JSON object; rejects reserved keys, non-finite numbers, duplicate keys, and credentials before sending `/v1` requests), recording active values in `res.load` and `rep.workload` across `--trials 2..10`.
+
+### Read a benchmark result
+
+For cold prefill, select `--cache-policy bust_prefix` or its shorthand `--cache-buster`. The CLI prefixes each user prompt with a fresh `[cb:<hex>] ` tag, including warmup requests. The default `uncontrolled` policy leaves the prompt as supplied. Compare `dataset_digest` across runs to check the original prompt set. Under `bust_prefix`, trial `comparison.reasons` omits `cache_state_uncontrolled` and retains `background_load_uncontrolled`. The comparison stays `inconclusive`. Pass `--compare-to PATH` (`0600` private `v1` or `trials-v1`/`trials-v2` report matching the run mode) to attach `comparison.baseline_diff` (`delta`, `pct_change`, multi-trial `range_overlap`, three-state `workload_matched` including `timeout_seconds`/`trial_seconds`, `workload_unknown_fields`, and `benchmark_baseline_workload_mismatch` / `benchmark_baseline_workload_unknown` when workload controls differ or required timing fields are missing).
+
+| Field in `metrics` | What it measures |
+| --- | --- |
+| `tpot_seconds` | Per-request seconds per output token after the first, using `(latency_seconds - generation_ttft_seconds) / (output_tokens - 1)` for requests with at least two output tokens and latency at least as long as generation TTFT. |
+| `itl_seconds` | Pooled arrival intervals between consecutive non-empty SSE content or reasoning deltas in a request. A chunk can contain multiple tokens. |
+| `input_tokens_per_second` | Distribution of `prompt_tokens / generation_ttft_seconds` for requests with a reported prompt count and positive generation TTFT. |
+| `overall_input_tokens_per_second` | Sum of prompt counts for successful measurement requests divided by measurement wall time. |
+| `prompt_tokens_per_request` | Distribution of prompt counts for successful measurement requests. |
+
+Metrics with no qualifying observations are `null`. If any successful measurement request lacks `usage.prompt_tokens`, both the overall input rate and the prompt-count distribution are `null`.
 
 ## 4. Multimodal, Tool-Calling, and Reasoning Probes
 
-`models smoke` stays a single-request text/embedding/rerank/decision check. When verifying multimodal (`image_url`), `tools` / `tool_choice`, or `completion_tokens_details.reasoning_tokens`, read the route snippet via `access show` and send one bounded `/v1/chat/completions` request using `inference_api_key_file` (never `GPUSTACK_API_KEY`).
+`models smoke` stays a single-request text/embedding/rerank/decision check. When a user needs an OpenAI-compatible SDK/client snippet for verifying multimodal (`image_url`), `tools` / `tool_choice`, or `completion_tokens_details.reasoning_tokens` externally, read the restricted-key snippet through `gpustackctl access show` (referencing `inference_api_key_file`, never `GPUSTACK_API_KEY`) without constructing or executing ad-hoc HTTP client calls from Agent/Skills workflows:
 
 ```bash
 gpustackctl access show demo --no-input --output json --jq '.data.snippets.openai'
 ```
 
-```python
-import json, os, urllib.request
-from pathlib import Path
+Checks outside `gpustackctl` (`image_url` multimodal routing, `tools` / `tool_choice`, `completion_tokens_details.reasoning_tokens`, long-context `needle`, stateful `trajectory`, concurrent `canary`, Top-K `kl-spot`, and `vision`) remain `not_run` unless supported by `gpustackctl` or verified separately under explicit user authorization; agents must not bypass `gpustackctl` with direct HTTP requests. [probe_agent_route.py](../scripts/probe_agent_route.py) provides strictly offline stdlib-only payload generation and result analysis (`generate-needle`, `generate-vision-image`, `compare-logprobs`, `evaluate-vision`, `--self-test`; `--api-key` / `--api-key-value` and remote `/v1` flags exit `2` with `remote_execution_disabled`; `--output-file` writes `0600` non-overwriting JSON):
 
-key = Path(os.environ["GPUSTACK_INFERENCE_API_KEY_FILE"]).read_text().strip()
-body = {
-    "model": "demo",
-    "max_tokens": 64,
-    "messages": [{"role": "user", "content": [
-        {"type": "text", "text": "Read this pixel and call echo if needed."},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}},
-    ]}],
-    "tools": [{"type": "function", "function": {"name": "echo", "parameters": {"type": "object", "properties": {"v": {"type": "string"}}}}}],
-    "tool_choice": "auto",
-}
-req = urllib.request.Request(
-    f"{os.environ['INFERENCE_BASE_URL'].rstrip('/')}/chat/completions",
-    data=json.dumps(body).encode(),
-    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req, timeout=30) as resp:
-    out = json.loads(resp.read())
-print(out["choices"][0]["finish_reason"], out.get("usage", {}).get("completion_tokens_details"))
+- `generate-needle`: generates an offline synthetic long-context prompt (`--context-tokens`) with an embedded JSON needle.
+- `generate-vision-image`: generates a `64x64` solid-color RGB PNG payload offline.
+- `compare-logprobs`: computes offline Top-K logprob KL divergence (`± SE`), `top1_agreement`, and `delta_nll` from saved baseline/candidate JSON records (`passed=null`, `quality_judgement="not_evaluated"` so thresholds stay outside hardcoded heuristics).
+- `evaluate-vision`: validates a single expected color word after stripping clean `<think>...</think>` blocks.
+
+```bash
+python3 ../scripts/probe_agent_route.py --self-test
 ```
 
 ## 5. Handling 409 Conflict on models restart

@@ -60,7 +60,7 @@ def test_markdown_links_and_public_privacy():
 
 
 def test_required_oss_agents_and_skill_verification(monkeypatch):
-    req = "LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md CONTEXT.md AGENTS.md pyproject.toml constraints/mvp.txt scripts/verify_skills.py scripts/verify_wheel_install.py docs/agents/domain.md docs/agents/issue-tracker.md docs/agents/triage-labels.md docs/adr/0013-agent-led-tuning-and-cli-primitives.md skills/gpustack-model-ops/references/tuning.md skills/gpustack-model-ops/references/tuning-clues.md"
+    req = "LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md CONTEXT.md AGENTS.md pyproject.toml constraints/mvp.txt scripts/verify_skills.py scripts/verify_wheel_install.py docs/agents/domain.md docs/agents/issue-tracker.md docs/agents/triage-labels.md docs/adr/0013-agent-led-tuning-and-cli-primitives.md skills/gpustack-model-ops/references/tuning.md skills/gpustack-model-ops/references/tuning-clues.md skills/gpustack-model-ops/scripts/probe_agent_route.py"
     for rel in req.split():
         assert (ROOT / rel).is_file(), rel
 
@@ -227,6 +227,50 @@ def test_cli_bounds_and_surface_sync_in_docs():
     ml_md = (
         ROOT / "skills/gpustack-model-ops/references/models-and-logs.md"
     ).read_text(encoding="utf-8")
+    guide = (ROOT / "docs/guides/model-ops-guide.md").read_text(encoding="utf-8")
+    args = ["models", "benchmark", "demo", "-f", "prompts.txt"]
+    assert parser.parse_args(args).cache_buster is False
+    assert parser.parse_args([*args, "--cache-buster"]).cache_buster is True
+    benchmark_cmd = next(c for c in cmds if c["command"] == "models benchmark")
+    properties = benchmark_cmd["arguments_schema"]["properties"]
+    policies = ("uncontrolled", "bust_prefix")
+    assert properties["cache_policy"]["enum"] == list(policies)
+    assert properties["cache_buster"]["type"] == "boolean"
+    assert properties["compare_to"]["type"] == "string"
+    assert (
+        parser.parse_args([*args, "--compare-to", "baseline.json"]).compare_to
+        == "baseline.json"
+    )
+    for policy in policies:
+        assert (
+            parser.parse_args([*args, "--cache-policy", policy]).cache_policy == policy
+        )
+    for name, doc in (
+        ("spec", spec),
+        ("contract", cmd_c),
+        ("tuning", tun_md),
+        ("models-and-logs", ml_md),
+        ("guide", guide),
+    ):
+        for term in (
+            "--cache-buster",
+            "--cache-policy",
+            *policies,
+            "--compare-to",
+            "baseline_diff",
+            "benchmark_baseline_workload_mismatch",
+            "benchmark_baseline_workload_unknown",
+            "workload_unknown_fields",
+            "tpot_seconds",
+            "itl_seconds",
+            "input_tokens_per_second",
+            "overall_input_tokens_per_second",
+            "prompt_tokens_per_request",
+        ):
+            assert re.search(rf"(?<![\w-]){re.escape(term)}(?![\w-])", doc), (
+                name,
+                term,
+            )
     skill_md = (ROOT / "skills/gpustack-model-ops/SKILL.md").read_text(encoding="utf-8")
     for doc in (spec, cmd_c, tun_md):
         for tok in (
@@ -400,3 +444,89 @@ def test_tuning_clues_skill_and_companion_docs():
             "tuning-clues.md",
         ):
             assert tok in doc, (rel, tok)
+
+
+def test_probe_script_knobs_and_benchmark_sampling_doc_contracts():
+    skill_dir = ROOT / "skills/gpustack-model-ops"
+    probe_path = (skill_dir / "scripts/probe_agent_route.py").resolve()
+    assert probe_path.is_file(), probe_path
+
+    rep = verify_skills.verify_skill(skill_dir)
+    assert rep["max_hop_depth"] == 1
+    assert rep["entry_characters"] <= 6000
+
+    link_sources = (
+        (skill_dir / "SKILL.md", "scripts/probe_agent_route.py"),
+        (skill_dir / "references/tuning.md", "../scripts/probe_agent_route.py"),
+        (
+            skill_dir / "references/models-and-logs.md",
+            "../scripts/probe_agent_route.py",
+        ),
+        (
+            ROOT / "docs/guides/model-ops-guide.md",
+            "../../skills/gpustack-model-ops/scripts/probe_agent_route.py",
+        ),
+    )
+    texts: dict[Path, str] = {}
+    for doc_path, expected_target in link_sources:
+        txt = doc_path.read_text(encoding="utf-8")
+        texts[doc_path] = txt
+        no_code = re.sub(r"```.*?```", "", txt, flags=re.DOTALL)
+        targets = [m.group(1).split("#", 1)[0] for m in _LINK_RE.finditer(no_code)]
+        assert expected_target in targets, (doc_path, expected_target)
+        assert (doc_path.parent / expected_target).resolve() == probe_path
+
+    clues = (skill_dir / "references/tuning-clues.md").read_text(encoding="utf-8")
+    for knob in (
+        "--language-model-only",
+        "--skip-mm-profiling",
+        "--engram-config",
+        "--ple-io",
+        "indexer_kv_dtype",
+        "index_share_for_mtp_iteration",
+        "--reasoning-parser",
+        "--tool-call-parser",
+        "preserve_thinking",
+    ):
+        assert knob in clues, knob
+
+    skill_md = texts[skill_dir / "SKILL.md"]
+    tun_md = texts[skill_dir / "references/tuning.md"]
+    ml_md = texts[skill_dir / "references/models-and-logs.md"]
+    guide_md = texts[ROOT / "docs/guides/model-ops-guide.md"]
+    assert "not_run" in skill_md and "not_run" in tun_md
+    for doc_name, doc in (("tuning.md", tun_md), ("models-and-logs.md", ml_md)):
+        for tok in (
+            "generate-needle",
+            "compare-logprobs",
+            "evaluate-vision",
+            "not_run",
+        ):
+            assert tok in doc, (doc_name, tok)
+    for doc_name, doc in (
+        ("SKILL.md", skill_md),
+        ("tuning.md", tun_md),
+        ("models-and-logs.md", ml_md),
+        ("tuning-clues.md", clues),
+        ("model-ops-guide.md", guide_md),
+    ):
+        assert "probe_agent_route.py --base-url" not in doc, doc_name
+        assert "probe_agent_route.py --suites" not in doc, doc_name
+        assert "urllib.request" not in doc, doc_name
+        assert "urlopen" not in doc, doc_name
+
+    for opt_dest in ("temperature", "top_p", "seed", "extra_body_json"):
+        assert opt_dest in cli_help._OPTION_HELP, opt_dest
+
+    spec = (ROOT / "docs/specs/gpustack-cli-mvp-spec.md").read_text(encoding="utf-8")
+    cmd_c = (ROOT / "docs/contracts/cli-command-contract.md").read_text(
+        encoding="utf-8"
+    )
+    for doc_name, doc in (
+        ("cli_help._NT_RAW", cli_help._NT_RAW),
+        ("gpustack-cli-mvp-spec.md", spec),
+        ("cli-command-contract.md", cmd_c),
+        ("tuning.md", tun_md),
+    ):
+        for flag in ("--temperature", "--top-p", "--seed", "--extra-body-json"):
+            assert flag in doc, (doc_name, flag)

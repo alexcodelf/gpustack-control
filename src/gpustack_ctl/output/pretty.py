@@ -39,10 +39,10 @@ m cap_h :: ARGUMENT TYPE REQUIRED DEFAULT DESCRIPTION
 m ilo_h :: WORKER_ID WORKER PREVIOUS CONTAINERS SOURCE_ID KIND AVAILABLE
 m st_h :: ID NAME STATE PROVIDER WORKERS GPUS MODELS
 k ev_ak :: compatible=@cp reason=@rn cluster_id=@ci cluster_name=@cn spec_count compatible_count incompatible_count error_count phase request_outcome evaluation_requests remote_execution_unknown deployment_mutation inference_requests result_redacted context=@cx freshness=@fr
-k tr_ev :: route_name=@rn trial_id trial_success measurement_valid outcomes=@out metric_scope=@ms attribution attribution_reason inference_requests remote_consumption_unknown elapsed_seconds=@el reason result_file
+k tr_ev :: route_name=@rn cache_policy=@cp trial_id trial_success measurement_valid outcomes=@out metric_scope=@ms attribution attribution_reason inference_requests remote_consumption_unknown elapsed_seconds=@el reason result_file
 k tr_en :: backend configured_backend_version backend_version backend_version_source backend_build_identity server_version background_load
 k bm_rk :: route_name=@rn effective_model=@em status=run_status benchmark_success termination_reason
-k bm_sp :: ttft_seconds:seconds:3 generation_ttft_seconds:seconds:3 latency_seconds:seconds:3 request_output_tokens_per_second:tokens/second:2 output_tokens_per_request:tokens:2 ttft_ms:ms:2 tpot_ms:ms:2 e2e_latency_ms:ms:2 tokens_per_second:tokens/second:2
+k bm_sp :: ttft_seconds:seconds:3 generation_ttft_seconds:seconds:3 tpot_seconds:seconds:3 itl_seconds:seconds:3 latency_seconds:seconds:3 request_output_tokens_per_second:tokens/second:2 input_tokens_per_second:tokens/second:2 prompt_tokens_per_request:tokens:2 output_tokens_per_request:tokens:2 ttft_ms:ms:2 tpot_ms:ms:2 e2e_latency_ms:ms:2 tokens_per_second:tokens/second:2
 k cfg_p :: healthy=@h selected url organization_id api_key_configured sources=@s read_only=@ro inference_request_count=@i
 k cfg_t :: principal=@pr is_admin=@adm requested_organization_id organizations=@orgs
 k ver_e :: configuration=@configuration.status runtime=@runtime_configuration.status scope instances_verified=@cnt:runtime_configuration.instances instance_replacement unverified_runtime_fields
@@ -627,6 +627,62 @@ def print_pretty_evaluation(payload: dict, *, stream) -> None:
     _IS(s, "Warnings", payload.get("warnings"))
 
 
+def _fmt_diff_val(v, unit: str, *, signed: bool = False) -> str:
+    if not _n(v):
+        return "-"
+    fv, sg = float(v), ("+" if signed else "")
+    if unit == "seconds":
+        return f"{fv:{sg}.3f}s"
+    if unit == "tokens/second":
+        return f"{fv:{sg}.2f} tok/s"
+    if unit == "ratio":
+        return f"{fv * 100.0:{sg}.1f}pp" if signed else f"{fv:.1%}"
+    return f"{fv:{sg}.3f}"
+
+
+def _print_baseline_diff(s, bdiff: dict) -> None:
+    if not bdiff:
+        return
+    mm = _L(bdiff.get("workload_mismatches"))
+    unk = _L(bdiff.get("workload_unknown_fields"))
+    wm = bdiff.get("workload_matched")
+    kv_rows = [
+        ("mode", bdiff.get("mode")),
+        ("baseline_id", bdiff.get("baseline_id")),
+        ("baseline_file", bdiff.get("baseline_file")),
+        ("workload_matched", "unknown" if wm is None else wm),
+        ("workload_mismatches", (", ".join(_S(x) for x in mm) or None)),
+        ("workload_unknown_fields", (", ".join(_S(x) for x in unk) or None)),
+    ]
+    _KV(s, "Baseline comparison", kv_rows)
+    is_tr = bdiff.get("mode") == "trials"
+    trows = []
+    for mk, raw_m in _D(bdiff.get("metrics")).items():
+        md = _D(raw_m)
+        bv, cv = md.get("baseline"), md.get("candidate")
+        if not (_n(bv) or _n(cv)):
+            continue
+        u = str(md.get("unit") or "")
+        dv, pv = md.get("delta"), md.get("pct_change")
+        pct_s = f"{float(pv):+.1f}%" if _n(pv) else "-"
+        row = [
+            mk,
+            _fmt_diff_val(bv, u),
+            _fmt_diff_val(cv, u),
+            _fmt_diff_val(dv, u, signed=True),
+            pct_s,
+        ]
+        if is_tr:
+            ov = md.get("range_overlap")
+            row.append("yes" if ov is True else ("no" if ov is False else "-"))
+        trows.append(row)
+    if trows:
+        hdrs = "METRIC BASELINE CANDIDATE DELTA PCT_CHANGE" + (
+            " OVERLAP" if is_tr else ""
+        )
+        _tbl(s, hdrs, trows, "METRIC")
+
+
 def print_pretty_trials(payload: dict, *, stream) -> None:
     """Render repeated benchmark trial summaries and per-trial metrics."""
     s, d = stream, _D(payload.get("data"))
@@ -641,6 +697,7 @@ def print_pretty_trials(payload: dict, *, stream) -> None:
     el_s = f"{el:.2f}s" if _n(el) else el
     ext = {
         "rn": rn,
+        "cp": _D(d.get("workload")).get("cache_policy"),
         "out": ", ".join(ops) or None,
         "ms": ", ".join(msp) or None,
         "el": el_s,
@@ -653,6 +710,7 @@ def print_pretty_trials(payload: dict, *, stream) -> None:
             t.get("status") or _D(t.get("benchmark")).get("run_status") for t in trials
         )
         m_rows, ttfts, lats, tpss = [], [], [], []
+        tpots, itls, in_tpss = [], [], []
         for idx, t in enumerate(trials):
             ov, b = t.get("ordinal"), (_D(t.get("benchmark")) or t)
             lbl = f"#{ov + 1}" if type(ov) is int else f"#{idx + 1}"
@@ -669,6 +727,9 @@ def print_pretty_trials(payload: dict, *, stream) -> None:
                 (ttft.get("p50"), ttfts),
                 (lat.get("p50"), lats),
                 (tps, tpss),
+                (_D(met.get("tpot_seconds")).get("p50"), tpots),
+                (_D(met.get("itl_seconds")).get("p50"), itls),
+                (met.get("overall_input_tokens_per_second"), in_tpss),
             ):
                 if _n(val):
                     dst.append(float(val))
@@ -695,7 +756,10 @@ def print_pretty_trials(payload: dict, *, stream) -> None:
         _tbl(s, hdrs, m_rows, "TRIAL STATUS" if sh_st else "TRIAL", "Trial metrics:")
         for vals, k, fmt in (
             (ttfts, "mean_ttft_p50", "{:.3f}s"),
+            (tpots, "mean_tpot_p50", "{:.3f}s"),
+            (itls, "mean_itl_p50", "{:.3f}s"),
             (lats, "mean_latency_p50", "{:.3f}s"),
+            (in_tpss, "mean_input_tokens_per_second", "{:.2f} tokens/second"),
             (tpss, "mean_output_tokens_per_second", "{:.2f} tokens/second"),
         ):
             if vals:
@@ -704,8 +768,13 @@ def print_pretty_trials(payload: dict, *, stream) -> None:
         rr = comp.get("reasons")
         rs_s = _jn(rr) if isinstance(rr, list) else rr
         rows = [("status", comp.get("status")), ("reasons", rs_s)]
-        rows.extend((k, v) for k, v in comp.items() if k not in {"status", "reasons"})
+        rows.extend(
+            (k, v)
+            for k, v in comp.items()
+            if k not in {"status", "reasons", "baseline_diff"}
+        )
         _KV(s, "Comparison", rows)
+        _print_baseline_diff(s, _D(comp.get("baseline_diff")))
     _IS(s, "Errors", payload.get("errors"))
     _IS(s, "Warnings", payload.get("warnings"))
 
@@ -718,11 +787,17 @@ def print_pretty_benchmark(payload: dict, *, stream) -> None:
     eff = rd.get("effective_model_name")
     _W(s, payload.get("summary") or "Benchmark report")
     rk = _pick(d, "bm_rk", {"rn": rn, "em": eff if eff != rn else None})
+    rk.append(("cache_policy", _D(d.get("load")).get("cache_policy")))
     rk += list(_D(d.get("counts")).items())
     rk += _pick(d, "result_file remote_consumption_unknown")
     _KV(s, "Run result", rk)
     sps = _K["bm_sp"]
-    rt_ks = ("overall_output_tokens_per_second", "success_rate", "truncation_rate")
+    rt_ks = (
+        "overall_output_tokens_per_second",
+        "overall_input_tokens_per_second",
+        "success_rate",
+        "truncation_rate",
+    )
     mks = {x.split(":")[0] for x in sps.split()} | set(rt_ks)
     if metrics := _D(d.get("metrics")) or {k: d[k] for k in mks if k in d}:
         mrows, sc = [], []
@@ -738,7 +813,9 @@ def print_pretty_benchmark(payload: dict, *, stream) -> None:
             elif _n(obj):
                 sc.append((mk, f"{float(obj):.2f} {du}"))
         for k, fmt in zip(
-            rt_ks, ("{:.2f} tokens/second", "{:.1%}", "{:.1%}"), strict=True
+            rt_ks,
+            ("{:.2f} tokens/second", "{:.2f} tokens/second", "{:.1%}", "{:.1%}"),
+            strict=True,
         ):
             if _n(r := metrics.get(k)):
                 sc.append((k, fmt.format(r)))
@@ -748,6 +825,7 @@ def print_pretty_benchmark(payload: dict, *, stream) -> None:
                 _tbl(s, "METRIC P50 P90 P99 UNIT", mrows, "METRIC")
             for k, v in sc:
                 _W(s, f"- {k}: {v}")
+    _print_baseline_diff(s, _D(_D(d.get("comparison")).get("baseline_diff")))
     _IS(s, "Errors", payload.get("errors"))
     _IS(s, "Warnings", payload.get("warnings"))
 

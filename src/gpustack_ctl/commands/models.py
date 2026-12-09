@@ -24,7 +24,7 @@ _MOD_G = "WaitProgress download_model_logs follow_model_logs get_model_logs get_
 for _gn in _MOD_G.split():
     globals().setdefault(_gn, None)
 
-_T1 = "+ benchmark ;; Run a bounded client-side /v1/chat/completions benchmark against a ready route. ;; handle_benchmark ;; usage=%(prog)s [ROUTE | --route ROUTE] -f PATH [OPTIONS] ;; desc=Run a bounded client-side /v1/chat/completions load test against a ready model route. || @route 0 || @grp Workload and limits ;; Route-only measurement needs no runtime evidence; it does not attribute performance to a configuration change. || --prompts-file -f ;; req=1 ;; Text file with benchmark prompts (one per line), or '-' for stdin. || --iterations ;; t=int def=1 || --concurrency ;; t=int def=1 || --warmup ;; t=int def=0 || --max-tokens ;; t=int def=32 ;; Positive output-token limit per request; no fixed CLI ceiling. || --timeout ;; t=float def=30.0 || --max-response-bytes ;; t=pint ;; Per-response byte budget, also applied to each SSE line; omission keeps the default limits. || --max-duration ;; t=float def=300.0 || @out --result-file ;; --output-file ;; result_file ;; Save private benchmark result evidence without overwriting. || @grp Runtime-attributed trials ;; Requires --snapshot-file, --runtime-plan-file/--plan-file with its receipt, or --runtime-receipt-file/--receipt-file. || @mx || --snapshot-file ;; ;; Complete baseline snapshot for runtime-attributed trials. || --runtime-plan-file --plan-file ;; dest=runtime_plan_file ;; Applied candidate/restore plan for runtime-attributed trials. || --runtime-receipt-file --receipt-file ;; dest=runtime_receipt_file ;; Successful apply receipt with a source plan reference; replaces the runtime plan/receipt pair and supplies an omitted route. || @mx0 || --apply-result-file || --rollout-file || --allow-sample-failures ;; act=bool ;; Use trials-v2: retain complete failed measurements separately from business objectives; requires runtime evidence. || --trials ;; t=int def=1 ;; Runtime-attributed measurement requires an explicit count from 2 to 10; route-only measurement uses 1. || --trial-seconds ;; t=float def=30.0 || --cache-policy ;; ch=uncontrolled def=uncontrolled || @grp Workload and limits || --require-success ;; act=bool ;; Return nonzero unless every measurement and warmup request succeeds. Aborted or all-failed runs always return nonzero. || @grp Inference key || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0 || @end || @prog"
+_T1 = "+ benchmark ;; Run a bounded client-side /v1/chat/completions benchmark against a ready route. ;; handle_benchmark ;; usage=%(prog)s [ROUTE | --route ROUTE] -f PATH [OPTIONS] ;; desc=Run a bounded client-side /v1/chat/completions load test against a ready model route. || @route 0 || @grp Workload and limits ;; Route-only measurement needs no runtime evidence; it does not attribute performance to a configuration change. || --prompts-file -f ;; req=1 ;; Text file with benchmark prompts (one per line), or '-' for stdin. || --iterations ;; t=int def=1 || --concurrency ;; t=int def=1 || --warmup ;; t=int def=0 || --max-tokens ;; t=int def=32 ;; Positive output-token limit per request; no fixed CLI ceiling. || --temperature ;; t=float || --top-p ;; t=float || --seed ;; t=int || --extra-body-json || --cache-policy ;; ch=uncontrolled,bust_prefix || --cache-buster ;; act=bool || --timeout ;; t=float def=30.0 || --max-response-bytes ;; t=pint ;; Per-response byte budget, also applied to each SSE line; omission keeps the default limits. || --max-duration ;; t=float def=300.0 || @out --result-file ;; --output-file ;; result_file ;; Save private benchmark result evidence without overwriting. || --compare-to || @grp Runtime-attributed trials ;; Requires --snapshot-file, --runtime-plan-file/--plan-file with its receipt, or --runtime-receipt-file/--receipt-file. || @mx || --snapshot-file ;; ;; Complete baseline snapshot for runtime-attributed trials. || --runtime-plan-file --plan-file ;; dest=runtime_plan_file ;; Applied candidate/restore plan for runtime-attributed trials. || --runtime-receipt-file --receipt-file ;; dest=runtime_receipt_file ;; Successful apply receipt with a source plan reference; replaces the runtime plan/receipt pair and supplies an omitted route. || @mx0 || --apply-result-file || --rollout-file || --allow-sample-failures ;; act=bool ;; Use trials-v2: retain complete failed measurements separately from business objectives; requires runtime evidence. || --trials ;; t=int def=1 ;; Runtime-attributed measurement requires an explicit count from 2 to 10; route-only measurement uses 1. || --trial-seconds ;; t=float def=30.0 || @grp Workload and limits || --require-success ;; act=bool ;; Return nonzero unless every measurement and warmup request succeeds. Aborted or all-failed runs always return nonzero. || @grp Inference key || @mx || --api-key-stdin ;; act=bool || --api-key-file || @mx0 || @end || @prog"
 _T2 = "+ catalog ;; List Server catalog model sets or specs for one model set. ;; handle_catalog ;; desc=List Server catalog model sets from /v2/model-sets or specs for one --id from /v2/model-sets/{id}/specs. Read-only GET query; no deployment is created. || --search ;; ;; Server search filter over catalog model sets. || --categories ;; act=app ;; Filter catalog model sets by category; repeatable. || --id ;; dest=model_set_id t=pid ;; Exact catalog model-set ID to read specs for; cannot combine with --search or --categories. || --cluster-id ;; t=pid ;; Filter model-set specs compatible with this positive cluster ID; requires --id. || @rt || + delete ;; Delete a model deployment. ;; handle_delete || @msel|@yes|@dry || + draft-models ;; List catalog draft models for speculative decoding. ;; handle_draft_models ;; desc=List catalog draft models from /v2/draft-models for speculative decoding. Read-only GET query. || --search ;; ;; Server search filter over draft model names. || --algorithm ;; ;; Exact speculative decoding algorithm filter (for example eagle3 or mtp). || @rt || + file-get ;; Inspect one GPUStack model-file record by ID. ;; handle_file_get || @rid|@rt || + file-reset ;; Reset a failed or stalled model-file download. ;; handle_file_reset ;; desc=Reset a failed or stalled model-file download after checking that the file is not already ready. || @rid|@yes|@dry"
 _T3 = "+ files ;; List GPUStack model-file records for local_path selection. ;; handle_files || --ready-only ;; act=bool ;; Show only files reported ready by GPUStack. || --search ;; ;; Server-side search filter over model-file records. || --worker-id ;; t=pid ;; Server-side filter for files recorded on one Worker. || --limit ;; t=int ;; Maximum number of model-file records to return in list output (default: 200). || --sort-by ;; ;; Comma-separated sort fields with optional leading '-' (e.g. source, -created_at). || @watch|@rt || + inspect ;; Read optional source metadata, not deployment compatibility. ;; handle_inspect ;; req=inspect_requires_settings || @mx! || --candidate-id || --local-path || @mx0 || --include-source-response ;; act=bool ;; Include the complete redacted Hugging Face or ModelScope response. || --probe-remote ;; act=bool ;; Read /v2/model-files to check server and Worker path evidence. || @rt || + list ;; List deployed models. ;; handle_list || --search || --state ;; ch=ready,not_ready,stopped ;; Filter by model readiness: ready, not_ready, or stopped. || --cluster-id ;; t=int || --backend || --categories ;; act=app ;; Filter by model category; repeatable. || --limit ;; t=int || --sort-by || @watch|@rt || + logs ;; Fetch model instance logs. ;; handle_logs || @msel || --instance-id ;; t=int || --worker-id ;; t=int || --container || --source ;; ;; Exact log source ID from log-options for distributed or multi-component logs. || @out --download-to ;; --output-file --save-to ;; download_to ;; Save the full current log stream or archive (.log or .zip) to a new private file. || --tail ;; t=int ;; Lines from the end of the log (defaults to 200 without --offset); -1 reads the whole log. || --offset ;; t=int || --limit ;; t=int ;; Maximum lines to return with --offset (1..10000, default 1000). || --previous ;; act=bool || --grep ;; ;; Keep only lines matching this regular expression. Filtering runs on the fetched sample and sends no extra request. || --grep-context ;; t=int def=0 ;; Include N lines before and after each match; requires --grep. || --follow -f ;; act=bool ;; Follow one fixed instance; emits NDJSON under --output json/jsonl or text under --pretty. || @rt"
 _T4 = "+ my-models ;; List model routes accessible to the current caller or inspect one by ID. ;; handle_my_models ;; desc=List accessible model routes from /v2/my-models or read one route from /v2/my-models/{id}. Read-only GET query. || --state ;; ch=ready,not_ready,stopped ;; Filter accessible routes by readiness: ready, not_ready, or stopped. || --search ;; ;; Server search filter over accessible route names. || --categories ;; act=app ;; Filter accessible routes by category; repeatable. || --id ;; dest=route_id t=pid ;; Exact accessible route ID; cannot combine with --state, --search, --categories, --sort-by, or --watch. || --sort-by ;; ;; Comma-separated sort fields with optional leading '-' (e.g. name, -created_at). || @watch|@rt || + pd-modes ;; List PD disaggregation recipes or resolve a recipe for a deployment. ;; handle_pd_modes ;; desc=List built-in PD disaggregation recipes from /v2/pd-modes or resolve eligibility with --resolve via /v2/pd-modes/resolve. Read-only GET query. || --search ;; ;; Server search filter over built-in PD modes; cannot combine with --resolve. || --resolve ;; act=bool || --cluster-id ;; t=pid ;; Exact positive cluster ID for accelerator discovery; requires --resolve. || --backend ;; ;; Inference backend name (for example vllm or sglang); requires --resolve. || --vendor ;; ;; Explicit accelerator vendor filter (for example nvidia or ascend); requires --resolve. || @rt || + resolve ;; Resolve read-only model candidates. ;; handle_resolve ;; req=_resolve_req || query || --sources ;; ;; Comma-separated sources to inspect. Supported values: catalog,huggingface,modelscope. || @rt || + restart ;; Restart a model and verify its replacement readiness. ;; handle_restart ;; desc=Use the native Server restart when its POST is declared by OpenAPI. Submit once and verify that old instances were replaced and the route is ready; role groups also require matching generation digests. A response reporting no instances is a no-op, not a restart. Older Server schemas retain the replica workflow for ordinary models only. No fallback follows a sent write. || @msel|@yes|@dry || --wait-timeout --timeout ;; dest=wait_timeout t=float def=600.0 ;; Bounded readiness observation after submission; timeout does not undo restart. || --wait-interval ;; t=float def=5.0 ;; Polling interval while waiting. || @prog || @out --result-file ;; --output-file ;; result_file ;; Save a private restart receipt; never overwrite."
@@ -118,6 +118,26 @@ def validate_snapshot_create_arguments(a: Namespace) -> None:
         _h.fail("A", "Specify ROUTE, --route, or --model-id.")
 
 
+def _bm_sampling_controls(a: Namespace) -> dict[str, Any]:
+    bm = _h.imp("inference.benchmark")
+    return bm.validate_sampling_controls(
+        **_h.pick(a, "temperature top_p seed extra_body_json")
+    )
+
+
+def _bm_cache_policy(a: Namespace) -> str:
+    return _h.imp("inference.benchmark").resolve_cache_policy(
+        cache_policy=a.cache_policy, cache_buster=a.cache_buster
+    )
+
+
+def _bm_compare_to(a: Namespace, *, expect_trials: bool) -> None:
+    if a.compare_to is not None:
+        _h.imp("inference.benchmark").load_baseline_report(
+            a.compare_to, expect_trials=expect_trials
+        )
+
+
 def validate_benchmark_arguments(a: Namespace) -> None:
     if a.prompts_file == "-" and a.api_key_stdin:
         m = "Cannot read both --prompts-file '-' and --api-key-stdin from standard input."
@@ -133,6 +153,9 @@ def validate_benchmark_arguments(a: Namespace) -> None:
             spec, _, msg = entry.partition("::")
             k, _, rsn = spec.partition(":")
             _h.fail(k, msg, rsn or None)
+    _bm_sampling_controls(a)
+    _bm_cache_policy(a)
+    _bm_compare_to(a, expect_trials=bool(ev))
 
 
 def _bm_phase(msg: str) -> str:
@@ -360,6 +383,8 @@ def _bm_err(msg: str, res: Any, w: Any, cd: str, ec: ExitCode, det: dict) -> NoR
 
 
 def _run_benchmark_command(a: Namespace, ctx: Any) -> dict:
+    sc = _bm_sampling_controls(a)
+    cp = _bm_cache_policy(a)
     has_ev = bool(a.snapshot_file or a.runtime_plan_file or a.runtime_receipt_file)
     url = _h.url_of(ctx)
     if has_ev:
@@ -383,7 +408,7 @@ def _run_benchmark_command(a: Namespace, ctx: Any) -> dict:
             rname = ident.get("effective_name") or ident.get("route_name")
             if not isinstance(rname, str) or not rname:
                 _h.fail("V", "Runtime evidence is missing its route name.")
-        xfs = "rollout_file trials trial_seconds cache_policy allow_sample_failures"
+        xfs = "rollout_file trials trial_seconds allow_sample_failures"
         xkw = _h.pick(a, xfs) | {"snapshot": snap, "plan": plan}
         xkw |= {"receipt": rcpt, "route_name": rname}
     else:
@@ -394,7 +419,10 @@ def _run_benchmark_command(a: Namespace, ctx: Any) -> dict:
     with _wp(a, ctx, "benchmark") as prog:
         fs = "iterations concurrency warmup max_tokens max_response_bytes timeout:timeout_seconds max_duration:max_duration_seconds"
         kw = _h.pick(a, fs) | {"management_base_url": url, "api_key": key}
-        kw |= {"prompts": prompts, "dataset_digest": dig}
+        kw |= {"prompts": prompts, "dataset_digest": dig, "cache_policy": cp}
+        kw |= _h.pick(a, "temperature top_p seed compare_to", nn=True)
+        if sc["extra_body"] is not None:
+            kw["extra_body"] = sc["extra_body"]
         cb_kw: dict[str, Any] = {}
         with suppress(TypeError, ValueError):
             if "on_progress" in inspect.signature(fn).parameters:

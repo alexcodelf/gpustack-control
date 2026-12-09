@@ -671,3 +671,210 @@ def test_wait_timeout_pretty_and_readiness_diagnostics() -> None:
     assert "HF token missing" in diag2["previous_logs"]["text"]
     assert diag2["analysis"]["probable_causes"][0]["code"] == "model_source_auth_failed"
     assert "worker" not in diag2
+
+
+def test_pretty_benchmark_cache_and_token_metrics():
+    data = {
+        "load": {"cache_policy": "bust_prefix"},
+        "metrics": {
+            "tpot_seconds": {"p50": 0.012},
+            "itl_seconds": {"p50": 0.015},
+            "input_tokens_per_second": {"p50": 23.5},
+            "prompt_tokens_per_request": {"p50": 10},
+            "overall_input_tokens_per_second": 42.5,
+        },
+    }
+    stream = StringIO()
+    pretty.print_pretty_benchmark({"data": data}, stream=stream)
+    lines = [" ".join(line.split()) for line in stream.getvalue().splitlines()]
+    assert "- cache_policy: bust_prefix" in lines
+    assert "tpot_seconds 0.012 - - seconds" in lines
+    assert "itl_seconds 0.015 - - seconds" in lines
+    assert "input_tokens_per_second 23.50 - - tokens/second" in lines
+    assert "prompt_tokens_per_request 10.00 - - tokens" in lines
+    assert "- overall_input_tokens_per_second: 42.50 tokens/second" in lines
+
+
+def test_pretty_trials_cache_and_token_metrics():
+    trials = [
+        {
+            "status": "ok",
+            "benchmark": {
+                "metrics": {
+                    "tpot_seconds": {"p50": value},
+                    "itl_seconds": {"p50": value / 2},
+                    "overall_input_tokens_per_second": value * 100,
+                }
+            },
+        }
+        for value in (0.2, 0.4)
+    ]
+    trials.append({"status": "ok", "benchmark": {"metrics": {}}})
+    stream = StringIO()
+    pretty.print_pretty_trials(
+        {"data": {"workload": {"cache_policy": "bust_prefix"}, "trials": trials}},
+        stream=stream,
+    )
+    lines = [" ".join(line.split()) for line in stream.getvalue().splitlines()]
+    assert (
+        "TRIAL STATUS SUCCEEDED TTFT_P50 LATENCY_P50 LATENCY_P99 OUTPUT_TOK_S SUCCESS_RATE"
+        in lines
+    )
+    assert "- cache_policy: bust_prefix" in lines
+    assert "- mean_tpot_p50: 0.300s" in lines
+    assert "- mean_itl_p50: 0.150s" in lines
+    assert "- mean_input_tokens_per_second: 30.00 tokens/second" in lines
+
+
+@pytest.mark.parametrize(
+    ("renderer", "fixture"),
+    [
+        (pretty.print_pretty_benchmark, "models benchmark"),
+        (pretty.print_pretty_trials, "models benchmark::trials"),
+    ],
+)
+def test_pretty_benchmark_omits_missing_cache_and_token_metrics(renderer, fixture):
+    stream = StringIO()
+    renderer({"data": _PRETTY_CASES[fixture]}, stream=stream)
+    output = stream.getvalue()
+    for name in (
+        "cache_policy",
+        "mean_tpot_p50",
+        "mean_itl_p50",
+        "input_tokens_per_second",
+        "Baseline comparison:",
+    ):
+        assert name not in output
+
+
+def test_pretty_benchmark_and_trials_baseline_diff():
+    single_data = {
+        "route_name": "demo",
+        "counts": {"planned": 2, "succeeded": 2},
+        "metrics": {"ttft_seconds": {"p50": 0.150, "unit": "seconds"}},
+        "comparison": {
+            "comparable": False,
+            "reason": "baseline_workload_mismatch",
+            "baseline_diff": {
+                "mode": "single_run",
+                "baseline_id": "bm-base-1",
+                "baseline_file": "/tmp/base.json",
+                "workload_matched": False,
+                "workload_mismatches": ["max_tokens", "cache_policy"],
+                "metrics": {
+                    "ttft_seconds": {
+                        "unit": "seconds",
+                        "baseline": 0.200,
+                        "candidate": 0.150,
+                        "delta": -0.050,
+                        "pct_change": -25.0,
+                    },
+                    "overall_output_tokens_per_second": {
+                        "unit": "tokens/second",
+                        "baseline": 40.0,
+                        "candidate": 50.0,
+                        "delta": 10.0,
+                        "pct_change": 25.0,
+                    },
+                    "truncation_rate": {
+                        "unit": "ratio",
+                        "baseline": 0.0,
+                        "candidate": 0.0,
+                        "delta": 0.0,
+                        "pct_change": None,
+                    },
+                },
+            },
+        },
+    }
+    s_single = StringIO()
+    pretty.print_pretty_benchmark({"data": single_data}, stream=s_single)
+    out_single = "\n".join(
+        " ".join(ln.split()) for ln in s_single.getvalue().splitlines()
+    )
+    assert "Baseline comparison:" in out_single
+    assert "- mode: single_run" in out_single
+    assert "- workload_matched: false" in out_single
+    assert "- workload_mismatches: max_tokens, cache_policy" in out_single
+    assert "METRIC BASELINE CANDIDATE DELTA PCT_CHANGE" in out_single
+    assert "ttft_seconds 0.200s 0.150s -0.050s -25.0%" in out_single
+    assert (
+        "overall_output_tokens_per_second 40.00 tok/s 50.00 tok/s +10.00 tok/s +25.0%"
+        in out_single
+    )
+    assert "truncation_rate 0.0% 0.0% +0.0pp -" in out_single
+
+    trials_data = {
+        "result_version": "trials-v1",
+        "route_name": "demo",
+        "trial_success": True,
+        "trials": [
+            {
+                "ordinal": 0,
+                "status": "ok",
+                "counts": {"planned": 1, "succeeded": 1},
+                "metrics": {
+                    "ttft_seconds": {"p50": 0.120},
+                    "latency_seconds": {"p50": 0.400, "p99": 0.600},
+                    "overall_output_tokens_per_second": 52.0,
+                    "success_rate": 1.0,
+                },
+            }
+        ],
+        "comparison": {
+            "status": "inconclusive",
+            "reasons": ["background_load_uncontrolled"],
+            "baseline_diff": {
+                "mode": "trials",
+                "baseline_id": "tr-base-1",
+                "baseline_file": "/tmp/base-trials.json",
+                "workload_matched": True,
+                "workload_mismatches": [],
+                "metrics": {
+                    "ttft_seconds": {
+                        "unit": "seconds",
+                        "baseline": 0.200,
+                        "candidate": 0.120,
+                        "delta": -0.080,
+                        "pct_change": -40.0,
+                        "range_overlap": False,
+                    },
+                    "overall_output_tokens_per_second": {
+                        "unit": "tokens/second",
+                        "baseline": 48.0,
+                        "candidate": 52.0,
+                        "delta": 4.0,
+                        "pct_change": 8.333,
+                        "range_overlap": True,
+                    },
+                },
+            },
+        },
+    }
+    s_trials = StringIO()
+    pretty.print_pretty_trials({"data": trials_data}, stream=s_trials)
+    out_trials = "\n".join(
+        " ".join(ln.split()) for ln in s_trials.getvalue().splitlines()
+    )
+    assert "- baseline_diff:" not in out_trials
+    assert "Baseline comparison:" in out_trials
+    assert "METRIC BASELINE CANDIDATE DELTA PCT_CHANGE OVERLAP" in out_trials
+    assert "ttft_seconds 0.200s 0.120s -0.080s -40.0% no" in out_trials
+    assert (
+        "overall_output_tokens_per_second 48.00 tok/s 52.00 tok/s +4.00 tok/s +8.3% yes"
+        in out_trials
+    )
+
+    unk_data = json.loads(json.dumps(single_data))
+    unk_data["comparison"]["comparable"] = None
+    unk_data["comparison"]["reason"] = "baseline_workload_unknown"
+    unk_data["comparison"]["baseline_diff"]["workload_matched"] = None
+    unk_data["comparison"]["baseline_diff"]["workload_mismatches"] = []
+    unk_data["comparison"]["baseline_diff"]["workload_unknown_fields"] = [
+        "timeout_seconds"
+    ]
+    s_unk = StringIO()
+    pretty.print_pretty_benchmark({"data": unk_data}, stream=s_unk)
+    out_unk = "\n".join(" ".join(ln.split()) for ln in s_unk.getvalue().splitlines())
+    assert "- workload_matched: unknown" in out_unk
+    assert "- workload_unknown_fields: timeout_seconds" in out_unk

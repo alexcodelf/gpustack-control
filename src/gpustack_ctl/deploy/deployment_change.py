@@ -97,7 +97,18 @@ def assess_change_effect(before, after):
             cat = "engine_activation"
     be = after.get("backend") if a_ok else None
     sc = inventory.runtime_verification_scope(be) if isinstance(be, str) else None
-    no_r = cat not in {"no_op", "provenance_only"}
+    br = before.get("replicas") if b_ok else None
+    ar = after.get("replicas") if a_ok else None
+    cold_start = (
+        cat in {"replica_reconciliation", "engine_activation"}
+        and not before.get("roles")
+        and not after.get("roles")
+        and type(br) is int
+        and br == 0
+        and type(ar) is int
+        and ar > 0
+    )
+    no_r = cat not in {"no_op", "provenance_only"} and not cold_start
     return _p(11, 1, cat, sorted(chg), no_r, True, sc)
 
 

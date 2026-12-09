@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -786,3 +787,1574 @@ def test_multi_backend_benchmark_trials_and_generation_attribution(
         max_duration_seconds=30.0,
     )
     assert err_bv.details["reason"] == "runtime_configuration_mismatched"
+
+
+def test_benchmark_deterministic_sampling_and_extra_body_propagation(
+    tmp_path: Path,
+) -> None:
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt A\nPrompt B\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+
+    def _capture_svc() -> tuple[_f.FakeGPUStackService, list[dict[str, Any]]]:
+        sv = _svc()
+        seen: list[dict[str, Any]] = []
+        orig = sv.status_overrides[("POST", "/v1/chat/completions")]
+
+        def _cap(req: httpx.Request) -> httpx.Response:
+            seen.append(json.loads(req.content or b"{}"))
+            return orig(req)
+
+        sv.status_overrides[("POST", "/v1/chat/completions")] = _cap
+        return sv, seen
+
+    # 1. Backward compatibility when all 4 new controls are omitted
+    s_def, seen_def = _capture_svc()
+    sp_def = tmp_path / "snap-def.json"
+    snap_def = cs.create_snapshot(
+        s_def.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s_def.base_url,
+        organization_id=None,
+        path=sp_def,
+    )[0]["snapshot"]
+    r_def, _ = bm.run_benchmark(
+        s_def.client,
+        route_name="demo",
+        management_base_url=s_def.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+    )
+    assert len(seen_def) == 2
+    for req_pl in seen_def:
+        assert req_pl["temperature"] == 0 and type(req_pl["temperature"]) is int
+        assert "top_p" not in req_pl and "seed" not in req_pl
+    assert r_def["load"]["temperature"] == 0
+    assert type(r_def["load"]["temperature"]) is int
+    for k in ("top_p", "seed", "extra_body"):
+        assert k not in r_def["load"]
+
+    seen_def.clear()
+    tr_def, _ = bm.run_trials(
+        s_def.client,
+        snapshot=snap_def,
+        route_name="demo",
+        management_base_url=s_def.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+    )
+    assert tr_def["workload"]["temperature"] == 0
+    assert type(tr_def["workload"]["temperature"]) is int
+    for k in ("top_p", "seed", "extra_body"):
+        assert k not in tr_def["workload"]
+    assert bm.complete_trial_evidence(tr_def) is True
+
+    # 2. Active sampling + extra_body propagation in Python API (including warmup)
+    s_api, seen_api = _capture_svc()
+    eb = {
+        "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": True},
+        "top_k": 20,
+        "reference_url": "https://example.com/docs",
+    }
+    r_api, _ = bm.run_benchmark(
+        s_api.client,
+        route_name="demo",
+        management_base_url=s_api.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=2,
+        concurrency=2,
+        warmup=1,
+        max_tokens=16,
+        temperature=0.6,
+        top_p=0.95,
+        seed=42,
+        extra_body=eb,
+    )
+    assert len(seen_api) == 5
+    for req_pl in seen_api:
+        assert req_pl["temperature"] == 0.6
+        assert req_pl["top_p"] == 0.95
+        assert req_pl["seed"] == 42
+        assert req_pl["chat_template_kwargs"] == {
+            "enable_thinking": False,
+            "preserve_thinking": True,
+        }
+        assert req_pl["top_k"] == 20
+        assert req_pl["reference_url"] == "https://example.com/docs"
+    assert r_api["load"]["temperature"] == 0.6
+    assert r_api["load"]["top_p"] == 0.95
+    assert r_api["load"]["seed"] == 42
+    assert r_api["load"]["extra_body"] == eb
+
+    # 3. CLI route-only & trials-v1 & trials-v2 propagation + boundary valid inputs
+    s_cli, seen_cli = _capture_svc()
+    sp_cli = tmp_path / "snap-cli.json"
+    cs.create_snapshot(
+        s_cli.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s_cli.base_url,
+        organization_id=None,
+        path=sp_cli,
+    )
+    rf_cli = tmp_path / "cli-sampling.json"
+    eb_str = json.dumps(
+        {
+            "chat_template_kwargs": {"enable_thinking": False},
+            "repetition_penalty": 1.05,
+        }
+    )
+    c_bm, p_bm = _f.invoke_cli(
+        [
+            "models",
+            "benchmark",
+            "--route",
+            "demo",
+            "-f",
+            str(pfile),
+            "--iterations",
+            "1",
+            "--temperature",
+            "0.25",
+            "--top-p",
+            "0.9",
+            "--seed",
+            "-7",
+            "--extra-body-json",
+            eb_str,
+            "--result-file",
+            str(rf_cli),
+            "--api-key-stdin",
+            "--output",
+            "json",
+        ],
+        service=s_cli,
+        stdin_text="inf-secret\n",
+    )[0::3]
+    assert c_bm == 0, p_bm
+    assert len(seen_cli) == 2
+    assert seen_cli[0]["temperature"] == 0.25
+    assert seen_cli[0]["top_p"] == 0.9
+    assert seen_cli[0]["seed"] == -7
+    assert seen_cli[0]["repetition_penalty"] == 1.05
+    assert p_bm["data"]["load"]["temperature"] == 0.25
+    assert p_bm["data"]["load"]["top_p"] == 0.9
+    assert p_bm["data"]["load"]["seed"] == -7
+    assert p_bm["data"]["load"]["extra_body"]["repetition_penalty"] == 1.05
+    assert rf_cli.is_file()
+
+    seen_cli.clear()
+    rf_tr = tmp_path / "cli-trials-sampling.json"
+    c_tr, p_tr = _f.invoke_cli(
+        [
+            "models",
+            "benchmark",
+            "--snapshot-file",
+            str(sp_cli),
+            "--trials",
+            "2",
+            "-f",
+            str(pfile),
+            "--temperature",
+            "0.0",
+            "--top-p",
+            "1.0",
+            "--seed",
+            str(-(2**63)),
+            "--extra-body-json",
+            "{}",
+            "--result-file",
+            str(rf_tr),
+            "--api-key-stdin",
+            "--output",
+            "json",
+        ],
+        service=s_cli,
+        stdin_text="inf-secret\n",
+    )[0::3]
+    assert c_tr == 0, p_tr
+    tr_rep = p_tr["data"]
+    assert tr_rep["workload"]["temperature"] == 0.0
+    assert tr_rep["workload"]["top_p"] == 1.0
+    assert tr_rep["workload"]["seed"] == -(2**63)
+    assert tr_rep["workload"]["extra_body"] == {}
+    assert bm.complete_trial_evidence(tr_rep) is True
+
+    # Boundary valid values: temperature=2.0, seed=2**63-1, exact 16384-char extra_body_json
+    pad = "a" * (bm.MAX_EXTRA_BODY_CHARS - len('{"note":""}'))
+    exact_16k = f'{{"note":"{pad}"}}'
+    assert len(exact_16k) == bm.MAX_EXTRA_BODY_CHARS
+    r_max, _ = bm.run_benchmark(
+        s_cli.client,
+        route_name="demo",
+        management_base_url=s_cli.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        temperature=2.0,
+        top_p=1.0,
+        seed=2**63 - 1,
+        extra_body_json=exact_16k,
+    )
+    assert r_max["benchmark_success"] is True
+    assert r_max["load"]["seed"] == 2**63 - 1
+
+    # trials-v2 with sampling controls and truncated responses
+    st_trunc = (
+        'data: {"choices":[{"delta":{"content":"tr"},"finish_reason":"length"}],'
+        '"usage":{"completion_tokens":1}}\n\ndata: [DONE]\n\n'
+    )
+    s_cli.status_overrides[("POST", "/v1/chat/completions")] = httpx.Response(
+        200, text=st_trunc
+    )
+    snap_cli = cs.load_snapshot(sp_cli)
+    tr_v2, _ = bm.run_trials(
+        s_cli.client,
+        snapshot=snap_cli,
+        route_name="demo",
+        management_base_url=s_cli.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+        allow_sample_failures=True,
+        temperature=0.5,
+        top_p=0.85,
+        seed=99,
+        extra_body={"top_k": 40},
+    )
+    assert tr_v2["result_version"] == "trials-v2"
+    assert tr_v2["workload"]["top_p"] == 0.85
+    assert bm.complete_trial_evidence(tr_v2) is True
+
+
+def test_benchmark_sampling_validation_rejects_invalid_and_unsafe_inputs(
+    tmp_path: Path,
+) -> None:
+    s = _svc()
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+    sp = tmp_path / "snap.json"
+    snap = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )[0]["snapshot"]
+    s.calls.clear()
+
+    base_bm = dict(
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+    )
+    base_tr = dict(
+        **base_bm,
+        snapshot=snap,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+    )
+
+    bad_cases: list[tuple[dict[str, Any], str | None]] = [
+        ({"temperature": 10**400}, "invalid_temperature"),
+        ({"top_p": 10**400}, "invalid_top_p"),
+        ({"temperature": -0.01}, "invalid_temperature"),
+        ({"temperature": 2.01}, "invalid_temperature"),
+        ({"temperature": float("nan")}, "invalid_temperature"),
+        ({"temperature": float("inf")}, "invalid_temperature"),
+        ({"temperature": float("-inf")}, "invalid_temperature"),
+        ({"temperature": True}, "invalid_temperature"),
+        ({"temperature": False}, "invalid_temperature"),
+        ({"temperature": "0.5"}, "invalid_temperature"),
+        ({"top_p": 0}, "invalid_top_p"),
+        ({"top_p": 0.0}, "invalid_top_p"),
+        ({"top_p": -0.1}, "invalid_top_p"),
+        ({"top_p": 1.01}, "invalid_top_p"),
+        ({"top_p": float("nan")}, "invalid_top_p"),
+        ({"top_p": float("inf")}, "invalid_top_p"),
+        ({"top_p": True}, "invalid_top_p"),
+        ({"top_p": "0.9"}, "invalid_top_p"),
+        ({"seed": True}, "invalid_seed"),
+        ({"seed": False}, "invalid_seed"),
+        ({"seed": 1.0}, "invalid_seed"),
+        ({"seed": "42"}, "invalid_seed"),
+        ({"seed": -(2**63) - 1}, "invalid_seed"),
+        ({"seed": 2**63}, "invalid_seed"),
+        (
+            {"extra_body_json": '{"note":"' + "a" * 16380 + '"}'},
+            "extra_body_too_large",
+        ),
+        ({"extra_body_json": "{bad"}, "invalid_extra_body_json"),
+        ({"extra_body_json": '{"a": 1, "a": 2}'}, "invalid_extra_body_json"),
+        ({"extra_body_json": '{"x": {"k": 1, "k": 2}}'}, "invalid_extra_body_json"),
+        ({"extra_body_json": '{"a": NaN}'}, "invalid_extra_body_json"),
+        ({"extra_body_json": '{"a": Infinity}'}, "invalid_extra_body_json"),
+        ({"extra_body_json": "[1, 2]"}, "invalid_extra_body_type"),
+        ({"extra_body_json": "null"}, "invalid_extra_body_type"),
+        ({"extra_body_json": "123"}, "invalid_extra_body_type"),
+        ({"extra_body": ["x"]}, "invalid_extra_body_type"),
+        ({"extra_body": {"a": {1: 2}}}, "invalid_extra_body_type"),
+        ({"extra_body": {}, "extra_body_json": "{}"}, "conflicting_extra_body"),
+        ({"extra_body": {"nested": {"v": float("nan")}}}, "unsafe_extra_body"),
+        ({"extra_body": {"arr": [float("inf")]}}, "unsafe_extra_body"),
+        ({"extra_body": {"authorization": "Bearer topsecret"}}, "unsafe_extra_body"),
+        (
+            {"extra_body": {"headers": {"Authorization": "Bearer topsecret"}}},
+            "unsafe_extra_body",
+        ),
+        ({"extra_body": {"api_key": "sk-topsecret"}}, "unsafe_extra_body"),
+        ({"extra_body": {"nested": {"secret": "topsecret"}}}, "unsafe_extra_body"),
+        ({"extra_body": {"note": "Bearer topsecret"}}, "unsafe_extra_body"),
+        ({"extra_body": {"note": "api_key=topsecret"}}, "unsafe_extra_body"),
+        ({"extra_body": {"args": ["--api-key", "topsecret"]}}, "unsafe_extra_body"),
+        ({"extra_body": {"nested": ["--token", "topsecret"]}}, "unsafe_extra_body"),
+        (
+            {"extra_body": {"nested": {"url": "https://user:topsecret@gpu.example"}}},
+            "unsafe_extra_body",
+        ),
+    ]
+    for rk in (
+        "model",
+        "messages",
+        "max_tokens",
+        "stream",
+        "stream_options",
+        "temperature",
+        "top_p",
+        "seed",
+    ):
+        bad_cases.append(({"extra_body": {rk: "x"}}, "reserved_extra_body_key"))
+
+    for over, exp_rsn in bad_cases:
+        e_bm = _fail(_V, bm.run_benchmark, s.client, **(base_bm | over))
+        assert e_bm.details["request_count"] == 0
+        assert e_bm.details["remote_consumption_unknown"] is False
+        assert e_bm.details.get("reason") == exp_rsn
+        assert "topsecret" not in str(e_bm) and "topsecret" not in json.dumps(
+            e_bm.details
+        )
+
+        e_tr = _fail(_V, bm.run_trials, s.client, **(base_tr | over))
+        assert e_tr.details["request_count"] == 0
+        assert e_tr.details["remote_consumption_unknown"] is False
+        assert e_tr.details.get("reason") == exp_rsn
+        assert "topsecret" not in str(e_tr) and "topsecret" not in json.dumps(
+            e_tr.details
+        )
+
+    e_ov = _fail(
+        _V,
+        bm.run_benchmark,
+        s.client,
+        **(base_bm | {"extra_body": {"seed": 1, "model": "x"}}),
+    )
+    assert e_ov.details == {
+        "reason": "reserved_extra_body_key",
+        "keys": ["model", "seed"],
+        "request_count": 0,
+        "remote_consumption_unknown": False,
+    }
+    assert s.calls == []
+
+    # CLI validation checks also reject before touching /v1 or keeping --result-file
+    cli_bad = [
+        ("--temperature", "-0.1", "invalid_temperature"),
+        ("--temperature", "2.1", "invalid_temperature"),
+        ("--top-p", "0", "invalid_top_p"),
+        ("--top-p", "1.1", "invalid_top_p"),
+        ("--seed", str(2**63), "invalid_seed"),
+        ("--extra-body-json", '{"a": 1, "a": 2}', "invalid_extra_body_json"),
+        ("--extra-body-json", '{"a": NaN}', "invalid_extra_body_json"),
+        ("--extra-body-json", '{"x": "' + "z" * 16385 + '"}', "extra_body_too_large"),
+        ("--extra-body-json", '{"model": "override"}', "reserved_extra_body_key"),
+        (
+            "--extra-body-json",
+            '{"api_key": "sk-never-leak"}',
+            "unsafe_extra_body",
+        ),
+        (
+            "--extra-body-json",
+            '{"note": "Bearer never-leak-tok"}',
+            "unsafe_extra_body",
+        ),
+    ]
+    for idx, (flag, val, exp_rsn) in enumerate(cli_bad):
+        rf_bad = tmp_path / f"bad-res-{idx}.json"
+        c_b, _, _, p_b = _f.invoke_cli(
+            [
+                "models",
+                "benchmark",
+                "--route",
+                "demo",
+                "-f",
+                str(pfile),
+                flag,
+                val,
+                "--result-file",
+                str(rf_bad),
+                "--api-key-stdin",
+                "--output",
+                "json",
+            ],
+            service=s,
+            stdin_text="inf-secret\n",
+        )
+        assert c_b == 2
+        det = p_b["errors"][0]["details"]
+        assert det["reason"] == exp_rsn
+        assert det["request_count"] == 0
+        assert det["remote_consumption_unknown"] is False
+        assert not rf_bad.exists()
+        assert "never-leak" not in json.dumps(p_b)
+    assert s.calls == []
+
+
+def test_complete_trial_evidence_sampling_consistency_and_legacy_compat(
+    tmp_path: Path,
+) -> None:
+    s = _svc()
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+    sp = tmp_path / "snap.json"
+    snap = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )[0]["snapshot"]
+
+    def _run_tr(**over: Any) -> dict[str, Any]:
+        kw = dict(
+            snapshot=snap,
+            route_name="demo",
+            management_base_url=s.base_url,
+            api_key="inf-secret",
+            prompts=prompts,
+            dataset_digest=dig,
+            trials=2,
+            trial_seconds=5.0,
+            iterations=1,
+            concurrency=1,
+            warmup=0,
+            max_tokens=16,
+            timeout_seconds=5.0,
+            max_duration_seconds=30.0,
+        )
+        return bm.run_trials(s.client, **(kw | over))[0]
+
+    # Legacy trials-v1 and trials-v2 reports lacking temperature/top_p/seed/extra_body keys
+    rep_v1 = _run_tr()
+    legacy_v1 = json.loads(json.dumps(rep_v1))
+    legacy_v1["workload"].pop("temperature", None)
+    assert bm.complete_trial_evidence(legacy_v1) is True
+    for t in legacy_v1["trials"]:
+        t["benchmark"]["load"].pop("temperature", None)
+    assert bm.complete_trial_evidence(legacy_v1) is True
+
+    rep_v2 = _run_tr(allow_sample_failures=True)
+    legacy_v2 = json.loads(json.dumps(rep_v2))
+    legacy_v2["workload"].pop("temperature", None)
+    assert bm.complete_trial_evidence(legacy_v2) is True
+
+    for legacy in (legacy_v1, legacy_v2):
+        for trial in legacy["trials"]:
+            trial["benchmark"]["load"].pop("cache_policy")
+        assert bm.complete_trial_evidence(legacy)
+        legacy["workload"].pop("cache_policy")
+        assert bm.complete_trial_evidence(legacy)
+
+    # Reports with sampling controls validate when consistent and fail on any mismatch
+    rep_s = _run_tr(temperature=0.4, top_p=0.9, seed=7, extra_body={"top_k": 20})
+    assert bm.complete_trial_evidence(rep_s) is True
+
+    for key, bad_val in (
+        ("temperature", 0.5),
+        ("temperature", False),
+        ("temperature", "0.4"),
+        ("temperature", float("nan")),
+        ("top_p", 0.8),
+        ("top_p", None),
+        ("top_p", True),
+        ("seed", 8),
+        ("seed", None),
+        ("seed", True),
+        ("extra_body", {"top_k": 40}),
+        ("extra_body", None),
+        ("extra_body", ["not-a-dict"]),
+    ):
+        tampered = json.loads(json.dumps(rep_s))
+        if bad_val is None:
+            tampered["trials"][1]["benchmark"]["load"].pop(key, None)
+        else:
+            tampered["trials"][1]["benchmark"]["load"][key] = bad_val
+        assert bm.complete_trial_evidence(tampered) is False, (key, bad_val)
+
+    for opts in (
+        {"seed": True},
+        {"temperature": 3},
+        {"extra_body": {"api_key": "dummy"}},
+    ):
+        tampered = json.loads(json.dumps(rep_s))
+        tampered["workload"].update(opts)
+        for trial in tampered["trials"]:
+            trial["benchmark"]["load"].update(opts)
+        assert not bm.complete_trial_evidence(tampered)
+
+    typed = _run_tr(extra_body_json='{"flags":[true]}', seed=1)
+    assert typed["workload"]["extra_body"] == {"flags": [True]}
+    assert bm.complete_trial_evidence(typed)
+    typed["trials"][1]["benchmark"]["load"]["extra_body"] = {"flags": [1]}
+    assert not bm.complete_trial_evidence(typed)
+
+
+def test_stream_parser_itl_and_prompt_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ie.prompt_tokens({"prompt_tokens": 128}) == 128
+    assert ie.prompt_tokens({"prompt_tokens": 0}) == 0
+    for bad_u in (
+        None,
+        {},
+        {"prompt_tokens": -1},
+        {"prompt_tokens": True},
+        {"prompt_tokens": "12"},
+    ):
+        assert ie.prompt_tokens(bad_u) is None
+
+    ticks = iter([1.05, 1.08, 1.14])
+    monkeypatch.setattr(ie, "perf_counter", lambda: next(ticks))
+    parser = ie.StreamResponseParser(status=200, started=1.00)
+    parser.feed(
+        b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+        b'"usage":{"prompt_tokens":24,"completion_tokens":5}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    out = parser.finish()
+    assert out["generation_ttft_seconds"] == pytest.approx(0.05)
+    assert out["ttft_seconds"] == pytest.approx(0.08)
+    assert len(out["itl_samples"]) == 2
+    assert out["itl_samples"][0] == pytest.approx(0.03)
+    assert out["itl_samples"][1] == pytest.approx(0.06)
+
+
+def test_benchmark_tpot_itl_and_input_throughput_metrics(tmp_path: Path) -> None:
+    s = _svc()
+
+    def _multi_chunk_chat(_req: httpx.Request) -> httpx.Response:
+        body = (
+            'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"B"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"C"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":40,"completion_tokens":5}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=body)
+
+    s.status_overrides[("POST", "/v1/chat/completions")] = _multi_chunk_chat
+    prompts = ["Prompt 1", "Prompt 2"]
+    dig = bm._prompts_digest(prompts)
+    res, _ = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+    )
+    assert res["result_version"] == "v1"
+    assert res["benchmark_success"] is True
+    for smp in res["samples"]:
+        assert smp["prompt_tokens"] == 40
+        assert smp["output_tokens"] == 5
+        exp_tpot = (smp["latency_seconds"] - smp["generation_ttft_seconds"]) / 4.0
+        assert smp["tpot_seconds"] == pytest.approx(exp_tpot)
+        assert smp["itl_seconds"] is not None and smp["itl_seconds"]["count"] == 2
+        assert smp["input_rate_tokens_per_second"] is not None
+        assert smp["input_rate_tokens_per_second"] > 0
+
+    mts = res["metrics"]
+    assert mts["tpot_seconds"] is not None and mts["tpot_seconds"]["count"] == 2
+    assert mts["tpot_seconds"]["unit"] == "seconds"
+    assert mts["itl_seconds"] is not None and mts["itl_seconds"]["count"] == 4
+    assert mts["itl_seconds"]["unit"] == "seconds"
+    assert mts["input_tokens_per_second"] is not None
+    assert mts["input_tokens_per_second"]["unit"] == "tokens/second"
+    assert (
+        mts["overall_input_tokens_per_second"] is not None
+        and mts["overall_input_tokens_per_second"] > 0
+    )
+    assert mts["prompt_tokens_per_request"] is not None
+    assert mts["prompt_tokens_per_request"]["p50"] == 40.0
+
+    # Snapshot --benchmark-result remains compatible with enriched v1 metrics
+    bm_path = bm.save_benchmark_result(res, str(tmp_path / "enriched-bm.json"))
+    snap_path = tmp_path / "snap-with-bm.json"
+    snap_out, _ = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        benchmark_result=bm_path,
+        path=snap_path,
+    )
+    assert snap_out["snapshot"]["restoration_complete"] is True
+
+    # Single-token stream without prompt_tokens leaves tpot/itl/input metrics None
+    s_one = _svc()
+    res_one, _ = bm.run_benchmark(
+        s_one.client,
+        route_name="demo",
+        management_base_url=s_one.base_url,
+        api_key="inf-secret",
+        prompts=["One"],
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=8,
+    )
+    assert res_one["samples"][0]["tpot_seconds"] is None
+    assert res_one["samples"][0]["itl_seconds"] is None
+    assert res_one["samples"][0]["prompt_tokens"] is None
+    assert res_one["metrics"]["tpot_seconds"] is None
+    assert res_one["metrics"]["itl_seconds"] is None
+    assert res_one["metrics"]["overall_input_tokens_per_second"] is None
+    assert res_one["metrics"]["prompt_tokens_per_request"] is None
+
+
+def test_benchmark_cache_buster_and_trials_compatibility(tmp_path: Path) -> None:
+    s = _svc()
+    seen_msgs: list[str] = []
+    orig_chat = s.status_overrides[("POST", "/v1/chat/completions")]
+
+    def _cap_chat(req: httpx.Request) -> httpx.Response:
+        pl = json.loads(req.content or b"{}")
+        seen_msgs.append(pl["messages"][0]["content"])
+        return orig_chat(req)
+
+    s.status_overrides[("POST", "/v1/chat/completions")] = _cap_chat
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Alpha prompt\nBeta prompt\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+
+    res_cb, _ = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest="stale-input-digest",
+        iterations=2,
+        concurrency=2,
+        warmup=1,
+        max_tokens=16,
+        cache_buster=True,
+    )
+    assert res_cb["load"]["dataset_digest"] == dig
+    assert res_cb["load"]["cache_policy"] == "bust_prefix"
+    assert res_cb["load"]["cache_buster"] is True
+    assert len(seen_msgs) == 5
+    prefixes = set()
+    for msg in seen_msgs:
+        assert msg.startswith("[cb:") and "] " in msg
+        pfx, rest = msg.split("] ", 1)
+        prefixes.add(pfx)
+        assert rest in {"Alpha prompt", "Beta prompt"}
+    assert len(prefixes) == 5
+
+    # Trials with cache_buster=True preserve dataset_digest and pass complete_trial_evidence
+    seen_msgs.clear()
+    sp = tmp_path / "snap-cb.json"
+    snap = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )[0]["snapshot"]
+
+    tr_cb, _ = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=1,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+        cache_buster=True,
+    )
+    assert tr_cb["workload"]["dataset_digest"] == dig
+    assert tr_cb["workload"]["cache_policy"] == "bust_prefix"
+    assert tr_cb["workload"]["cache_buster"] is True
+    assert "cache_state_uncontrolled" not in tr_cb["comparison"]["reasons"]
+    assert len(seen_msgs) == 6
+    assert len({m.split("] ", 1)[0] for m in seen_msgs}) == 6
+    assert bm.complete_trial_evidence(tr_cb) is True
+
+    for tamper_fn in (
+        lambda r: r["workload"].pop("cache_buster"),
+        lambda r: r["trials"][1]["benchmark"]["load"].pop("cache_buster"),
+        lambda r: r["workload"].update(cache_buster=1),
+        lambda r: r["trials"][1]["benchmark"]["load"].update(
+            cache_policy="uncontrolled"
+        ),
+        lambda r: r["trials"][1]["benchmark"]["load"].update(cache_buster=False),
+        lambda r: r["workload"].update(cache_policy="invalid"),
+    ):
+        bad_rep = json.loads(json.dumps(tr_cb))
+        tamper_fn(bad_rep)
+        assert bm.complete_trial_evidence(bad_rep) is False
+
+    # Validation errors on invalid/conflicting cache options send zero requests
+    s.calls.clear()
+    base_kw = dict(
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+    )
+    for bad_opts, exp_reason in (
+        ({"cache_buster": "yes"}, "invalid_cache_buster"),
+        ({"cache_buster": 1}, "invalid_cache_buster"),
+        ({"cache_policy": "invalid"}, "invalid_cache_policy"),
+        ({"cache_policy": 123}, "invalid_cache_policy"),
+        (
+            {"cache_buster": True, "cache_policy": "uncontrolled"},
+            "conflicting_cache_policy",
+        ),
+    ):
+        e1 = _fail(_V, bm.run_benchmark, s.client, **(base_kw | bad_opts))
+        assert e1.details["reason"] == exp_reason
+        assert e1.details["request_count"] == 0
+        assert e1.details["remote_consumption_unknown"] is False
+        e2 = _fail(
+            _V,
+            bm.run_trials,
+            s.client,
+            **(
+                base_kw
+                | dict(
+                    snapshot=snap,
+                    trials=2,
+                    trial_seconds=5.0,
+                    iterations=1,
+                    concurrency=1,
+                    warmup=0,
+                    max_tokens=16,
+                    timeout_seconds=5.0,
+                    max_duration_seconds=30.0,
+                )
+                | bad_opts
+            ),
+        )
+        assert e2.details["reason"] == exp_reason
+        assert e2.details["request_count"] == 0
+        assert e2.details["remote_consumption_unknown"] is False
+    assert s.calls == []
+
+
+def test_cache_tag_collision(monkeypatch: pytest.MonkeyPatch) -> None:
+    tags = iter(["123456780", "123456781", "876543210"])
+    monkeypatch.setattr(bm.uuid, "uuid4", lambda: SimpleNamespace(hex=next(tags)))
+    stream = bm._cache_tags()
+    assert [next(stream), next(stream)] == ["12345678", "87654321"]
+
+
+def test_sampling_depth_and_signed_zero() -> None:
+    controls = bm.validate_sampling_controls(temperature=-0.0)
+    record = {}
+    bm._record_sampling_controls(record, controls)
+    assert math.copysign(1, record["temperature"]) == 1
+    nested = {}
+    nested["cycle"] = nested
+    with pytest.raises(_V) as exc:
+        bm.validate_sampling_controls(extra_body=nested)
+    assert exc.value.details["request_count"] == 0
+
+
+def test_stream_empty_deltas_and_clock_regression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ticks = iter([2.0, 1.5, 2.5])
+    monkeypatch.setattr(ie, "perf_counter", lambda: next(ticks))
+    parser = ie.StreamResponseParser(status=200, started=1.0)
+    for delta in (
+        {"reasoning": "r"},
+        {"content": ""},
+        {},
+        {"content": "a"},
+        {"content": "b"},
+    ):
+        event = {"choices": [{"delta": delta}]}
+        parser.feed(b"data: " + json.dumps(event).encode() + b"\n")
+    parser.feed(b'data: {"choices":[{"finish_reason":"stop"}]}\ndata: [DONE]\n')
+    result = parser.finish()
+    assert result["itl_samples"] == [0, 0.5]
+    assert result["ttft_seconds"] == result["generation_ttft_seconds"] == 1
+    assert parser.content_parts == ["a", "b"]
+    nested_list = b"data: " + b"[" * 2000 + b"]" * 2000 + b"\n"
+    with pytest.raises(_A) as exc:
+        ie.StreamResponseParser(status=200).feed(nested_list)
+    assert exc.value.details["validation_reason"] == "invalid_stream_event"
+    with pytest.raises(_A) as exc_bad:
+        ie.StreamResponseParser(status=200).feed(b"data: {\n")
+    assert exc_bad.value.details["validation_reason"] == "invalid_json"
+    monkeypatch.setattr(
+        ie.json, "loads", lambda _s: (_ for _ in ()).throw(RecursionError("deep"))
+    )
+    with pytest.raises(_A) as exc_rec:
+        ie.StreamResponseParser(status=200).feed(b"data: {}\n")
+    assert exc_rec.value.details["validation_reason"] == "invalid_json"
+
+
+def test_benchmark_missing_prompt_usage_and_timing_bounds() -> None:
+    svc = _svc()
+    counts = iter([{"prompt_tokens": 0}, {}])
+
+    def chat(req: httpx.Request) -> httpx.Response:
+        event = {
+            "choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 2, **next(counts)},
+        }
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\ndata: [DONE]\n")
+
+    svc.status_overrides[("POST", "/v1/chat/completions")] = chat
+    result, _ = bm.run_benchmark(
+        svc.client,
+        route_name="demo",
+        management_base_url=svc.base_url,
+        api_key="inf",
+        prompts=["a", "b"],
+        concurrency=1,
+    )
+    assert [s["prompt_tokens"] for s in result["samples"]] == [0, None]
+    assert [s["input_rate_tokens_per_second"] for s in result["samples"]] == [0, None]
+    assert result["metrics"]["input_tokens_per_second"]["count"] == 1
+    for metric in ("overall_input_tokens_per_second", "prompt_tokens_per_request"):
+        assert result["metrics"][metric] is None
+    for first, expected_tpot, expected_rate in (
+        (0, 1, None),
+        (2, None, None),
+        (-1, None, None),
+    ):
+        parsed = {
+            "usage": {"prompt_tokens": 8, "completion_tokens": 2},
+            "generation_ttft_seconds": first,
+            "http_status": 200,
+            "finish_reason": "stop",
+        }
+        sample = {
+            "result": parsed,
+            "success": True,
+            "sent": True,
+            "execution": {},
+            "error": None,
+            "latency_seconds": 1,
+        }
+        (item,) = bm._project_samples([sample], "measurement")
+        assert item["tpot_seconds"] == expected_tpot
+        assert item["input_rate_tokens_per_second"] == expected_rate
+
+
+def test_benchmark_compare_to_single_run_trials_and_preflight_guards(
+    tmp_path: Path,
+) -> None:
+    from gpustack_ctl.core.file_input import write_private_file_atomic
+
+    s = _svc()
+
+    def _chunk_chat(_req: httpx.Request) -> httpx.Response:
+        body = (
+            'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"B"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":20,"completion_tokens":3}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=body)
+
+    s.status_overrides[("POST", "/v1/chat/completions")] = _chunk_chat
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\nPrompt 2\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+
+    # 1. Single-run baseline vs candidate (including CLI envelope unwrapping & legacy omission)
+    base_v1, _ = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+    )
+    # Synthesize controlled baseline metrics to verify exact delta and pct_change math
+    base_v1["metrics"]["ttft_seconds"] = {
+        "count": 2,
+        "unit": "seconds",
+        "percentile_method": "linear_interpolation",
+        "p50": 0.200,
+        "p90": 0.250,
+        "p99": 0.300,
+    }
+    base_v1["metrics"]["overall_output_tokens_per_second"] = 40.0
+    base_v1["metrics"]["truncation_rate"] = 0.0
+    # Drop optional Cut-1 fields on a legacy copy to verify legacy baseline compatibility
+    legacy_v1 = json.loads(json.dumps(base_v1))
+    legacy_v1["load"].pop("cache_policy", None)
+    legacy_v1["load"].pop("temperature", None)
+    legacy_v1["metrics"].pop("tpot_seconds", None)
+    legacy_v1["metrics"].pop("itl_seconds", None)
+    legacy_path = tmp_path / "legacy-v1-env.json"
+    write_private_file_atomic(
+        legacy_path,
+        json.dumps({"ok": True, "data": legacy_v1}) + "\n",
+        label="legacy-baseline",
+    )
+
+    cand_v1, w_v1 = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        compare_to=str(legacy_path),
+    )
+    assert not any(
+        w.get("code") == "benchmark_baseline_workload_mismatch" for w in w_v1
+    )
+    bdiff_1 = cand_v1["comparison"]["baseline_diff"]
+    assert bdiff_1["mode"] == "single_run"
+    assert bdiff_1["baseline_id"] == base_v1["benchmark_id"]
+    assert bdiff_1["candidate_id"] == cand_v1["benchmark_id"]
+    assert bdiff_1["baseline_file"] == str(legacy_path.absolute())
+    assert bdiff_1["workload_matched"] is True
+    assert bdiff_1["workload_mismatches"] == []
+    # Legacy missing tpot_seconds yields baseline=None, delta=None without error
+    assert bdiff_1["metrics"]["tpot_seconds"]["baseline"] is None
+    assert bdiff_1["metrics"]["tpot_seconds"]["candidate"] is not None
+    assert bdiff_1["metrics"]["tpot_seconds"]["delta"] is None
+    # Zero baseline truncation_rate yields delta=0.0, pct_change=None
+    assert bdiff_1["metrics"]["truncation_rate"]["delta"] == pytest.approx(0.0)
+    assert bdiff_1["metrics"]["truncation_rate"]["pct_change"] is None
+
+    # Exact arithmetic check on compare_benchmark_reports
+    syn_cand = json.loads(json.dumps(base_v1))
+    syn_cand["metrics"]["ttft_seconds"]["p50"] = 0.150
+    syn_cand["metrics"]["ttft_seconds"]["p99"] = 0.240
+    syn_cand["metrics"]["overall_output_tokens_per_second"] = 50.0
+    exact_diff = bm.compare_benchmark_reports(base_v1, syn_cand)
+    assert exact_diff["metrics"]["ttft_seconds"]["delta"] == pytest.approx(-0.050)
+    assert exact_diff["metrics"]["ttft_seconds"]["pct_change"] == pytest.approx(-25.0)
+    assert exact_diff["metrics"]["ttft_seconds"]["percentiles"]["p99"][
+        "pct_change"
+    ] == pytest.approx(-20.0)
+    assert exact_diff["metrics"]["overall_output_tokens_per_second"][
+        "delta"
+    ] == pytest.approx(10.0)
+    assert exact_diff["metrics"]["overall_output_tokens_per_second"][
+        "pct_change"
+    ] == pytest.approx(25.0)
+
+    # Single-run workload mismatch sets comparable=False and emits warning
+    cand_mm, w_mm = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=2,
+        concurrency=1,
+        warmup=0,
+        max_tokens=32,
+        cache_buster=True,
+        temperature=0.3,
+        compare_to=str(legacy_path),
+    )
+    assert cand_mm["comparison"]["comparable"] is False
+    assert cand_mm["comparison"]["reason"] == "baseline_workload_mismatch"
+    assert cand_mm["comparison"]["baseline_diff"]["workload_matched"] is False
+    assert set(cand_mm["comparison"]["baseline_diff"]["workload_mismatches"]) == {
+        "iterations",
+        "max_tokens",
+        "cache_policy",
+        "temperature",
+    }
+    assert any(w.get("code") == "benchmark_baseline_workload_mismatch" for w in w_mm)
+
+    # Snapshot --benchmark-result remains compatible with v1 report containing baseline_diff
+    cand_saved = bm.save_benchmark_result(cand_v1, str(tmp_path / "cand-v1.json"))
+    sp = tmp_path / "snap-diff.json"
+    snap = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        benchmark_result=cand_saved,
+        path=sp,
+    )[0]["snapshot"]
+
+    # 2. Multi-trial baseline vs candidate: range_overlap, complete_trial_evidence, CLI --compare-to
+    base_tr, _ = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+    )
+    # Controlled non-overlapping vs overlapping ranges across 2 trials
+    syn_tr_base = json.loads(json.dumps(base_tr))
+    syn_tr_cand = json.loads(json.dumps(base_tr))
+    for idx, (b_ttft, c_ttft, b_tps, c_tps) in enumerate(
+        ((0.20, 0.10, 40.0, 44.0), (0.24, 0.14, 50.0, 60.0))
+    ):
+        syn_tr_base["trials"][idx]["benchmark"]["metrics"]["ttft_seconds"]["p50"] = (
+            b_ttft
+        )
+        syn_tr_cand["trials"][idx]["benchmark"]["metrics"]["ttft_seconds"]["p50"] = (
+            c_ttft
+        )
+        syn_tr_base["trials"][idx]["benchmark"]["metrics"][
+            "overall_output_tokens_per_second"
+        ] = b_tps
+        syn_tr_cand["trials"][idx]["benchmark"]["metrics"][
+            "overall_output_tokens_per_second"
+        ] = c_tps
+    tr_diff = bm.compare_benchmark_reports(syn_tr_base, syn_tr_cand)
+    assert tr_diff["mode"] == "trials"
+    ttft_d = tr_diff["metrics"]["ttft_seconds"]
+    assert ttft_d["baseline"] == pytest.approx(0.22)
+    assert ttft_d["candidate"] == pytest.approx(0.12)
+    assert ttft_d["baseline_range"] == [0.20, 0.24]
+    assert ttft_d["candidate_range"] == [0.10, 0.14]
+    assert ttft_d["range_overlap"] is False
+    tps_d = tr_diff["metrics"]["overall_output_tokens_per_second"]
+    assert tps_d["baseline_range"] == [40.0, 50.0]
+    assert tps_d["candidate_range"] == [44.0, 60.0]
+    assert tps_d["range_overlap"] is True
+
+    base_tr_file = tmp_path / "base-trials.json"
+    write_private_file_atomic(
+        base_tr_file, json.dumps(base_tr) + "\n", label="base-trials"
+    )
+    cand_tr_file = tmp_path / "cand-trials.json"
+    c_cli, p_cli = _ic(
+        s,
+        f"models benchmark --snapshot-file {sp} --trials 2 --max-tokens 32 --timeout 5 --trial-seconds 5 -f {pfile} --compare-to {base_tr_file} --result-file {cand_tr_file} --api-key-stdin",
+    )
+    assert c_cli == 0, p_cli
+    rep_cli = p_cli["data"]
+    assert rep_cli["comparison"]["baseline_diff"]["mode"] == "trials"
+    assert rep_cli["comparison"]["baseline_diff"]["workload_matched"] is False
+    assert rep_cli["comparison"]["baseline_diff"]["workload_mismatches"] == [
+        "max_tokens"
+    ]
+    assert "baseline_workload_mismatch" in rep_cli["comparison"]["reasons"]
+    assert any(
+        w.get("code") == "benchmark_baseline_workload_mismatch"
+        for w in p_cli["warnings"]
+    )
+    assert bm.complete_trial_evidence(rep_cli) is True
+    assert cand_tr_file.is_file()
+
+    # 3. Preflight rejections send zero requests and create no --result-file
+    open_file = tmp_path / "open-base.json"
+    open_file.write_text(json.dumps(base_v1) + "\n", encoding="utf-8")
+    open_file.chmod(0o644)
+    bad_json = tmp_path / "bad.json"
+    write_private_file_atomic(bad_json, "{not-json\n", label="bad")
+    empty_env = tmp_path / "empty-env.json"
+    write_private_file_atomic(
+        empty_env, json.dumps({"ok": False, "data": {}}) + "\n", label="empty-env"
+    )
+    bad_ver = tmp_path / "bad-ver.json"
+    write_private_file_atomic(
+        bad_ver, json.dumps({"result_version": "v99"}) + "\n", label="bad-ver"
+    )
+
+    s.calls.clear()
+    e_conf = _fail(
+        _V,
+        bm.run_benchmark,
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        compare_to=str(legacy_path),
+        baseline_report=base_v1,
+    )
+    assert e_conf.details["reason"] == "conflicting_baseline_inputs"
+    assert e_conf.details["request_count"] == 0
+    assert s.calls == []
+
+    preflight_cases = [
+        (["--route", "demo", "--compare-to", "-"], "baseline_report_invalid"),
+        (
+            ["--route", "demo", "--compare-to", str(tmp_path / "missing.json")],
+            "baseline_report_invalid",
+        ),
+        (
+            ["--route", "demo", "--compare-to", str(open_file)],
+            "verification_record_not_private",
+        ),
+        (
+            ["--route", "demo", "--compare-to", str(bad_json)],
+            "baseline_report_invalid",
+        ),
+        (
+            ["--route", "demo", "--compare-to", str(empty_env)],
+            "baseline_report_invalid",
+        ),
+        (
+            ["--route", "demo", "--compare-to", str(bad_ver)],
+            "baseline_report_invalid",
+        ),
+        (
+            ["--route", "demo", "--compare-to", str(base_tr_file)],
+            "baseline_report_kind_mismatch",
+        ),
+        (
+            [
+                "--snapshot-file",
+                str(sp),
+                "--trials",
+                "2",
+                "--compare-to",
+                str(legacy_path),
+            ],
+            "baseline_report_kind_mismatch",
+        ),
+    ]
+    for idx, (extra_args, exp_reason) in enumerate(preflight_cases):
+        rf_never = tmp_path / f"never-{idx}.json"
+        code, _, _, pl_err = _f.invoke_cli(
+            [
+                "models",
+                "benchmark",
+                "-f",
+                str(pfile),
+                *extra_args,
+                "--result-file",
+                str(rf_never),
+                "--api-key-stdin",
+                "--output",
+                "json",
+            ],
+            service=s,
+            stdin_text="inf-secret\n",
+        )
+        assert code == 2, (extra_args, pl_err)
+        det = pl_err["errors"][0]["details"]
+        assert det["reason"] == exp_reason
+        assert det["request_count"] == 0
+        assert det["remote_consumption_unknown"] is False
+        assert not rf_never.exists()
+    assert s.calls == []
+
+
+def test_server_version_transient_retry_and_non_retry_boundaries(
+    tmp_path: Path,
+) -> None:
+    import traceback
+
+    s = _svc()
+    sp = tmp_path / "snap-sv.json"
+    cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )
+    snap = cs.load_snapshot(sp)
+    prompts = ("Prompt 1",)
+    base_kw = dict(
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=bm._prompts_digest(prompts),
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        snapshot=snap,
+        trials=2,
+        trial_seconds=5.0,
+        max_duration_seconds=30.0,
+    )
+
+    def _in_server_version() -> bool:
+        return any(f.name == "_server_version" for f in traceback.extract_stack())
+
+    # 1. Single transient ReadTimeout on post-trial _server_version retries once and succeeds
+    sv_calls = 0
+
+    def _one_blip(_req: httpx.Request) -> httpx.Response:
+        nonlocal sv_calls
+        if _in_server_version():
+            sv_calls += 1
+            if sv_calls == 2:
+                raise httpx.ReadTimeout("slow")
+        return httpx.Response(200, json=s.openapi_spec)
+
+    s.status_overrides[("GET", "/openapi.json")] = _one_blip
+    rep_ok, _ = bm.run_trials(s.client, **base_kw)
+    assert rep_ok["trial_success"] is True
+    assert rep_ok["attribution"] == "verified_single_target"
+    assert rep_ok["environment"]["server_version"] == s.openapi_spec["info"]["version"]
+    assert sv_calls == 5
+
+    # 2. Two consecutive ReadTimeouts on post-trial _server_version fail honestly as trial_environment_unverifiable
+    sv_double = 0
+
+    def _two_blips(_req: httpx.Request) -> httpx.Response:
+        nonlocal sv_double
+        if _in_server_version():
+            sv_double += 1
+            if sv_double in {2, 3}:
+                raise httpx.ReadTimeout("still down")
+        return httpx.Response(200, json=s.openapi_spec)
+
+    s.status_overrides[("GET", "/openapi.json")] = _two_blips
+    err_env = _fail(_U, bm.run_trials, s.client, **base_kw)
+    assert err_env.details["reason"] == "trial_environment_unverifiable"
+    assert sv_double == 3
+
+    # 3. Non-transient 403 on /openapi.json is NOT retried inside _server_version
+    sv_403 = 0
+
+    def _deny(_req: httpx.Request) -> httpx.Response:
+        nonlocal sv_403
+        sv_403 += 1
+        return httpx.Response(403, json={"message": "forbidden"})
+
+    s.status_overrides[("GET", "/openapi.json")] = _deny
+    ev_deny = bm._server_version(s.client, bm.time.monotonic() + 10.0)
+    assert ev_deny["status"] == "unknown"
+    assert ev_deny["reason"] == "remote_access_denied"
+    assert sv_403 == 1
+
+
+def test_baseline_preflight_overflow_and_timing_workload_parity(
+    tmp_path: Path,
+) -> None:
+    from gpustack_ctl.core.file_input import write_private_file_atomic
+
+    s = _svc()
+    sp = tmp_path / "snap-parity.json"
+    cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )
+    snap = cs.load_snapshot(sp)
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+
+    assert bm._finite_num(10**400) is None
+    assert bm._finite_num(True) is None
+    assert bm._finite_num(float("inf")) is None
+    assert bm._delta_pair(-1e308, 1e308) == (None, None)
+
+    base_v1, _ = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=1.0,
+    )
+    base_tr, _ = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=1.0,
+        max_duration_seconds=30.0,
+    )
+
+    # 1. Oversized integers (10**400), booleans, and non-finite numbers fail preflight with 0 requests
+    huge_v1_metric = json.loads(json.dumps(base_v1))
+    huge_v1_metric["metrics"]["ttft_seconds"]["p50"] = 10**400
+    huge_v1_load = json.loads(json.dumps(base_v1))
+    huge_v1_load["load"]["timeout_seconds"] = 10**400
+    bool_v1_metric = json.loads(json.dumps(base_v1))
+    bool_v1_metric["metrics"]["overall_output_tokens_per_second"] = True
+    huge_tr_metric = json.loads(json.dumps(base_tr))
+    huge_tr_metric["trials"][0]["benchmark"]["metrics"]["success_rate"] = 10**400
+    huge_tr_wl = json.loads(json.dumps(base_tr))
+    huge_tr_wl["workload"]["trial_seconds"] = 10**400
+
+    s.calls.clear()
+    for idx, (doc, extra) in enumerate(
+        (
+            (huge_v1_metric, ["--route", "demo"]),
+            (huge_v1_load, ["--route", "demo"]),
+            (bool_v1_metric, ["--route", "demo"]),
+            (huge_tr_metric, ["--snapshot-file", str(sp), "--trials", "2"]),
+            (huge_tr_wl, ["--snapshot-file", str(sp), "--trials", "2"]),
+        )
+    ):
+        bf = tmp_path / f"bad-num-{idx}.json"
+        write_private_file_atomic(bf, json.dumps(doc) + "\n", label="bad-num")
+        rf = tmp_path / f"unused-{idx}.json"
+        code, _, _, err_p = _f.invoke_cli(
+            [
+                "models",
+                "benchmark",
+                "-f",
+                str(pfile),
+                *extra,
+                "--compare-to",
+                str(bf),
+                "--result-file",
+                str(rf),
+                "--api-key-stdin",
+                "--output",
+                "json",
+            ],
+            service=s,
+            stdin_text="inf-secret\n",
+        )
+        assert code == 2, (idx, err_p)
+        det = err_p["errors"][0]["details"]
+        assert det["reason"] == "baseline_report_invalid"
+        assert det["request_count"] == 0
+        assert det["remote_consumption_unknown"] is False
+        assert not rf.exists()
+    assert s.calls == []
+
+    # 2. timeout_seconds (1s vs 30s) & trial_seconds mismatches flag False; differing trials count stays True
+    b_v1_1s = tmp_path / "base-v1-1s.json"
+    write_private_file_atomic(b_v1_1s, json.dumps(base_v1) + "\n", label="base-1s")
+    cand_30s, w_30s = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=30.0,
+        compare_to=str(b_v1_1s),
+    )
+    bdiff_30s = cand_30s["comparison"]["baseline_diff"]
+    assert bdiff_30s["workload_matched"] is False
+    assert bdiff_30s["workload_mismatches"] == ["timeout_seconds"]
+    assert bdiff_30s["workload_unknown_fields"] == []
+    assert any(w.get("code") == "benchmark_baseline_workload_mismatch" for w in w_30s)
+
+    b_tr_file = tmp_path / "base-tr-1s-5s.json"
+    write_private_file_atomic(b_tr_file, json.dumps(base_tr) + "\n", label="base-tr-1s")
+    cand_tr_diff, w_tr_diff = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=3,
+        trial_seconds=30.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=1.0,
+        max_duration_seconds=30.0,
+        compare_to=str(b_tr_file),
+    )
+    bdiff_tr = cand_tr_diff["comparison"]["baseline_diff"]
+    assert bdiff_tr["workload_matched"] is False
+    assert bdiff_tr["workload_mismatches"] == ["trial_seconds"]
+    assert any(
+        w.get("code") == "benchmark_baseline_workload_mismatch" for w in w_tr_diff
+    )
+
+    cand_tr_same, w_tr_same = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=3,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=1.0,
+        max_duration_seconds=30.0,
+        compare_to=str(b_tr_file),
+    )
+    bdiff_same = cand_tr_same["comparison"]["baseline_diff"]
+    assert bdiff_same["workload_matched"] is True
+    assert bdiff_same["workload_mismatches"] == []
+    assert bdiff_same["workload_unknown_fields"] == []
+    assert not any(
+        w.get("code") == "benchmark_baseline_workload_mismatch" for w in w_tr_same
+    )
+
+    # 3. Missing timing fields on legacy reports produce unknown (None), never false workload_matched=True
+    leg_v1_notime = json.loads(json.dumps(base_v1))
+    leg_v1_notime["load"].pop("timeout_seconds", None)
+    leg_v1_path = tmp_path / "leg-v1-notime.json"
+    write_private_file_atomic(
+        leg_v1_path, json.dumps(leg_v1_notime) + "\n", label="leg-v1-notime"
+    )
+    cand_unk, w_unk = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=30.0,
+        compare_to=str(leg_v1_path),
+    )
+    assert cand_unk["comparison"]["comparable"] is None
+    assert cand_unk["comparison"]["reason"] == "baseline_workload_unknown"
+    bdiff_unk = cand_unk["comparison"]["baseline_diff"]
+    assert bdiff_unk["workload_matched"] is None
+    assert bdiff_unk["workload_mismatches"] == []
+    assert bdiff_unk["workload_unknown_fields"] == ["timeout_seconds"]
+    assert any(w.get("code") == "benchmark_baseline_workload_unknown" for w in w_unk)
+
+    leg_tr_notime = json.loads(json.dumps(base_tr))
+    leg_tr_notime["workload"].pop("timeout_seconds", None)
+    leg_tr_notime["workload"].pop("trial_seconds", None)
+    leg_tr_path = tmp_path / "leg-tr-notime.json"
+    write_private_file_atomic(
+        leg_tr_path, json.dumps(leg_tr_notime) + "\n", label="leg-tr-notime"
+    )
+    cand_tr_unk, w_tr_unk = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=1.0,
+        max_duration_seconds=30.0,
+        compare_to=str(leg_tr_path),
+    )
+    bdiff_tr_unk = cand_tr_unk["comparison"]["baseline_diff"]
+    assert bdiff_tr_unk["workload_matched"] is None
+    assert bdiff_tr_unk["workload_mismatches"] == []
+    assert bdiff_tr_unk["workload_unknown_fields"] == [
+        "timeout_seconds",
+        "trial_seconds",
+    ]
+    assert "baseline_workload_unknown" in cand_tr_unk["comparison"]["reasons"]
+    assert any(w.get("code") == "benchmark_baseline_workload_unknown" for w in w_tr_unk)

@@ -1289,3 +1289,103 @@ def test_multi_backend_deploy_plan_rollout_verify_and_restore(tmp_path: Path) ->
     )
     assert c_rv == 0, p_rv
     assert p_rv["data"]["runtime_configuration"]["status"] == "generation_verified"
+
+
+def test_cold_start_replica_activation_and_stopped_restore_verify(
+    tmp_path: Path,
+) -> None:
+    eff_scale = dc.assess_change_effect({"replicas": 0}, {"replicas": 1})
+    assert eff_scale["category"] == "replica_reconciliation"
+    assert eff_scale["instance_replacement_required"] is False
+
+    eff_eng = dc.assess_change_effect(
+        {"replicas": 0, "backend_parameters": ["--max-model-len=4096"]},
+        {"replicas": 1, "backend_parameters": ["--max-model-len=8192"]},
+    )
+    assert eff_eng["category"] == "engine_activation"
+    assert eff_eng["instance_replacement_required"] is False
+
+    for repl_req_case in (
+        (
+            {"replicas": 0, "backend_parameters": []},
+            {"replicas": 0, "backend_parameters": ["--tp=2"]},
+        ),
+        (
+            {"replicas": 1, "backend_parameters": []},
+            {"replicas": 2, "backend_parameters": []},
+        ),
+        (
+            {"replicas": 1, "backend_parameters": []},
+            {"replicas": 0, "backend_parameters": []},
+        ),
+        (
+            {"replicas": 0, "roles": [{"name": "worker", "replicas": 0}]},
+            {"replicas": 1, "roles": [{"name": "worker", "replicas": 0}]},
+        ),
+    ):
+        assert (
+            dc.assess_change_effect(*repl_req_case)["instance_replacement_required"]
+            is True
+        )
+
+    # End-to-end stopped production model restore (replicas 0 -> 1 + backend_parameters): restore-verify works directly without rollout
+    s = _svc()
+    s.models[10]["backend_parameters"] = ["--max-model-len=8192"]
+    s.logs_by_instance[20] = (
+        "INFO 2026-09-20 00:00:00 [api_server.py:1] non-default args: {'max_model_len': 8192}\n"
+        "INFO 2026-09-20 00:00:01 [llm_engine.py:2] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, enforce_eager=False, speculative_config=None\n"
+    )
+    s.api_keys[402] = _f.make_api_key(
+        id=402, name="inf", scope=["inference"], allowed_model_names=["demo"]
+    )
+    sp = _snap(tmp_path, s)
+
+    # Simulate stopped model with different candidate backend parameters before restoration
+    s.models[10]["replicas"] = 0
+    s.models[10]["ready_replicas"] = 0
+    s.models[10]["backend_parameters"] = ["--max-model-len=4096"]
+    s.instances.clear()
+
+    rp = tmp_path / "cold-restore-plan.json"
+    c_rp, p_rp = _cli(s, f"models restore-plan --snapshot-file {sp} --save-to {rp}")
+    assert c_rp == 0, p_rp
+    assert (
+        p_rp["data"]["plan"]["change_effect"]["instance_replacement_required"] is False
+    )
+
+    def _put_activate(req: httpx.Request) -> httpx.Response:
+        pl = json.loads(req.content)
+        s.models[10].update(pl)
+        s.models[10]["ready_replicas"] = s.models[10]["replicas"]
+        s.instances[21] = _f.make_instance(id=21, name="demo-inst-21", state="running")
+        s.logs_by_instance[21] = (
+            "INFO 2026-09-20 00:00:00 [api_server.py:1] non-default args: {'max_model_len': 8192}\n"
+            "INFO 2026-09-20 00:00:01 [llm_engine.py:2] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, enforce_eager=False, speculative_config=None\n"
+        )
+        return httpx.Response(200, json=s.models[10])
+
+    s.status_overrides[("PUT", "/v2/models/10")] = _put_activate
+    s.status_overrides[("POST", "/v1/chat/completions")] = httpx.Response(
+        200, json={"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]}
+    )
+
+    rcpt_path = tmp_path / "cold-restore-receipt.json"
+    c_app, p_app = _cli(
+        s,
+        f"deploy apply -f {rp} --confirm --wait --wait-timeout 5 --wait-interval 0.01 --result-file {rcpt_path}",
+    )
+    assert c_app == 0, p_app
+    assert p_app["data"]["change_effect"]["instance_replacement_required"] is False
+    acts = [a["action"] for a in p_app["data"]["next_actions"]]
+    assert acts[0] == "restore_verify"
+    assert "rollout_plan" not in acts
+
+    c_rv, p_rv = _cli(
+        s,
+        f"models restore-verify -f {rcpt_path} --api-key-stdin",
+        stdin_text="inf-secret\n",
+    )
+    assert c_rv == 0, p_rv
+    assert p_rv["data"]["restore_success"] is True
+    assert p_rv["data"]["instance_replacement"] == "not_required"
+    assert p_rv["data"]["runtime_configuration"]["status"] == "matched"

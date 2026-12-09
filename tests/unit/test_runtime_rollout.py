@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import time
 from datetime import datetime, timedelta
@@ -11,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
+from gpustack_ctl.core.errors import APIError as _A
 from gpustack_ctl.core.errors import CLIError as _C
 from gpustack_ctl.core.errors import UserActionRequiredError as _U
 from gpustack_ctl.core.errors import ValidationError as _V
@@ -880,40 +882,49 @@ def test_runtime_observe_missing_fields_angle_quotes_log_cap_and_distributed(
     assert res_qa["status"] == "matched"
     assert c_qa["reasoning-parser"]["status"] == "matched"
 
-    # 3a. Skipping escalation when rem_b <= len(raw) degrades to runtime_log_byte_limit
+    # 3a. Skipping escalation when (rem_b - head_reserve) <= len(raw) tries bounded head fallback and degrades to runtime_log_byte_limit
     s_cap1 = _svc(bps=["--max-model-len=8192"])
     big_2k = ("INFO 2026-09-20 00:00:00 [worker.py:1] " + ("x" * 1000) + "\n") * 2000
-    seen_tails: list[str] = []
+    seen_caps: list[dict[str, str]] = []
 
     def _cap1_logs(req: httpx.Request) -> httpx.Response:
-        seen_tails.append(req.url.params["tail"])
+        seen_caps.append(dict(req.url.params))
         return httpx.Response(200, headers={"content-type": "text/plain"}, text=big_2k)
 
     s_cap1.status_overrides[("GET", "/v2/model-instances/20/logs")] = _cap1_logs
     c_cap1, p_cap1 = _cli(s_cap1, "models runtime observe --id 10")
     assert c_cap1 == 0, p_cap1
-    assert seen_tails == ["2000"]
+    assert [
+        ("tail", w["tail"]) if "tail" in w else ("range", w["offset"], w["limit"])
+        for w in seen_caps
+    ] == [("tail", "2000"), ("range", "0", "500")]
     rc_cap1 = p_cap1["data"]["runtime_configuration"]
     assert rc_cap1["status"] == "unverified"
     assert rc_cap1["reason"] == "runtime_log_byte_limit"
-    assert rc_cap1["instances"][0]["log_observation"]["requests"] == 1
+    assert rc_cap1["instances"][0]["log_observation"]["requests"] == 2
 
-    # 3b. Tail escalation hitting APIError(runtime_log_byte_limit) degrades instead of crashing
+    # 3b. Tail escalation hitting APIError(runtime_log_byte_limit) tries head fallback and degrades instead of crashing
     s_cap2 = _svc(bps=["--max-model-len=8192"])
     w1_txt = ("INFO 2026-09-20 00:00:00 [worker.py:1] " + ("y" * 700) + "\n") * 2000
     w2_txt = ("INFO 2026-09-20 00:00:00 [worker.py:1] " + ("z" * 700) + "\n") * 4500
+    cap2_seen: list[dict[str, str]] = []
 
     def _cap2_logs(req: httpx.Request) -> httpx.Response:
-        txt = w1_txt if req.url.params["tail"] == "2000" else w2_txt
+        cap2_seen.append(dict(req.url.params))
+        txt = w1_txt if req.url.params.get("tail") == "2000" else w2_txt
         return httpx.Response(200, headers={"content-type": "text/plain"}, text=txt)
 
     s_cap2.status_overrides[("GET", "/v2/model-instances/20/logs")] = _cap2_logs
     c_cap2, p_cap2 = _cli(s_cap2, "models runtime observe --id 10")
     assert c_cap2 == 0, p_cap2
+    assert [
+        ("tail", w["tail"]) if "tail" in w else ("range", w["offset"], w["limit"])
+        for w in cap2_seen
+    ] == [("tail", "2000"), ("tail", "10000"), ("range", "0", "500")]
     rc_cap2 = p_cap2["data"]["runtime_configuration"]
     assert rc_cap2["status"] == "unverified"
     assert rc_cap2["reason"] == "runtime_log_byte_limit"
-    assert rc_cap2["instances"][0]["log_observation"]["requests"] == 2
+    assert rc_cap2["instances"][0]["log_observation"]["requests"] == 3
 
     e_strict_cap = _fail(
         _U,
@@ -925,6 +936,149 @@ def test_runtime_observe_missing_fields_angle_quotes_log_cap_and_distributed(
     )
     assert e_strict_cap.details["reason"] == "runtime_configuration_unknown"
     assert e_strict_cap.details["evidence"]["reason"] == "runtime_log_byte_limit"
+
+    # 3d. Aged-out long-running container logs resolve via bounded head fallback (offset=0, limit=500)
+    head_ok_log = (
+        "INFO 2026-09-20 00:00:00 [startup.py:96] non-default args: {'max_model_len': 8192}\n"
+        + "INFO 2026-09-20 00:00:01 [core.py:2] Initializing a V1 LLM engine (v0.11.0) with config: max_seq_len=8192, enforce_eager=False, speculative_config=None\n"
+        + "INFO 2026-09-20 00:00:02 [kv_cache_utils.py:10] GPU KV cache size: 1,234,567 tokens, Maximum concurrency for 8,192 tokens per request: 12.50x\n"
+        + "INFO 2026-09-20 00:00:03 [gpu_model_runner.py:4] Graph capturing finished in 14 secs, took 1.12 GiB\n"
+    )
+    s_aged = _svc(bps=["--max-model-len=8192"])
+    aged_seen: list[dict[str, str]] = []
+
+    def _aged_logs(req: httpx.Request) -> httpx.Response:
+        aged_seen.append(dict(req.url.params))
+        if req.url.params.get("offset") == "0":
+            return httpx.Response(
+                200, headers={"content-type": "text/plain"}, text=head_ok_log
+            )
+        tail_n = int(req.url.params.get("tail", "2000"))
+        n_lines = {2000: 50, 10000: 100, 50000: 150}.get(tail_n, 200)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain"},
+            text="INFO 2026-09-20 01:00:00 [access.py:1] GET /v1/models 200\n"
+            * n_lines,
+        )
+
+    s_aged.status_overrides[("GET", "/v2/model-instances/20/logs")] = _aged_logs
+    c_aged, p_aged = _cli(s_aged, "models runtime observe --id 10")
+    assert c_aged == 0, p_aged
+    rc_aged = p_aged["data"]["runtime_configuration"]
+    assert rc_aged["status"] == "matched"
+    inst_aged = rc_aged["instances"][0]
+    assert inst_aged["engine_facts"]["kv_cache_tokens"] == 1234567
+    assert inst_aged["log_observation"]["windows"][-1]["offset"] == 0
+    assert inst_aged["log_observation"]["windows"][-1]["limit"] == 500
+    assert "offset" in aged_seen[-1]
+
+    # Head fallback catching a mismatch still fails strict verification as runtime_configuration_mismatched
+    s_aged_mm = _svc(bps=["--max-model-len=16384"])
+    s_aged_mm.status_overrides[("GET", "/v2/model-instances/20/logs")] = _aged_logs
+    e_aged_mm = _fail(
+        _U,
+        re_m.read_runtime_evidence,
+        s_aged_mm.adapter,
+        s_aged_mm.models[10],
+        [s_aged_mm.instances[20]],
+        allow_unverified=False,
+    )
+    assert e_aged_mm.details["reason"] == "runtime_configuration_mismatched"
+
+    # Older server returning HTTP 400 on offset/limit degrades cleanly to unverified tail reason
+    s_old_srv = _svc(bps=["--max-model-len=8192"])
+
+    def _old_srv_logs(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("offset") is not None:
+            return httpx.Response(400, json={"message": "offset unsupported"})
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text=big_2k)
+
+    s_old_srv.status_overrides[("GET", "/v2/model-instances/20/logs")] = _old_srv_logs
+    c_old, p_old = _cli(s_old_srv, "models runtime observe --id 10")
+    assert c_old == 0, p_old
+    assert p_old["data"]["runtime_configuration"]["status"] == "unverified"
+    assert p_old["data"]["runtime_configuration"]["reason"] == "runtime_log_byte_limit"
+
+    # 3e. Initial tail=2000 still retains the full 4 MB window budget (e.g. 3.6 MB with late startup lines)
+    s_big_first = _svc(bps=["--max-model-len=8192"])
+    pad_line = "INFO 2026-09-20 00:00:00 [worker.py:1] " + ("p" * 1760) + "\n"
+    big_ok_first = (pad_line * 2000) + head_ok_log
+    assert 3_500_000 < len(big_ok_first.encode("utf-8")) < 4_000_000
+    s_big_first.status_overrides[("GET", "/v2/model-instances/20/logs")] = lambda _req: (
+        httpx.Response(200, headers={"content-type": "text/plain"}, text=big_ok_first)
+    )
+    c_bf, p_bf = _cli(s_big_first, "models runtime observe --id 10")
+    assert c_bf == 0, p_bf
+    assert p_bf["data"]["runtime_configuration"]["status"] == "matched"
+    assert (
+        p_bf["data"]["runtime_configuration"]["instances"][0]["log_observation"][
+            "requests"
+        ]
+        == 1
+    )
+
+    # 3f. Head fallback propagates 503 APIError, degrades on compressed responses, and ignores **kwargs stubs
+    assert re_m._rd_supports_head(lambda *a, **kw: "") is False
+    with pytest.raises(TypeError):
+        re_m._decode_log_payload(123)
+
+    s_503 = _svc(bps=["--max-model-len=8192"])
+    s_503.status_overrides[("GET", "/v2/model-instances/20/logs")] = lambda req: (
+        httpx.Response(503, json={"message": "busy"})
+        if req.url.params.get("offset") is not None
+        else httpx.Response(200, headers={"content-type": "text/plain"}, text=big_2k)
+    )
+    e_503 = _fail(
+        _A,
+        re_m.read_runtime_evidence,
+        s_503.adapter,
+        s_503.models[10],
+        [s_503.instances[20]],
+        allow_unverified=True,
+    )
+    assert e_503.details["status_code"] == 503
+
+    s_gzip = _svc(bps=["--max-model-len=8192"])
+    s_gzip.status_overrides[("GET", "/v2/model-instances/20/logs")] = lambda req: (
+        httpx.Response(
+            200,
+            headers={"content-type": "text/plain", "content-encoding": "gzip"},
+            content=gzip.compress(b"compressed"),
+        )
+        if req.url.params.get("offset") is not None
+        else httpx.Response(200, headers={"content-type": "text/plain"}, text=big_2k)
+    )
+    c_gz, p_gz = _cli(s_gzip, "models runtime observe --id 10")
+    assert c_gz == 0, p_gz
+    assert p_gz["data"]["runtime_configuration"]["status"] == "unverified"
+    assert p_gz["data"]["runtime_configuration"]["reason"] == "runtime_log_byte_limit"
+
+    # Identical tail bytes on tail=2000 and tail=10000 indicate complete short log -> skip head fallback
+    s_short_miss = _svc(bps=["--max-model-len=8192"])
+    short_seen: list[dict[str, str]] = []
+
+    def _short_miss_logs(req: httpx.Request) -> httpx.Response:
+        short_seen.append(dict(req.url.params))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain"},
+            text="INFO 2026-09-20 00:00:00 [worker.py:1] plain line\n",
+        )
+
+    s_short_miss.status_overrides[("GET", "/v2/model-instances/20/logs")] = (
+        _short_miss_logs
+    )
+    c_sm, p_sm = _cli(s_short_miss, "models runtime observe --id 10")
+    assert c_sm == 0, p_sm
+    assert [w.get("tail") for w in short_seen] == ["2000", "10000"]
+    assert all("offset" not in w for w in short_seen)
+    assert (
+        p_sm["data"]["runtime_configuration"]["instances"][0]["log_observation"][
+            "requests"
+        ]
+        == 2
+    )
 
     # 3c. Distributed subordinate workers degrade to unverified in passive observe, still block strictly
     s_dist = _svc(bps=["--max-model-len=8192"])
@@ -1419,6 +1573,35 @@ def test_multi_backend_generation_verification_and_negative_paths(
     def _bump_gen(_req: httpx.Request) -> httpx.Response:
         s_gc.instances[20]["restart_count"] = 1
         return httpx.Response(200, text="restarted\n")
+
+    # Cold-start (0 -> 1) touching unsupported field still blocks verify_runtime_configuration cleanly
+    s_cs = _svc(bps=["--max-model-len=8192"])
+    s_cs.models[10]["replicas"] = 0
+    s_cs.models[10]["ready_replicas"] = 0
+    s_cs.instances.clear()
+    pl_cs = dc.build_model_change_plan(
+        s_cs.client,
+        selector=mo.ModelSelector(model_id=10),
+        changes={
+            "replicas": 1,
+            "image_name": "custom/vllm:v1",
+            "backend_version": None,
+        },
+        server_url=s_cs.base_url,
+        organization_id=None,
+    )[0]
+    rc_cs = dc.apply_model_change_plan(
+        s_cs.client, plan=pl_cs, confirmed=True, expected_url=s_cs.base_url
+    )[0]
+    err_cs = _fail(
+        _U,
+        ir.verify_runtime_configuration,
+        s_cs.client,
+        path=None,
+        plan=pl_cs,
+        applied_result=rc_cs,
+    )
+    assert err_cs.details["reason"] == "runtime_verification_unsupported"
 
     s_gc.status_overrides[("GET", "/v2/model-instances/20/logs")] = _bump_gen
     err_gc = _fail(

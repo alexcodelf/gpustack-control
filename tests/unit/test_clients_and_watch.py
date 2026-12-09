@@ -304,7 +304,33 @@ def test_adapter_streaming_logs_eval_and_delete() -> None:
         adp.read_runtime_logs(20, tail=50, max_bytes=1000)
     svc.status_overrides.pop(("GET", lp))
     assert "max_model_len" in adp.read_runtime_logs(20, tail=50, max_bytes=1000)
-    for r_kw in ({"tail": 0}, {"max_bytes": 0}):
+    seen_rng_params: list[dict[str, str]] = []
+
+    def _rng_logs(req: httpx.Request) -> httpx.Response:
+        seen_rng_params.append(dict(req.url.params))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain"},
+            text="INFO startup max_model_len=131072\n",
+        )
+
+    svc.status_overrides[("GET", lp)] = _rng_logs
+    assert "max_model_len" in adp.read_runtime_logs(
+        20, offset=0, limit=500, max_bytes=1000
+    )
+    assert seen_rng_params == [
+        {"offset": "0", "limit": "500", "follow": "false", "previous": "false"}
+    ]
+    svc.status_overrides.pop(("GET", lp))
+    for r_kw in (
+        {"tail": 0},
+        {"max_bytes": 0},
+        {"offset": -1, "limit": 10},
+        {"offset": 0, "limit": 0},
+        {"offset": 0},
+        {"limit": 10},
+        {"tail": 10, "offset": 0, "limit": 10},
+    ):
         with _BAD(errors.ValidationError):
             adp.read_runtime_logs(20, **r_kw)
 
