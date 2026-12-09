@@ -247,9 +247,12 @@ def test_canonical_implementations_and_deleted_shims() -> None:
                 for a in n.names:
                     if a.name.split(".")[0] in FORBIDDEN_RUNTIME:
                         bad_rt.append((rel, n.lineno, a.name))
-            elif isinstance(n, ast.ImportFrom) and not n.level:
-                if (n.module or "").split(".")[0] in FORBIDDEN_RUNTIME:
-                    bad_rt.append((rel, n.lineno, n.module))
+            elif (
+                isinstance(n, ast.ImportFrom)
+                and not n.level
+                and (n.module or "").split(".")[0] in FORBIDDEN_RUNTIME
+            ):
+                bad_rt.append((rel, n.lineno, n.module))
     assert dup_syms == [] and bad_rt == []
 
 
