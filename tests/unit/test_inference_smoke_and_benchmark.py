@@ -1645,10 +1645,16 @@ def test_stream_empty_deltas_and_clock_regression(
     assert result["itl_samples"] == [0, 0.5]
     assert result["ttft_seconds"] == result["generation_ttft_seconds"] == 1
     assert parser.content_parts == ["a", "b"]
+    with pytest.raises(_A) as exc_non_dict:
+        ie.StreamResponseParser(status=200).feed(b"data: [1]\n")
+    assert exc_non_dict.value.details["validation_reason"] == "invalid_stream_event"
     nested_list = b"data: " + b"[" * 2000 + b"]" * 2000 + b"\n"
     with pytest.raises(_A) as exc:
         ie.StreamResponseParser(status=200).feed(nested_list)
-    assert exc.value.details["validation_reason"] == "invalid_stream_event"
+    assert exc.value.details["validation_reason"] in {
+        "invalid_json",
+        "invalid_stream_event",
+    }
     with pytest.raises(_A) as exc_bad:
         ie.StreamResponseParser(status=200).feed(b"data: {\n")
     assert exc_bad.value.details["validation_reason"] == "invalid_json"
