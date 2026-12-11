@@ -11,7 +11,7 @@ import os
 import stat
 import struct
 import sys
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -195,6 +195,8 @@ def test_compare_logprobs_distinguishes_comparison_from_quality_gate(
     assert "ok" not in p_same
     assert p_same["kl_mean"] == pytest.approx(0.0)
     assert p_same["top1_agreement"] == pytest.approx(1.0)
+    assert p_same["kl_se_note"] == "token_level_iid_unadjusted"
+    assert p_same["unidentified_prompt_positions"] == 0
 
     rc_deg, p_deg, _ = _run_cli(
         ["compare-logprobs", "--ref", str(ref_path), "--candidate", str(cand_deg_path)]
@@ -323,3 +325,199 @@ def test_evaluate_vision_response_file_and_self_test(tmp_path: Path) -> None:
     assert rc_st == 0
     assert p_st["ok"] is True
     assert all(p_st["checks"].values())
+
+
+@pytest.mark.parametrize(
+    ("argv", "secret", "expect_flag"),
+    [
+        (["sk-SECRET123"], "sk-SECRET123", None),
+        (["hf_SECRET123456"], "hf_SECRET123456", None),
+        (["--bearer", "sk-SECRET123"], "sk-SECRET123", None),
+        (["--unknown-flag", "hf_SECRET123456"], "hf_SECRET123456", None),
+        (["--bearer=sk-SECRET123"], "sk-SECRET123", "--bearer=[REDACTED]"),
+        (["--token=hf_SECRET123456"], "hf_SECRET123456", "--token=[REDACTED]"),
+        (["--self-test=sk-SECRET123"], "sk-SECRET123", "--self-test"),
+        (
+            ["generate-needle", "--unknown-flag", "sk-SECRET123"],
+            "sk-SECRET123",
+            "--unknown-flag",
+        ),
+        (
+            ["generate-needle", "--unknown-flag", "hf_SECRET123456"],
+            "hf_SECRET123456",
+            "--unknown-flag",
+        ),
+        (
+            ["generate-needle", "--unknown-flag", "Bearer sk-SECRET123"],
+            "sk-SECRET123",
+            "--unknown-flag",
+        ),
+    ],
+)
+def test_cli_parser_errors_never_echo_argv_secrets(
+    argv: list[str], secret: str, expect_flag: str | None
+) -> None:
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+        rc = probe.main(argv)
+    stdout_raw = out_buf.getvalue()
+    stderr_raw = err_buf.getvalue()
+    assert rc == 2
+    payload = json.loads(stdout_raw)
+    assert payload["ok"] is False
+    assert payload["code"] == "argument_error"
+    assert payload["reason"] == "invalid_cli_arguments"
+    assert secret not in stdout_raw
+    assert secret not in stderr_raw
+    assert "[REDACTED]" in payload["message"]
+    if expect_flag is not None:
+        assert expect_flag in payload["message"]
+
+
+def test_cli_parser_errors_keep_safe_unknown_flag_readable() -> None:
+    rc, payload, _ = _run_cli(["--unknown-flag"])
+    assert rc == 2
+    assert payload["code"] == "argument_error"
+    assert "--unknown-flag" in payload["message"]
+
+
+def test_compare_logprobs_vllm_top10_preserved_and_rank10_not_mispicked(
+    tmp_path: Path,
+) -> None:
+    # Actual token is at rank 1 (within top-10): entries have ranks 1..10 only.
+    ref_entry = {
+        f"tok{r}": {
+            "logprob": -0.2 * r,
+            "rank": r,
+            "decoded_token": f"tok{r}",
+        }
+        for r in range(1, 11)
+    }
+    cand_entry = {
+        f"tok{r}": {
+            "logprob": (-0.2 * r) if r <= 5 else (-0.2 * r - 1.5),
+            "rank": r,
+            "decoded_token": f"tok{r}",
+        }
+        for r in range(1, 11)
+    }
+    ref_raw = {"choices": [{"prompt_logprobs": [None, ref_entry]}]}
+    cand_raw = {"choices": [{"prompt_logprobs": [None, cand_entry]}]}
+
+    # Verify extracted top_logprobs keeps all 10 ranks (not truncated to 5)
+    # and does not misidentify rank 10 as the actual prompt token.
+    positions = probe._extract_prompt_logprob_positions(ref_raw, mode="prompt_logprobs")
+    assert positions is not None and len(positions) == 1
+    assert len(positions[0]["top_logprobs"]) == 10
+    assert "tok10" in positions[0]["top_logprobs"]
+    assert positions[0]["token"] is None
+    assert positions[0]["token_logprob"] is None
+
+    ref_path = tmp_path / "vllm-top10-ref.json"
+    cand_path = tmp_path / "vllm-top10-cand.json"
+    ref_path.write_text(json.dumps(ref_raw), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand_raw), encoding="utf-8")
+
+    rc, payload, _ = _run_cli(
+        ["compare-logprobs", "--ref", str(ref_path), "--candidate", str(cand_path)]
+    )
+    assert rc == 0
+    assert payload["status"] == "compared"
+    assert payload["unidentified_prompt_positions"] == 1
+    assert payload["delta_nll"] is None
+    assert payload["kl_se_note"] == "token_level_iid_unadjusted"
+    # Ranks 6..10 differ between ref and cand, so KL must be > 0 (proves top-10 wasn't truncated to 5).
+    assert payload["kl_mean"] > 0.0
+
+    # With explicit --top-k 5, ranks 6..10 are excluded so top-5 matches identically (KL == 0).
+    rc_k5, payload_k5, _ = _run_cli(
+        [
+            "compare-logprobs",
+            "--ref",
+            str(ref_path),
+            "--candidate",
+            str(cand_path),
+            "--top-k",
+            "5",
+        ]
+    )
+    assert rc_k5 == 0
+    assert payload_k5["kl_mean"] == pytest.approx(0.0)
+    assert payload_k5["unidentified_prompt_positions"] == 1
+    assert payload_k5["delta_nll"] is None
+
+
+def test_compare_logprobs_vllm_top5_with_unique_extra_rank8_identifies_actual_token(
+    tmp_path: Path,
+) -> None:
+    ref_entry = {
+        f"tok{r}": {
+            "logprob": -0.3 * r,
+            "rank": r,
+            "decoded_token": f"tok{r}",
+        }
+        for r in range(1, 6)
+    }
+    ref_entry["tok8"] = {"logprob": -3.2, "rank": 8, "decoded_token": "tok8"}
+
+    cand_entry = {
+        f"tok{r}": {
+            "logprob": -0.3 * r,
+            "rank": r,
+            "decoded_token": f"tok{r}",
+        }
+        for r in range(1, 6)
+    }
+    cand_entry["tok8"] = {"logprob": -4.7, "rank": 8, "decoded_token": "tok8"}
+
+    ref_raw = {"choices": [{"prompt_logprobs": [None, ref_entry]}]}
+    cand_raw = {"choices": [{"prompt_logprobs": [None, cand_entry]}]}
+
+    positions = probe._extract_prompt_logprob_positions(ref_raw, mode="prompt_logprobs")
+    assert positions is not None and len(positions) == 1
+    assert set(positions[0]["top_logprobs"]) == {"tok1", "tok2", "tok3", "tok4", "tok5"}
+    assert positions[0]["token"] == "tok8"
+    assert positions[0]["token_logprob"] == pytest.approx(-3.2)
+
+    ref_path = tmp_path / "vllm-top5-ref.json"
+    cand_path = tmp_path / "vllm-top5-cand.json"
+    ref_path.write_text(json.dumps(ref_raw), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand_raw), encoding="utf-8")
+
+    for extra_args in ([], ["--top-k", "5"]):
+        rc, payload, _ = _run_cli(
+            [
+                "compare-logprobs",
+                "--ref",
+                str(ref_path),
+                "--candidate",
+                str(cand_path),
+                *extra_args,
+            ]
+        )
+        assert rc == 0
+        assert payload["status"] == "compared"
+        assert payload["unidentified_prompt_positions"] == 0
+        assert payload["delta_nll"] == pytest.approx(1.5)
+        assert payload["kl_se_note"] == "token_level_iid_unadjusted"
+
+    # Invalid --top-k values are rejected with exit code 2.
+    for bad_k in ("0", "-3", "abc"):
+        rc_bad, err_bad, _ = _run_cli(
+            [
+                "compare-logprobs",
+                "--ref",
+                str(ref_path),
+                "--candidate",
+                str(cand_path),
+                "--top-k",
+                bad_k,
+            ]
+        )
+        assert rc_bad == 2
+        assert err_bad["ok"] is False
+
+
+def test_dead_reject_raw_key_action_removed() -> None:
+    assert not hasattr(probe, "_RejectRawKeyAction")

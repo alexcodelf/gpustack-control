@@ -27,7 +27,6 @@ EXIT_USAGE = 2
 MAX_PROMPTS_BYTES = 8_000_000
 MAX_REF_BYTES = 16_000_000
 MAX_RESPONSE_BYTES = 16_000_000
-DEFAULT_TOP_K = 5
 
 _COLOR_RGB: dict[str, tuple[int, int, int]] = {
     "red": (255, 0, 0),
@@ -477,10 +476,49 @@ def _finite_float(val: Any) -> float | None:
     return fv if math.isfinite(fv) else None
 
 
+def _validate_top_k(top_k: int | None) -> int | None:
+    if top_k is None:
+        return None
+    if type(top_k) is not int or top_k < 1:
+        raise ProbeError(
+            "--top-k must be a positive integer (>= 1).",
+            reason="out_of_range",
+            details={"option": "--top-k", "min": 1},
+        )
+    return top_k
+
+
+def _infer_ranked_top_k(raw_plp: list[Any]) -> int | None:
+    """Infer top-K cutoff across ranked vLLM prompt_logprobs entries."""
+    inferred: list[int] = []
+    for entry in raw_plp:
+        if not isinstance(entry, dict) or not entry:
+            continue
+        if "top_logprobs" in entry and isinstance(entry["top_logprobs"], dict):
+            continue
+        ranks: list[int] = []
+        for val in entry.values():
+            if isinstance(val, dict):
+                rank = val.get("rank")
+                if type(rank) is int and rank >= 1:
+                    ranks.append(rank)
+        if not ranks:
+            continue
+        rank_set = set(ranks)
+        contiguous = 0
+        while (contiguous + 1) in rank_set:
+            contiguous += 1
+        inferred.append(contiguous if contiguous >= 1 else len(ranks))
+    if not inferred:
+        return None
+    return max(1, min(inferred))
+
+
 def _extract_prompt_logprob_positions(
-    body: dict[str, Any], *, mode: str
+    body: dict[str, Any], *, mode: str, top_k: int | None = None
 ) -> list[dict[str, Any]] | None:
     """Normalize prompt_logprobs or echo logprobs into a list of position dicts."""
+    validated_k = _validate_top_k(top_k)
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
@@ -492,6 +530,9 @@ def _extract_prompt_logprob_positions(
             raw_plp = body.get("prompt_logprobs")
         if not isinstance(raw_plp, list) or not raw_plp:
             return None
+        effective_k = (
+            validated_k if validated_k is not None else _infer_ranked_top_k(raw_plp)
+        )
         lp_obj = ch.get("logprobs") if isinstance(ch.get("logprobs"), dict) else {}
         tokens_list = (
             lp_obj.get("tokens") if isinstance(lp_obj.get("tokens"), list) else []
@@ -533,7 +574,7 @@ def _extract_prompt_logprob_positions(
                         rank = val.get("rank")
                         if type(rank) is int:
                             ranked_candidates.append((rank, tok_name, lp_v))
-                            if rank > DEFAULT_TOP_K:
+                            if effective_k is not None and rank > effective_k:
                                 continue
                         top_map[tok_name] = lp_v
                     elif (lp_v := _finite_float(val)) is not None:
@@ -544,11 +585,23 @@ def _extract_prompt_logprob_positions(
                     and actual_tok in top_map
                 ):
                     actual_lp = top_map[actual_tok]
-                if actual_lp is None and ranked_candidates:
-                    ranked_candidates.sort(key=lambda item: item[0])
-                    if ranked_candidates[-1][0] > DEFAULT_TOP_K:
-                        actual_tok = ranked_candidates[-1][1]
-                        actual_lp = ranked_candidates[-1][2]
+                if actual_lp is None and ranked_candidates and effective_k is not None:
+                    top_entries = [
+                        item
+                        for item in ranked_candidates
+                        if 1 <= item[0] <= effective_k
+                    ]
+                    extra_entries = [
+                        item for item in ranked_candidates if item[0] > effective_k
+                    ]
+                    if (
+                        len(top_entries) == effective_k
+                        and {item[0] for item in top_entries}
+                        == set(range(1, effective_k + 1))
+                        and len(extra_entries) == 1
+                    ):
+                        actual_tok = extra_entries[0][1]
+                        actual_lp = extra_entries[0][2]
             if top_map:
                 positions.append(
                     {
@@ -670,8 +723,13 @@ def _compute_position_kl_and_metrics(
 
 
 def _normalize_logprobs_record(
-    parsed: Any, *, label: str, path_str: str | None = None
+    parsed: Any,
+    *,
+    label: str,
+    path_str: str | None = None,
+    top_k: int | None = None,
 ) -> dict[str, Any]:
+    validated_k = _validate_top_k(top_k)
     det = {"path": path_str} if path_str is not None else {}
     if not isinstance(parsed, dict):
         raise ProbeError(
@@ -681,10 +739,14 @@ def _normalize_logprobs_record(
         )
     if "choices" in parsed and "prompts" not in parsed:
         mode = "prompt_logprobs"
-        positions = _extract_prompt_logprob_positions(parsed, mode="prompt_logprobs")
+        positions = _extract_prompt_logprob_positions(
+            parsed, mode="prompt_logprobs", top_k=validated_k
+        )
         if positions is None:
             mode = "echo"
-            positions = _extract_prompt_logprob_positions(parsed, mode="echo")
+            positions = _extract_prompt_logprob_positions(
+                parsed, mode="echo", top_k=validated_k
+            )
         if not positions:
             raise ProbeError(
                 f"{label} completion payload contains no usable logprobs.",
@@ -735,7 +797,9 @@ def _normalize_logprobs_record(
     }
 
 
-def load_logprobs_file(path_str: str, *, label: str) -> dict[str, Any]:
+def load_logprobs_file(
+    path_str: str, *, label: str, top_k: int | None = None
+) -> dict[str, Any]:
     """Load and normalize a saved offline logprobs JSON record."""
     raw = read_bounded_regular_file(path_str, max_bytes=MAX_REF_BYTES, label=label)
     try:
@@ -746,7 +810,9 @@ def load_logprobs_file(path_str: str, *, label: str) -> dict[str, Any]:
             reason="invalid_logprobs_ref",
             details={"path": path_str, "error": type(exc).__name__},
         ) from None
-    return _normalize_logprobs_record(parsed, label=label, path_str=path_str)
+    return _normalize_logprobs_record(
+        parsed, label=label, path_str=path_str, top_k=top_k
+    )
 
 
 def compare_logprob_records(
@@ -754,10 +820,14 @@ def compare_logprob_records(
     cand_record: dict[str, Any],
     *,
     prompts: list[str] | None = None,
+    top_k: int | None = None,
 ) -> dict[str, Any]:
     """Compute offline KL divergence, Top-1 agreement, and delta_nll without threshold gates."""
-    ref_norm = _normalize_logprobs_record(ref_record, label="--ref")
-    cand_norm = _normalize_logprobs_record(cand_record, label="--candidate")
+    validated_k = _validate_top_k(top_k)
+    ref_norm = _normalize_logprobs_record(ref_record, label="--ref", top_k=validated_k)
+    cand_norm = _normalize_logprobs_record(
+        cand_record, label="--candidate", top_k=validated_k
+    )
 
     ref_prompts = [item["prompt"] for item in ref_norm["prompts"]]
     cand_prompts = [item["prompt"] for item in cand_norm["prompts"]]
@@ -775,6 +845,7 @@ def compare_logprob_records(
     all_kls: list[float] = []
     all_top1: list[int] = []
     all_dnll: list[float] = []
+    all_unidentified = 0
     per_prompt: list[dict[str, Any]] = []
 
     for idx, (ref_item, cand_item) in enumerate(
@@ -786,6 +857,7 @@ def compare_logprob_records(
         p_kls: list[float] = []
         p_top1: list[int] = []
         p_dnll: list[float] = []
+        p_unidentified = 0
         for pos_idx in range(aligned):
             metrics = _compute_position_kl_and_metrics(
                 ref_pos_list[pos_idx], cand_pos_list[pos_idx]
@@ -800,6 +872,9 @@ def compare_logprob_records(
             if dnll_v is not None:
                 p_dnll.append(dnll_v)
                 all_dnll.append(dnll_v)
+            else:
+                p_unidentified += 1
+                all_unidentified += 1
         p_mean = statistics.fmean(p_kls) if p_kls else 0.0
         p_se = (
             statistics.stdev(p_kls) / math.sqrt(len(p_kls)) if len(p_kls) >= 2 else 0.0
@@ -810,6 +885,7 @@ def compare_logprob_records(
                 "aligned_tokens": len(p_kls),
                 "ref_tokens": len(ref_pos_list),
                 "cand_tokens": len(cand_pos_list),
+                "unidentified_prompt_positions": p_unidentified,
                 "kl_mean": round(p_mean, 9),
                 "kl_se": round(p_se, 9),
                 "top1_agreement": round(statistics.fmean(p_top1), 6) if p_top1 else 0.0,
@@ -827,6 +903,8 @@ def compare_logprob_records(
             "reason": "zero_aligned_tokens",
             "prompt_count": len(per_prompt),
             "aligned_tokens": 0,
+            "unidentified_prompt_positions": 0,
+            "kl_se_note": "token_level_iid_unadjusted",
         }
 
     g_mean = statistics.fmean(all_kls)
@@ -846,8 +924,10 @@ def compare_logprob_records(
         "evaluation_status": "inconclusive",
         "prompt_count": len(per_prompt),
         "aligned_tokens": len(all_kls),
+        "unidentified_prompt_positions": all_unidentified,
         "kl_mean": round(g_mean, 9),
         "kl_se": round(g_se, 9),
+        "kl_se_note": "token_level_iid_unadjusted",
         "top1_agreement": round(g_top1, 6),
         "delta_nll": round(g_dnll, 6) if g_dnll is not None else None,
         "per_prompt": per_prompt,
@@ -1007,18 +1087,49 @@ def run_self_test() -> dict[str, Any]:
     }
     kl_same = compare_logprob_records(ref_doc, ref_doc)
     kl_deg = compare_logprob_records(ref_doc, degraded_doc)
+    top10_entry = {
+        f"t{r}": {"logprob": -0.2 * r, "rank": r, "decoded_token": f"t{r}"}
+        for r in range(1, 11)
+    }
+    top10_doc = {"choices": [{"prompt_logprobs": [top10_entry]}]}
+    kl_top10 = compare_logprob_records(top10_doc, top10_doc)
+    top5_ref_entry = {
+        f"t{r}": {"logprob": -0.3 * r, "rank": r, "decoded_token": f"t{r}"}
+        for r in range(1, 6)
+    }
+    top5_ref_entry["t8"] = {"logprob": -3.0, "rank": 8, "decoded_token": "t8"}
+    top5_cand_entry = {
+        f"t{r}": {"logprob": -0.3 * r, "rank": r, "decoded_token": f"t{r}"}
+        for r in range(1, 6)
+    }
+    top5_cand_entry["t8"] = {"logprob": -4.5, "rank": 8, "decoded_token": "t8"}
+    kl_top5_extra = compare_logprob_records(
+        {"choices": [{"prompt_logprobs": [top5_ref_entry]}]},
+        {"choices": [{"prompt_logprobs": [top5_cand_entry]}]},
+    )
     kl_ok = (
         kl_same["status"] == "compared"
         and kl_same["kl_mean"] == 0.0
         and kl_same["passed"] is None
         and kl_same["quality_judgement"] == "not_evaluated"
+        and kl_same["kl_se_note"] == "token_level_iid_unadjusted"
+        and kl_same["unidentified_prompt_positions"] == 0
         and "ok" not in kl_same
         and kl_deg["status"] == "compared"
         and kl_deg["top1_agreement"] == 0.0
         and kl_deg["delta_nll"] == 8.9
         and kl_deg["passed"] is None
         and kl_deg["quality_judgement"] == "not_evaluated"
+        and kl_deg["kl_se_note"] == "token_level_iid_unadjusted"
+        and kl_deg["unidentified_prompt_positions"] == 0
         and "ok" not in kl_deg
+        and kl_top10["status"] == "compared"
+        and kl_top10["unidentified_prompt_positions"] == 1
+        and kl_top10["delta_nll"] is None
+        and kl_top10["kl_se_note"] == "token_level_iid_unadjusted"
+        and kl_top5_extra["status"] == "compared"
+        and kl_top5_extra["unidentified_prompt_positions"] == 0
+        and kl_top5_extra["delta_nll"] == 1.5
     )
 
     vis_pos = [
@@ -1062,17 +1173,47 @@ def run_self_test() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-class _RejectRawKeyAction(argparse.Action):
-    """Consume an optional secret token without retaining it and mark argv invalid."""
+_INVALID_CHOICE_RE = re.compile(
+    r"(invalid choice:\s*)(?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")"
+)
+_IGNORED_EXPLICIT_RE = re.compile(
+    r"(ignored explicit argument\s+)(?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")"
+)
+_UNRECOGNIZED_ARGS_RE = re.compile(r"(unrecognized arguments:\s*)(.+)$", re.DOTALL)
+_INLINE_FLAG_VAL_RE = re.compile(r"(--?[A-Za-z0-9][A-Za-z0-9_-]*)=[^\s]+")
+_AUTH_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic|Token)\s+\S+")
+_SECRET_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sk-|pk-|rk-|gsk[-_]|hf_|ghp_)[A-Za-z0-9._-]+"
+)
 
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
-    ) -> None:
-        setattr(namespace, self.dest, True)
+
+def _redact_inline_secrets(text: str) -> str:
+    text = _INLINE_FLAG_VAL_RE.sub(r"\1=[REDACTED]", text)
+    text = _AUTH_TOKEN_RE.sub(r"\1 [REDACTED]", text)
+    return _SECRET_PREFIX_RE.sub("[REDACTED]", text)
+
+
+def _sanitize_unrecognized_args(match: re.Match[str]) -> str:
+    prefix, tail = match.group(1), match.group(2)
+    redacted_tokens: list[str] = []
+    for tok in tail.split():
+        if tok.startswith("-"):
+            if "=" in tok:
+                flag, _ = tok.split("=", 1)
+                redacted_tokens.append(f"{_redact_inline_secrets(flag)}=[REDACTED]")
+            else:
+                redacted_tokens.append(_redact_inline_secrets(tok))
+        else:
+            redacted_tokens.append("[REDACTED]")
+    return prefix + " ".join(redacted_tokens)
+
+
+def _sanitize_parser_error(message: str) -> str:
+    """Redact potential secret values from argparse error messages."""
+    sanitized = _INVALID_CHOICE_RE.sub(r"\1'[REDACTED]'", message)
+    sanitized = _IGNORED_EXPLICIT_RE.sub(r"\1'[REDACTED]'", sanitized)
+    sanitized = _UNRECOGNIZED_ARGS_RE.sub(_sanitize_unrecognized_args, sanitized)
+    return _redact_inline_secrets(sanitized)
 
 
 class _StrictParser(argparse.ArgumentParser):
@@ -1083,7 +1224,11 @@ class _StrictParser(argparse.ArgumentParser):
         )
 
     def error(self, message: str) -> None:
-        raise ProbeError(message, code="argument_error", reason="invalid_cli_arguments")
+        raise ProbeError(
+            _sanitize_parser_error(message),
+            code="argument_error",
+            reason="invalid_cli_arguments",
+        )
 
 
 def _parse_int_range(raw: str, *, flag: str, lo: int, hi: int) -> int:
@@ -1104,27 +1249,29 @@ def _parse_int_range(raw: str, *, flag: str, lo: int, hi: int) -> int:
     return val
 
 
+def _parse_positive_int(raw: str, *, flag: str) -> int:
+    s = raw.strip()
+    if not re.fullmatch(r"[+-]?[0-9]+", s):
+        raise ProbeError(
+            f"{flag} must be an integer.",
+            reason="invalid_number",
+            details={"option": flag},
+        )
+    val = int(s)
+    if val < 1:
+        raise ProbeError(
+            f"{flag} must be a positive integer (>= 1).",
+            reason="out_of_range",
+            details={"option": flag, "min": 1},
+        )
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the offline CLI argument parser for probe_agent_route.py."""
     parser = _StrictParser(
         prog="probe_agent_route.py",
         description=__doc__,
-    )
-    parser.add_argument(
-        "--api-key",
-        dest="rejected_raw_api_key",
-        nargs="?",
-        action=_RejectRawKeyAction,
-        default=False,
-        help="Disallowed: raw API keys in argv are rejected.",
-    )
-    parser.add_argument(
-        "--api-key-value",
-        dest="rejected_raw_api_key",
-        nargs="?",
-        action=_RejectRawKeyAction,
-        default=False,
-        help="Disallowed: raw API keys in argv are rejected.",
     )
     parser.add_argument(
         "--output-file",
@@ -1176,6 +1323,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_kl.add_argument(
         "--prompts-file", help="Optional prompts file to verify alignment."
+    )
+    p_kl.add_argument(
+        "--top-k",
+        default=None,
+        help="Optional positive integer top-K cutoff for ranked prompt_logprobs (inferred if omitted).",
     )
     p_kl.add_argument("--output-file", dest="sub_output_file")
 
@@ -1272,11 +1424,6 @@ def main(argv: list[str] | None = None) -> int:
 
         parser = build_parser()
         args = parser.parse_args(raw_argv)
-        if args.rejected_raw_api_key:
-            raise ProbeError(
-                "Raw API keys in argv (--api-key / --api-key-value) are disallowed.",
-                reason="raw_api_key_in_argv_disallowed",
-            )
 
         output_file = getattr(args, "sub_output_file", None) or getattr(
             args, "top_output_file", None
@@ -1306,14 +1453,23 @@ def main(argv: list[str] | None = None) -> int:
             res = generate_vision_image(width=width, height=height, color=args.color)
             rc = EXIT_OK
         elif args.command == "compare-logprobs":
-            ref_doc = load_logprobs_file(args.ref, label="--ref")
-            cand_doc = load_logprobs_file(args.candidate, label="--candidate")
+            top_k = (
+                _parse_positive_int(args.top_k, flag="--top-k")
+                if args.top_k is not None
+                else None
+            )
+            ref_doc = load_logprobs_file(args.ref, label="--ref", top_k=top_k)
+            cand_doc = load_logprobs_file(
+                args.candidate, label="--candidate", top_k=top_k
+            )
             kl_prompts = (
                 load_kl_prompts(args.prompts_file)
                 if args.prompts_file is not None
                 else None
             )
-            res = compare_logprob_records(ref_doc, cand_doc, prompts=kl_prompts)
+            res = compare_logprob_records(
+                ref_doc, cand_doc, prompts=kl_prompts, top_k=top_k
+            )
             rc = EXIT_OK if res["status"] == "compared" else EXIT_FAILED
         elif args.command == "evaluate-vision":
             if args.response_file is not None:
