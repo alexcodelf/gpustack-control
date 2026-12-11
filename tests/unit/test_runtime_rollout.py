@@ -1608,3 +1608,44 @@ def test_multi_backend_generation_verification_and_negative_paths(
         _U, re_m.observe_current_runtime, s_gc.client, identity=id_sg, revision=rev_gc
     )
     assert err_gc.details["reason"] == "runtime_generation_changed"
+
+
+def test_non_vllm_backend_mismatch_with_vllm_instance_and_unverified_fields() -> None:
+    from gpustack_ctl.deploy import deployment_identity as di
+    from gpustack_ctl.models import configuration_identity as ci
+
+    s = _svc(bps=[])
+    s.models[10]["backend"] = "sglang"
+    s.models[10]["backend_version"] = None
+    s.instances[20] = _f.make_instance(id=20, state="running", backend="vllm")
+    rev = ci.configuration_revision(s.models[10])
+    _, id_sg = di.observe_deployment_identity(
+        s.adapter,
+        model_id=10,
+        route_id=7,
+        server_url=s.base_url,
+        organization_id=None,
+        require_unique_target=True,
+    )
+
+    # FakeGPUStackService preserves explicit backend="vllm" on an SGLang model.
+    err = _fail(
+        _U, re_m.observe_current_runtime, s.client, identity=id_sg, revision=rev
+    )
+    assert err.details["reason"] == "runtime_configuration_mismatched"
+    ev = err.details["evidence"]
+    assert ev["status"] == "mismatched"
+    assert ev["reason"] == "runtime_backend_mismatch"
+    gen_chk = next(c for c in ev["checks"] if c["field"] == "instance_generation")
+    assert gen_chk["status"] == "mismatched"
+
+    s.models[10].update(
+        image_name="lmsysorg/sglang:v0.4.6",
+        gpu_selector={"gpu_ids": ["11-0"]},
+        cpu_offloading=True,
+    )
+    cfg = ci.configuration_revision(s.models[10])["configuration"]
+    unverified = re_m.unverified_runtime_fields(cfg)
+    assert "image_name" in unverified
+    assert "gpu_selector" in unverified
+    assert "cpu_offloading" in unverified

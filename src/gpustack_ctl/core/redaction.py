@@ -12,18 +12,340 @@ from urllib.parse import urlsplit
 
 from .value_utils import string_or_none
 
-_IW = "api_key access_key authorization bearer cookie credential credentials gateway_kubeconfig kubeconfig password private_key proxy_authorization secret session session_id set_cookie token|budget completion context count counts duration input latency length limit limits max min num output prompt size slots timeout ttl usage window|budget count counts duration latency len length limit limits max min num size slots timeout ttl usage|credential_source credential_evidence api_key_configured api_key_set api_key_id api_key_name api_key_file inference_api_key_file api_key_stdin secret_notice redacted_secret|access admin api auth bearer client csrf encryption hf huggingface id jwt master oauth pat private proxy refresh root secret service session signing xsrf|apikey accesskey authkey authorization bearer cookie credential credentials passphrase passwd password pwd secret|backend_parameters injected_backend_parameters arguments args run_command default_run_command default_backend_param|arguments args run_command default_run_command|args arguments auth authentication backend_parameters cache_config command connection default_backend_param default_env dsn endpoint entrypoint env environment files header headers image_credentials injected_backend_parameters l2_storages parameters params proxy proxy_url run_command uri url worker_config|args arguments auth credentials env environment header headers parameters|auth authentication default_env env environment files header headers|comment comments content description digest display_name label message messages name note notes prompt prompts reason summary title|args arguments backend_parameters command default_backend_param injected_backend_parameters parameters run_command|a an and are as at be by for from in into is of on or that the to was were with|sk- pk- rk- hf_ ghp- ghp_ gho- gho_ glpat- xoxb- xoxp- gsk- akia|secrets netrc htpasswd|[REDACTED] [REDACTED_CREDENTIAL] [REDACTED_URL]|api:key access:key auth:key client:key private:key|signing:key encryption:key master:key client:secret"
-_ST = [frozenset(x.split()) for x in _IW.split("|")]
-_SFM, _STQ, _SSQ, ERROR_SAFE_PROVENANCE_KEYS = _ST[:4]
-_TM, _SP, _AC, _AU, _CR, _CT, _LM, _PRK, _AK, _SW, _TP, _FSEG, _RM = _ST[4:17]
-_KP = [frozenset(x.split(":")) for x in _ST[17]]
-_FP = [*_KP, *(frozenset(x.split(":")) for x in _ST[18])]
-_TP_T, _BAD_EXT = tuple(_TP), (".pem", ".key", ".p12", ".pfx", ".jks")
+_SFM = frozenset(
+    {
+        "api_key",
+        "access_key",
+        "authorization",
+        "bearer",
+        "cookie",
+        "credential",
+        "credentials",
+        "gateway_kubeconfig",
+        "kubeconfig",
+        "password",
+        "private_key",
+        "proxy_authorization",
+        "secret",
+        "session",
+        "session_id",
+        "set_cookie",
+        "token",
+    }
+)
+_STQ = frozenset(
+    {
+        "budget",
+        "completion",
+        "context",
+        "count",
+        "counts",
+        "duration",
+        "input",
+        "latency",
+        "length",
+        "limit",
+        "limits",
+        "max",
+        "min",
+        "num",
+        "output",
+        "prompt",
+        "size",
+        "slots",
+        "timeout",
+        "ttl",
+        "usage",
+        "window",
+    }
+)
+_SSQ = frozenset(
+    {
+        "budget",
+        "count",
+        "counts",
+        "duration",
+        "latency",
+        "len",
+        "length",
+        "limit",
+        "limits",
+        "max",
+        "min",
+        "num",
+        "size",
+        "slots",
+        "timeout",
+        "ttl",
+        "usage",
+    }
+)
+ERROR_SAFE_PROVENANCE_KEYS = frozenset(
+    {
+        "credential_source",
+        "credential_evidence",
+        "api_key_configured",
+        "api_key_set",
+        "api_key_id",
+        "api_key_name",
+        "api_key_file",
+        "inference_api_key_file",
+        "api_key_stdin",
+        "secret_notice",
+        "redacted_secret",
+    }
+)
+_TM = frozenset(
+    {
+        "access",
+        "admin",
+        "api",
+        "auth",
+        "bearer",
+        "client",
+        "csrf",
+        "encryption",
+        "hf",
+        "huggingface",
+        "id",
+        "jwt",
+        "master",
+        "oauth",
+        "pat",
+        "private",
+        "proxy",
+        "refresh",
+        "root",
+        "secret",
+        "service",
+        "session",
+        "signing",
+        "xsrf",
+    }
+)
+_SP = frozenset(
+    {
+        "apikey",
+        "accesskey",
+        "authkey",
+        "authorization",
+        "bearer",
+        "cookie",
+        "credential",
+        "credentials",
+        "passphrase",
+        "passwd",
+        "password",
+        "pwd",
+        "secret",
+    }
+)
+_AC = frozenset(
+    {
+        "backend_parameters",
+        "injected_backend_parameters",
+        "arguments",
+        "args",
+        "run_command",
+        "default_run_command",
+        "default_backend_param",
+    }
+)
+_AU = frozenset({"arguments", "args", "run_command", "default_run_command"})
+_CR = frozenset(
+    {
+        "args",
+        "arguments",
+        "auth",
+        "authentication",
+        "backend_parameters",
+        "cache_config",
+        "command",
+        "connection",
+        "default_backend_param",
+        "default_env",
+        "dsn",
+        "endpoint",
+        "entrypoint",
+        "env",
+        "environment",
+        "files",
+        "header",
+        "headers",
+        "image_credentials",
+        "injected_backend_parameters",
+        "l2_storages",
+        "parameters",
+        "params",
+        "proxy",
+        "proxy_url",
+        "run_command",
+        "uri",
+        "url",
+        "worker_config",
+    }
+)
+_CT = frozenset(
+    {
+        "args",
+        "arguments",
+        "auth",
+        "credentials",
+        "env",
+        "environment",
+        "header",
+        "headers",
+        "parameters",
+    }
+)
+_LM = frozenset(
+    {
+        "auth",
+        "authentication",
+        "default_env",
+        "env",
+        "environment",
+        "files",
+        "header",
+        "headers",
+    }
+)
+_PRK = frozenset(
+    {
+        "comment",
+        "comments",
+        "content",
+        "description",
+        "digest",
+        "display_name",
+        "label",
+        "message",
+        "messages",
+        "name",
+        "note",
+        "notes",
+        "prompt",
+        "prompts",
+        "reason",
+        "summary",
+        "title",
+    }
+)
+_AK = frozenset(
+    {
+        "args",
+        "arguments",
+        "backend_parameters",
+        "command",
+        "default_backend_param",
+        "injected_backend_parameters",
+        "parameters",
+        "run_command",
+    }
+)
+_SW = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "is",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "to",
+        "was",
+        "were",
+        "with",
+    }
+)
+_TP_T = (
+    "sk-",
+    "pk-",
+    "rk-",
+    "hf_",
+    "ghp-",
+    "ghp_",
+    "gho-",
+    "gho_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "gsk-",
+    "akia",
+)
+TOKEN_PREFIXES = _TP_T
+_TP = frozenset(_TP_T)
+_FSEG = frozenset({"secrets", "netrc", "htpasswd"})
+_RM = frozenset({"[REDACTED]", "[REDACTED_CREDENTIAL]", "[REDACTED_URL]"})
+_KEY_PAIR_SPECS = frozenset(
+    {"api:key", "access:key", "auth:key", "client:key", "private:key"}
+)
+_FILE_PAIR_SPECS = frozenset(
+    {"signing:key", "encryption:key", "master:key", "client:secret"}
+)
+_ST = (
+    _SFM,
+    _STQ,
+    _SSQ,
+    ERROR_SAFE_PROVENANCE_KEYS,
+    _TM,
+    _SP,
+    _AC,
+    _AU,
+    _CR,
+    _CT,
+    _LM,
+    _PRK,
+    _AK,
+    _SW,
+    _TP,
+    _FSEG,
+    _RM,
+    _KEY_PAIR_SPECS,
+    _FILE_PAIR_SPECS,
+)
+_KP = [frozenset(x.split(":")) for x in _KEY_PAIR_SPECS]
+_FP = [*_KP, *(frozenset(x.split(":")) for x in _FILE_PAIR_SPECS)]
+_BAD_EXT = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".netrc", ".htpasswd")
 _QUOTES, _C = ('\\\\\\"', "\\\\\\'", '\\"', "\\'", '"', "'"), re.compile
 _RED = r"\[REDACTED(?:_CREDENTIAL|_URL)?\]"
 _QV = r'"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'|\\"(?:[^"\\]|\\\\|\\[^"\\])*\\"|\'(?:[^\'\\]|\\\\|\\[^\'\\])*\\\''
 _PR = "a|an|and|are|as|at|be|budget|by|count|counts|for|from|in|into|is|length|limit|limits|of|on|or|size|that|the|to|usage|was|were|with"
 _PR_SET = frozenset(_PR.split("|"))
+_AUTH_STOPWORDS = _PR_SET | frozenset({"missing", "invalid", "expired"})
+_AUTH_PROSE_NOUNS = frozenset(
+    {
+        "generation",
+        "classification",
+        "model",
+        "mismatch",
+        "check",
+        "count",
+        "healing",
+        "id",
+        "ids",
+        "type",
+        "limit",
+        "budget",
+        "stream",
+        "length",
+        "size",
+        "cache",
+        "throughput",
+        "latency",
+    }
+)
 _ML_SAFE = frozenset(
     {
         "bos_token_id",
@@ -47,19 +369,18 @@ _A0 = r"^\s*(?:-\s+)?(?:export\s+)?[\"']?([A-Za-z0-9_.-]+)[\"']?\s*(?:=|:(?=\s|$
 _A1 = r"(\\?\x22|\\?')([A-Za-z_][A-Za-z0-9_.-]*)\1(\s*:\s*)\1([^\x22'\\]*(?:\\.[^\x22'\\]*)*)\1"
 _A2 = rf"(^|[\s=,(;\[\"'{{:/])([A-Za-z_][A-Za-z0-9_.-]*)([ \t]*=[ \t]*)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
 _A2C = rf"(^|[\s=,(;\[\"'{{])([A-Za-z_][A-Za-z0-9_.-]*)(:[ \t]+)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
-_A3 = rf"^(?:(?:proxy-)?authorization\s*[:=]\s*)?(?:Bearer|Basic|Token|Digest)\s+(?!{_RED}(?:\s|$))(?!(?:{_PR})(?=[.,;:!?)]*(?:\s|$)))\S"
 _A4 = rf"\b(?:proxy-)?authorization\s*[:=]\s*(?:Digest\s+{_DP}(?:\s*,\s*{_DP})*|(?:Bearer|Basic|Token|Digest)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?:{_QV}|[^\s\"'\\),;\]}}]+))"
 _A5 = rf"\bBearer\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?!(?:{_PR})(?=[.,;:!?)]*(?:[\s\"',;)\]}}]|$)))(?:{_QV}|[^\s\"'\\),;\]}}]+)"
-_CFG_KV, _JKV, _LKV, _LCV, _AH, _EAH = (
+_CFG_KV, _JKV, _LKV, _LCV, _EAH = (
     _C(_A0),
     _C(_A1),
     _C(_A2),
     _C(_A2C),
-    _C(_A3, re.I),
     _C(_A4, re.I),
 )
 _PKEY, _PS = _C(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), _C(r"[/\\._-]+")
 _URL = _C(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'\\\x00-\x1f\x7f]+")
+_TELEGRAM_BOT_PATH_RE = _C(r"/bot\d+:", re.I)
 _LFG = _C(r"(^|[\s\[({,;\"'])(--?[A-Za-z][A-Za-z0-9_.-]*)(?:=|\s+(?![-\s]))")
 _AN, _LQ = _C(r"--([A-Za-z][A-Za-z0-9_.-]*)"), _C(r'^(\\\\["\']|\\["\']|["\'])')
 _BF, _FKV = _C(r"^--?[A-Za-z0-9_.-]+$"), _C(r"^(--?[A-Za-z0-9_.-]+)=(.*)$", re.S)
@@ -70,10 +391,13 @@ KV_ASSIGNMENT_RE = _C(r"^([A-Za-z_][A-Za-z0-9_.-]*)=(.*)$")
 _DIG_M = _C(r"\bDigest\s+[A-Za-z_][A-Za-z0-9_-]*=", re.I)
 _URX = _C(rf"{_A4}|\bDigest\s+{_DP}(?:\s*,\s*{_DP})*|{_A5}", re.I)
 _BARE_BT = _C(
-    rf"\b(Basic|Token)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))({_QV}|[^\s\"'\\),;\]}}]+)",
+    rf"\b(Basic|Token|Digest)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))({_QV}|[^\s\"'\\),;\]}}]+)",
     re.I,
 )
-_SCH_RE = _C(r"(?=\b(Bearer|Basic|Token)\s+(\S+))", re.I)
+_AUTH_CONTEXT_RE = _C(
+    r"(?:\b(?:401|403|authorization|proxy-authorization|www-authenticate|rejected)\b|--header\b)",
+    re.I,
+)
 _OPAQUE_TOK_RE, _LOWER_HYPHEN_RE = (
     _C(r"[A-Za-z0-9._~+/=-]{16,}"),
     _C(r"[a-z-]+"),
@@ -135,7 +459,7 @@ def _scan_rhs(rhs, fn=is_sensitive_field, urls=False, red=False, _d=0):
         if (skv and fn(skv[1])) or (sf and fn(sf[1].lstrip("-")) and sf[2] not in _RM):
             seg, chg = f"{sq}{(skv or sf)[1]}=[REDACTED]{sq}", True
         elif not red and (
-            has_inline_auth_scheme(si) or (urls and has_credential_url(si))
+            _has_inline_auth(si, strict=True) or (urls and has_credential_url(si))
         ):
             return rhs, True
         elif has_c and sq and "," in si and _d < 4:
@@ -179,7 +503,7 @@ def _argv_has_secrets(val, entry_url=False, raw=True):
                 if _scan_rhs(_unquote(rhs)[1], urls=raw)[1]:
                     return True
                 rs = end if entry[rs:end].endswith(",") else len(entry)
-        if raw and (_scan_rhs(s, urls=True)[1] or has_inline_auth_scheme(entry)):
+        if raw and (_scan_rhs(s, urls=True)[1] or _has_inline_auth(entry, strict=True)):
             return True
         if raw and entry_url and has_credential_url(entry):
             return True
@@ -187,7 +511,7 @@ def _argv_has_secrets(val, entry_url=False, raw=True):
         if isinstance(nxt, str) and _BF.fullmatch(s):
             ns = nxt.strip()
             if ns[:1] in "\"'" or not ns.startswith("-"):
-                nh = raw and has_inline_auth_scheme(nxt)
+                nh = raw and _has_inline_auth(nxt, strict=True)
                 if _scan_rhs(nxt, urls=raw)[1] or nh:
                     return True
                 cont = ns.endswith(",")
@@ -241,20 +565,55 @@ def _is_bare_secret_token(sch: str, raw_tok: str) -> bool:
     return False
 
 
-def _sub_bare_bt(text: str) -> str:
+def _should_redact_bare_auth(
+    m: re.Match[str], text: str, *, strict: bool = False
+) -> bool:
+    raw_sch, raw_tok = m[1], m[2]
+    sch = raw_sch.lower()
+    unq = _unquote(raw_tok)[1].strip("\"'")
+    if unq.rstrip(".,:;)}\"'") in _RM:
+        return False
+    tok = unq.rstrip(".,:;)]}\"'")
+    low = tok.lower()
+    if not tok or low in _AUTH_STOPWORDS:
+        return False
+    if _is_bare_secret_token(sch, raw_tok):
+        return True
+    if strict:
+        return True
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    if line_end == -1:
+        line_end = len(text)
+    line_prefix = text[line_start : m.start()]
+    line_suffix = text[m.end() : line_end]
+    if _AUTH_CONTEXT_RE.search(line_prefix):
+        return True
+    if raw_sch == "token":
+        return False
+    if not line_prefix.strip() and not line_suffix.strip():
+        return True
+    return not (low in _AUTH_PROSE_NOUNS and line_suffix.strip())
+
+
+def _sub_bare_bt(text: str, *, strict: bool = False) -> str:
     return _BARE_BT.sub(
         lambda m: (
             "[REDACTED_CREDENTIAL]"
-            if _is_bare_secret_token(m[1].lower(), m[2])
+            if _should_redact_bare_auth(m, text, strict=strict)
             else m[0]
         ),
         text,
     )
 
 
+def _has_inline_auth(text: str, *, strict: bool = False) -> bool:
+    return bool(_URX.search(text)) or _sub_bare_bt(text, strict=strict) != text
+
+
 def has_inline_auth_scheme(text: str) -> bool:
     """Return True when text contains an HTTP auth scheme credential."""
-    return bool(_URX.search(text)) or _sub_bare_bt(text) != text
+    return _has_inline_auth(text, strict=False)
 
 
 def has_credential_url(text: str, *, include_query: bool = True) -> bool:
@@ -287,7 +646,7 @@ def _bad_file(fk: str, fv: Any) -> bool:
         with suppress(ValueError):
             if isinstance((parsed := json.loads(fv)), (dict, list)):
                 return _bad_file("", parsed)
-    if _PKEY.search(fv) or has_inline_auth_scheme(fv) or has_credential_url(fv):
+    if _PKEY.search(fv) or _has_inline_auth(fv, strict=True) or has_credential_url(fv):
         return True
     return any(
         (m := _CFG_KV.match(ln)) and is_sensitive_field(m[1]) for ln in fv.splitlines()
@@ -328,14 +687,13 @@ def _obj_secrets(val: Any, carrier: bool = False, lit: bool = False) -> bool:
         return False
     if has_credential_url(val, include_query=False):
         return True
-    if _PKEY.search(val) or _EAH.search(val) or _DIG_M.search(val):
+    if (
+        _PKEY.search(val)
+        or _EAH.search(val)
+        or _DIG_M.search(val)
+        or _has_inline_auth(val, strict=carrier)
+    ):
         return True
-    for m in _SCH_RE.finditer(val):
-        sch, t = m[1].lower(), m[2].strip("\"'").rstrip(".,:;)]}\"'")
-        if sch == "bearer" and t and t.lower() not in _SW:
-            return True
-        if sch != "bearer" and _is_bare_secret_token(sch, m[2]):
-            return True
     if not carrier or _argv_has_secrets(val):
         return carrier
     return ("\n" in val or "\r" in val) and any(
@@ -468,14 +826,36 @@ def redact_error_payload(payload: Any) -> Any:
     return {si(ru(k)): si(ru(v, preserve_locations=k == "data")) for k, v in cl.items()}
 
 
+def _url_path_has_secret(path: str) -> bool:
+    if not path:
+        return False
+    if "/services/T" in path or _TELEGRAM_BOT_PATH_RE.search(path):
+        return True
+    for raw_seg in path.split("/"):
+        if not raw_seg:
+            continue
+        seg = raw_seg.lower()
+        if (
+            seg.startswith(TOKEN_PREFIXES)
+            or seg in {"token", "secret", "webhooks"}
+            or seg.endswith(_BAD_EXT)
+        ):
+            return True
+    return False
+
+
 def _public_url(m: re.Match[str], keep: bool = False) -> str:
     with suppress(ValueError):
         p = urlsplit(m[0])
-        ok = p.username is None and not p.query and not p.fragment
-        if p.scheme and p.netloc and (not keep or ok):
-            return (
-                m[0] if keep else f"{p.scheme}://{p.netloc.rsplit('@', 1)[-1]}{p.path}"
-            )
+        host = p.netloc.rsplit("@", 1)[-1]
+        if p.scheme and host:
+            if not keep:
+                return f"{p.scheme}://{host}"
+            if p.username is not None or p.password is not None:
+                return "[REDACTED_URL]"
+            if _url_path_has_secret(p.path):
+                return f"{p.scheme}://{host}"
+            return f"{p.scheme}://{host}{p.path}"
     return "[REDACTED_URL]"
 
 

@@ -895,7 +895,12 @@ def _non_vllm_unsupported(configuration: M, changes: M) -> list[str]:
             bad.add("env")
     if "run_command" in configuration or "run_command" in changes:
         rc = changes.get("run_command", configuration.get("run_command"))
-        if rc not in (None, "") and _ci.run_command_issue(rc) is not None:
+        ok_proj = "run_command" not in changes and _ci.is_projected_run_command(rc)
+        if (
+            rc not in (None, "")
+            and not ok_proj
+            and _ci.run_command_issue(rc) is not None
+        ):
             bad.add("run_command")
     if "meta" in configuration or "meta" in changes:
         mt = changes.get("meta", configuration.get("meta"))
@@ -949,6 +954,23 @@ def unverified_runtime_fields(configuration: M) -> list[str]:
         out.append("run_command")
     if configuration.get("lora_list"):
         out.append("lora_list")
+    if (
+        isinstance(configuration.get("image_name"), str)
+        and configuration["image_name"].strip()
+    ):
+        out.append("image_name")
+    if configuration.get("cpu_offloading") is True:
+        out.append("cpu_offloading")
+    if configuration.get("distributed_inference_across_workers") is True:
+        out.append("distributed_inference_across_workers")
+    for map_field in ("worker_selector", "gpu_selector", "gpu_type_selector"):
+        val = configuration.get(map_field)
+        if isinstance(val, Mapping) and val:
+            out.append(map_field)
+    if configuration.get("generic_proxy") is True:
+        out.append("generic_proxy")
+    if configuration.get("native_anthropic_api") is True:
+        out.append("native_anthropic_api")
     return out
 
 
@@ -1292,13 +1314,7 @@ def _extract_instance_backend_version_evidence(
 def _non_vllm_instance_evidence(inst: M, configuration: M) -> D:
     cfg_bk = _inv.canonicalize_backend_name(configuration.get("backend"))
     inst_bk = _inv.canonicalize_backend_name(inst.get("backend"))
-    # Fake fixtures leave inst["backend"] at the default "vllm", so only flag another explicit non-vLLM backend.
-    bk_conflict = (
-        inst_bk is not None
-        and inst_bk != "vllm"
-        and cfg_bk is not None
-        and inst_bk != cfg_bk
-    )
+    bk_conflict = inst_bk is not None and cfg_bk is not None and inst_bk != cfg_bk
     stale = inst.get("stale") is True
     state = inst.get("state")
     running_ok = state == "running" and not stale
@@ -1311,11 +1327,17 @@ def _non_vllm_instance_evidence(inst: M, configuration: M) -> D:
     bve, bv_chk, bv_reason = _extract_instance_backend_version_evidence(
         inst, configuration
     )
+    if bk_conflict or bv_reason is not None or stale or state in _ERR_STATES:
+        gen_st = "mismatched"
+    elif not running_ok:
+        gen_st = "unknown"
+    else:
+        gen_st = "generation_verified"
     checks: L = [
         {"field": "instance_state", "status": state_st, "source": _GEN_SRC},
         {
             "field": "instance_generation",
-            "status": "generation_verified",
+            "status": gen_st,
             "source": _GEN_SRC,
         },
     ]

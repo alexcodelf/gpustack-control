@@ -14,6 +14,7 @@ from json import JSONDecodeError
 from ..core import errors as _er
 from ..core import redaction as _rd
 from ..core import value_utils as _vu
+from ..core.redaction import TOKEN_PREFIXES
 
 _MISSING, _UNSET, _V = object(), object(), _er.ValidationError
 
@@ -121,6 +122,10 @@ _SCHEMA_NAMES = ("ModelCreate", "ModelUpdate", "ModelPublic")
 _LORA_K = _t("lora_repo_name huggingface_filename model_scope_file_path local_path")
 _OPT_RE = r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:=(.*))?"
 _OPTION = re.compile(_OPT_RE, re.A)
+_LEGACY_OPT_SPACE = re.compile(
+    r"^--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)[ \t]+(\S.*)$",
+    re.A,
+)
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", re.A)
 _HASH = re.compile(r"[0-9a-f]{64}", re.A)
 _PLAN_ID = re.compile(r"plan-[0-9a-f]{12}", re.A)
@@ -391,10 +396,14 @@ def backend_parameter_items(value):
     """Parse argv-style backend parameters without deciding engine option semantics."""
     args, seen, i = [], set(), 0
     while i < len(value):
-        if (m := _OPTION.fullmatch(value[i])) is None:
+        item = value[i]
+        m = _OPTION.fullmatch(item) if isinstance(item, str) else None
+        if m is None and not _ctl(item):
+            m = _LEGACY_OPT_SPACE.fullmatch(item)
+        if m is None:
             return None
         name, arg = m.groups()
-        lname = "enforce-eager" if name == "no-enforce-eager" else name
+        lname = name[3:] if name.startswith("no-") and len(name) > 3 else name
         if lname in seen:
             return None
         seen.add(lname)
@@ -419,22 +428,79 @@ def environment_issue(value):
 
 
 _RED_MARKERS = ("[REDACTED]", "[REDACTED_CREDENTIAL]", "[REDACTED_URL]")
-_TOK_PFX = (
-    "sk-",
-    "pk-",
-    "rk-",
-    "hf_",
-    "ghp-",
-    "ghp_",
-    "gho-",
-    "gho_",
-    "glpat-",
-    "xoxb-",
-    "xoxp-",
-    "gsk-",
-    "akia",
-)
 _RUN_CMD_UNQUOTED_OPS = frozenset(";|&><()")
+_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_SEG_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_JWT_RE = re.compile(r"^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$")
+_MODEL_NAME_FLAGS = frozenset({"--served-model-name", "--model-name"})
+_MODEL_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+){2,}$")
+_REAL_SK_PFX = ("sk-live-", "sk-test-", "sk-proj-", "sk-ant-")
+_ENV_SECRET_SEGS = frozenset(
+    {
+        "pass",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "key",
+        "auth",
+        "cred",
+        "bearer",
+        "cookie",
+    }
+)
+_FLAG_SECRET_SEGS = frozenset(
+    {"auth", "cred", "passwd", "pwd", "pass", "secret", "bearer", "cookie", "apikey"}
+)
+_SHELL_WRAPPERS = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "eval", "exec"}
+)
+_INLINE_INTERP_RE = re.compile(
+    r"^(?:python|python3(?:\.\d+)?|perl|ruby|node|php|lua|awk)$"
+)
+
+
+def _split_leading_env(tokens: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    assigns: list[tuple[str, str]] = []
+    i, n = 0, len(tokens)
+    while i < n and (m := _ENV_ASSIGN_RE.match(tokens[i])):
+        assigns.append((m[1], m[2]))
+        i += 1
+    if i < n and tokens[i].rsplit("/", 1)[-1] == "env":
+        i += 1
+        while i < n:
+            tok = tokens[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in {"-u", "--unset"} and i + 1 < n:
+                i += 2
+                continue
+            if tok.startswith("-") and tok != "-":
+                i += 1
+                continue
+            if (m := _ENV_ASSIGN_RE.match(tok)) is not None:
+                assigns.append((m[1], m[2]))
+                i += 1
+                continue
+            break
+    return assigns, tokens[i:]
+
+
+def _is_secret_token_value(raw: str, *, allow_model_slug: bool = False) -> bool:
+    stripped = raw.strip("\"'")
+    if _JWT_RE.fullmatch(stripped):
+        return True
+    low = stripped.lower()
+    if len(low) < 12 or "/" in low or not low.startswith(TOKEN_PREFIXES):
+        return False
+    if low.startswith("hf_") and "_" in low[3:]:
+        return False
+    return not (
+        allow_model_slug
+        and _MODEL_SLUG_RE.fullmatch(stripped)
+        and not low.startswith(_REAL_SK_PFX)
+    )
 
 
 def _has_unsafe_shell_ops(value: str) -> bool:
@@ -448,7 +514,7 @@ def _has_unsafe_shell_ops(value: str) -> bool:
                 continue
             if ch in ("'", '"'):
                 quote = ch
-            elif ch in _RUN_CMD_UNQUOTED_OPS or ch == "`" or value[i : i + 2] == "$(":
+            elif ch in _RUN_CMD_UNQUOTED_OPS or ch in ("`", "$"):
                 return True
         elif quote == '"':
             if ch == "\\" and i + 1 < n:
@@ -456,11 +522,27 @@ def _has_unsafe_shell_ops(value: str) -> bool:
                 continue
             if ch == '"':
                 quote = None
-            elif ch == "`" or value[i : i + 2] == "$(":
+            elif ch in ("`", "$"):
                 return True
         elif ch == "'":
             quote = None
         i += 1
+    return False
+
+
+def _has_unsafe_command_tokens(tokens: list[str]) -> bool:
+    assigns, cmd_tokens = _split_leading_env(tokens)
+    if assigns or not cmd_tokens:
+        return True
+    base = cmd_tokens[0].rsplit("/", 1)[-1].lower()
+    if base in _SHELL_WRAPPERS:
+        return True
+    if _INLINE_INTERP_RE.fullmatch(base):
+        for arg in cmd_tokens[1:]:
+            if arg == "--":
+                break
+            if arg in {"-c", "-e"} or arg.startswith(("-c", "-e")):
+                return True
     return False
 
 
@@ -474,12 +556,39 @@ def _has_run_command_secret(value: str, tokens: list[str] | None) -> bool:
     if tokens:
         if _rd.has_credential_arguments(tokens):
             return True
-        for tok in tokens:
-            parts = (tok, tok.partition("=")[2]) if "=" in tok else (tok,)
-            for part in parts:
-                low = part.strip("\"'").lower()
-                if len(low) >= 12 and "/" not in low and low.startswith(_TOK_PFX):
+        assigns, _ = _split_leading_env(tokens)
+        for name, rhs in assigns:
+            segs = {s for s in _SEG_SPLIT_RE.split(name.lower()) if s}
+            if (
+                _rd.is_sensitive_field(name)
+                or bool(segs & _ENV_SECRET_SEGS)
+                or _is_secret_token_value(rhs)
+            ):
+                return True
+        after_dd = False
+        for i, tok in enumerate(tokens):
+            if not after_dd:
+                if tok == "--":
+                    after_dd = True
+                elif tok in {"-k", "-p"}:
+                    if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                        return True
+                elif tok.startswith(("-k=", "-p=")):
                     return True
+                elif tok.startswith("--") and len(tok) > 2:
+                    flag = tok[2:].partition("=")[0]
+                    fsegs = {s for s in _SEG_SPLIT_RE.split(_rd._norm_key(flag)) if s}
+                    if _rd.is_sensitive_field(flag) or bool(fsegs & _FLAG_SECRET_SEGS):
+                        return True
+            prev_is_model_flag = i > 0 and tokens[i - 1] in _MODEL_NAME_FLAGS
+            if "=" in tok:
+                lhs, _, rhs = tok.partition("=")
+                if _is_secret_token_value(tok) or _is_secret_token_value(
+                    rhs, allow_model_slug=lhs in _MODEL_NAME_FLAGS
+                ):
+                    return True
+            elif _is_secret_token_value(tok, allow_model_slug=prev_is_model_flag):
+                return True
     return False
 
 
@@ -497,7 +606,7 @@ def run_command_issue(value):
         tokens = None
     if _has_run_command_secret(value, tokens):
         return "redacted_secret"
-    if not tokens or _has_unsafe_shell_ops(value):
+    if not tokens or _has_unsafe_shell_ops(value) or _has_unsafe_command_tokens(tokens):
         return "unsafe_value"
     return None
 
@@ -631,6 +740,27 @@ def read_configuration_schema(adapter, *, force=False):
         return None
 
 
+def run_command_summary(rc: str) -> dict[str, object]:
+    """Return the non-secret digest summary used to project run_command on stdout."""
+    return {
+        "present": True,
+        "length": len(rc),
+        "sha256": hashlib.sha256(rc.encode("utf-8")).hexdigest(),
+    }
+
+
+def is_projected_run_command(val) -> bool:
+    """Return True when val is a valid stdout-projected run_command summary."""
+    if not isinstance(val, Mapping) or set(val) != {"present", "length", "sha256"}:
+        return False
+    return (
+        val["present"] is True
+        and _pint(val["length"])
+        and isinstance(val["sha256"], str)
+        and _HASH.fullmatch(val["sha256"]) is not None
+    )
+
+
 def configuration_digest(value):
     """Return the stable SHA-256 digest for a canonical configuration projection."""
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -702,8 +832,23 @@ def _rev_error(rev):
     bad_c = not isinstance(c, Mapping) or any(not isinstance(k, str) for k in c)
     if bad_c or not _strs(mf) or not isinstance(mr, Mapping):
         return "configuration_revision"
+    rc_val = c.get("run_command")
+    proj_rc = (
+        "run_command" in c
+        and is_projected_run_command(rc_val)
+        and isinstance(rev.get("projected_configuration_hash"), str)
+    )
     try:
-        if rev.get("hash") != configuration_digest(c):
+        if proj_rc:
+            ok_raw_h = (
+                isinstance(rev.get("hash"), str)
+                and _HASH.fullmatch(rev["hash"]) is not None
+            )
+            if not ok_raw_h or rev[
+                "projected_configuration_hash"
+            ] != configuration_digest(c):
+                return "configuration_hash"
+        elif rev.get("hash") != configuration_digest(c):
             return "configuration_hash"
     except (ValueError, TypeError):
         return "configuration_hash"
@@ -715,9 +860,14 @@ def _rev_error(rev):
     bad_e = "env" in c and (rver != 3 or environment_issue(c["env"]) is not None)
     bad_rc = "run_command" in c and (
         rver != 3
-        or not isinstance(c["run_command"], str)
-        or not c["run_command"].strip()
-        or run_command_issue(c["run_command"]) is not None
+        or (
+            not proj_rc
+            and (
+                not isinstance(rc_val, str)
+                or not rc_val.strip()
+                or run_command_issue(rc_val) is not None
+            )
+        )
     )
     if (
         bad_n

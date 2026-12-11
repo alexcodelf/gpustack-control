@@ -1,5 +1,6 @@
 """Project response envelopes and narrow public deployment outputs."""
 
+import hashlib
 import json
 import operator
 import re
@@ -33,6 +34,44 @@ class _F(tuple):
     pass
 
 
+def _summarize_run_command(rc: str) -> dict[str, object]:
+    return {
+        "present": True,
+        "length": len(rc),
+        "sha256": hashlib.sha256(rc.encode("utf-8")).hexdigest(),
+    }
+
+
+def _attach_projected_config_hash(orig: dict, out: dict) -> None:
+    cfg, pcfg = orig.get("configuration"), out.get("configuration")
+    if (
+        isinstance(orig.get("hash"), str)
+        and isinstance(cfg, dict)
+        and isinstance(cfg.get("run_command"), str)
+        and cfg["run_command"]
+        and isinstance(pcfg, dict)
+    ):
+        raw = json.dumps(pcfg, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        out["projected_configuration_hash"] = hashlib.sha256(
+            raw.encode("utf-8")
+        ).hexdigest()
+
+
+def _project_run_commands(v):
+    if isinstance(v, list):
+        return [_project_run_commands(i) for i in v]
+    if not isinstance(v, dict):
+        return v
+    out = {}
+    for k, x in v.items():
+        if k == "run_command" and isinstance(x, str) and x:
+            out[k] = _summarize_run_command(x)
+        else:
+            out[k] = _project_run_commands(x)
+    _attach_projected_config_hash(v, out)
+    return out
+
+
 def public_deployment_output(v):
     """Narrow deployment configuration while keeping connection identities intact."""
     if isinstance(v, list):
@@ -42,7 +81,13 @@ def public_deployment_output(v):
     out, f = {}, public_deployment_output
     for k, x in v.items():
         k2 = _pub_s(k) if isinstance(k, str) else k
-        out[k2] = _sc_s(C.redact_url_credentials(x)) if k in _DFLDS else f(x)
+        if k == "run_command" and isinstance(x, str) and x:
+            out[k2] = _summarize_run_command(x)
+        elif k in _DFLDS:
+            out[k2] = _sc_s(C.redact_url_credentials(_project_run_commands(x)))
+        else:
+            out[k2] = f(x)
+    _attach_projected_config_hash(v, out)
     return out
 
 

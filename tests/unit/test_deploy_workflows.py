@@ -1389,3 +1389,56 @@ def test_cold_start_replica_activation_and_stopped_restore_verify(
     assert p_rv["data"]["restore_success"] is True
     assert p_rv["data"]["instance_replacement"] == "not_required"
     assert p_rv["data"]["runtime_configuration"]["status"] == "matched"
+
+
+def test_meta_only_engine_activation_and_change_effect_version_compat() -> None:
+    # P2-4: non-provenance meta-only changes classify as engine_activation (not unknown)
+    eff_meta_eng = dc.assess_change_effect(
+        {"meta": {"max_model_len": 4096}, "replicas": 1},
+        {"meta": {"max_model_len": 8192}, "replicas": 1},
+    )
+    assert eff_meta_eng["version"] == 2
+    assert eff_meta_eng["category"] == "engine_activation"
+    assert eff_meta_eng["changed_fields"] == ["meta"]
+    assert eff_meta_eng["instance_replacement_required"] is True
+
+    eff_meta_prov = dc.assess_change_effect(
+        {"meta": {}, "replicas": 1},
+        {"meta": {"gpustack_control_selection": "recommended"}, "replicas": 1},
+    )
+    assert eff_meta_prov["version"] == 2
+    assert eff_meta_prov["category"] == "provenance_only"
+    assert eff_meta_prov["instance_replacement_required"] is False
+
+    # P1-4b: new plans emit change_effect version 2, while 0.1.0 version 1 cold-start plans validate
+    s = _svc()
+    s.models[10]["replicas"] = 0
+    s.models[10]["ready_replicas"] = 0
+    plan_v2 = _chg(s, {"replicas": 1})
+    assert plan_v2["change_effect"]["version"] == 2
+    assert plan_v2["change_effect"]["instance_replacement_required"] is False
+    dc.validate_change_plan(plan_v2, expected_url=s.base_url)
+
+    # Construct a 0.1.0-style version == 1 0 -> 1 plan (instance_replacement_required=True) with valid plan_hash
+    legacy_ce = dc.assess_change_effect(
+        plan_v2["configuration_before"], plan_v2["configuration_after"], version=1
+    )
+    assert legacy_ce["version"] == 1
+    assert legacy_ce["category"] == "replica_reconciliation"
+    assert legacy_ce["instance_replacement_required"] is True
+    plan_v1 = dc._seal_plan(
+        {**plan_v2, "change_effect": legacy_ce, "restart_required": True}
+    )
+    validated = dc.validate_change_plan(plan_v1, expected_url=s.base_url)
+    assert validated["change_effect"]["version"] == 1
+    assert validated["change_effect"]["instance_replacement_required"] is True
+
+    # Invalid change_effect version or non-mapping fails with change_effect_mismatch
+    for bad_ce in (
+        {**legacy_ce, "version": 3},
+        {**legacy_ce, "version": True},
+        "not-a-mapping",
+    ):
+        bad_plan = dc._seal_plan({**plan_v2, "change_effect": bad_ce})
+        err = _fail(dc._PI, dc.validate_change_plan, bad_plan, expected_url=s.base_url)
+        assert err.details["reason"] == "change_effect_mismatch"

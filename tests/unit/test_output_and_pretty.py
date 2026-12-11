@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from io import StringIO
 from unittest.mock import patch
@@ -246,6 +247,39 @@ def test_projection_errors_and_deployment_redaction() -> None:
     )
     proj = projection.project_deployment_response(env)
     assert proj["meta"]["configuration_values_projected"] and "secret" not in str(proj)
+
+    rc = "python3 -m custom_srv --model /models/demo --port {{port}}"
+    expected_rc = {
+        "present": True,
+        "length": len(rc),
+        "sha256": hashlib.sha256(rc.encode("utf-8")).hexdigest(),
+    }
+    rc_env = {
+        "ok": True,
+        "data": {
+            "run_command": rc,
+            "changes": {"run_command": rc},
+            "configuration": {"run_command": rc},
+            "configuration_before": {"run_command": ""},
+            "configuration_after": {"run_command": None},
+            "reviewed_spec": {"run_command": rc},
+            "model_specs": [{"run_command": rc}, {"run_command": ""}],
+        },
+        "meta": {},
+    }
+    rc_proj = projection.project_deployment_response(rc_env)
+    assert rc_proj["meta"]["configuration_values_projected"] is True
+    assert rc not in json.dumps(rc_proj)
+    assert rc_proj["data"]["run_command"] == expected_rc
+    assert rc_proj["data"]["changes"]["run_command"] == expected_rc
+    assert rc_proj["data"]["configuration"]["run_command"] == expected_rc
+    assert rc_proj["data"]["configuration_before"]["run_command"] == ""
+    assert rc_proj["data"]["configuration_after"]["run_command"] is None
+    assert rc_proj["data"]["reviewed_spec"]["run_command"] == expected_rc
+    assert rc_proj["data"]["model_specs"] == [
+        {"run_command": expected_rc},
+        {"run_command": ""},
+    ]
 
 
 def test_envelopes_events_and_error_rendering() -> None:

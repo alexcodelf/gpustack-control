@@ -41,7 +41,7 @@ _FIX = json.loads(
 "provider":{"id":1,"name":"openai-compat","config":{"type":"openai"},"api_tokens":[{"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]},
 "api_key":{"id":401,"name":"ci-key","description":"Test key","scope":["management"],"allowed_model_names":[],"owner_principal_id":"1"},
 "model":{"id":10,"name":"demo","source":"local_path","local_path":"/models/demo","replicas":1,"ready_replicas":1,"backend":"vllm","backend_version":"0.11.0","cluster_id":1,"placement_strategy":"spread","access_policy":"public","categories":["llm"],"env":{},"description":null,"revision_history_limit":10,"native_anthropic_api":false,"restart_on_error":true,"owner_principal_id":"1"},
-"instance":{"id":20,"model_id":10,"name":"demo-inst-20","model_name":"demo","worker_id":11,"worker_name":"worker-a","cluster_id":1,"pid":2020,"state":"running","backend":"vllm","restart_count":0,"last_restart_time":null,"distributed_servers":null},
+"instance":{"id":20,"model_id":10,"name":"demo-inst-20","model_name":"demo","worker_id":11,"worker_name":"worker-a","cluster_id":1,"pid":2020,"state":"running","restart_count":0,"last_restart_time":null,"distributed_servers":null},
 "route":{"id":7,"name":"demo","effective_name":"demo","targets":1,"ready_targets":1,"categories":["llm"],"models":[10],"owner_id":1,"owner_principal_id":"1","access_policy":"public"},
 "route_target":{"id":8,"name":"demo","route_id":7,"route_name":"demo","model_id":10,"weight":100,"state":"active","provider_id":null,"fallback_status_codes":null,"overridden_model_name":null},
 "plan":{"plan_version":1,"plan_kind":"deployment","status":"ready","requested":{"source":"local_path","model":"/models/demo","input":"native"},"environment":{"server_url":"https://gpu.example","organization_id":null},"cluster":{"id":1,"name":"prod","owner_principal_id":"1"},"evaluation":{"compatible":true,"compatibility_messages":[],"scheduling_messages":[],"default_spec":null},"reviewed_spec":{"name":"demo","source":"local_path","local_path":"/models/demo","backend":"vllm","replicas":1},"default_changes":[],"blockers":[],"backend_dependency":{"backend":"vllm","status":"supported"}},
@@ -75,7 +75,16 @@ make_cluster = _builder("cluster")
 make_gpu_device = _builder("gpu_device")
 make_backend = _builder("backend")
 make_provider = _builder("provider")
-make_instance = _builder("instance")
+_UNSET: Any = object()
+
+
+def make_instance(*, backend: Any = _UNSET, **over: Any) -> dict[str, Any]:
+    inst = _mk("instance", **over)
+    if backend is not _UNSET:
+        inst["backend"] = backend
+    return inst
+
+
 make_route = _builder("route")
 make_route_target = _builder("route_target")
 
@@ -277,6 +286,12 @@ class FakeGPUStackService:
         tr = httpx.MockTransport(self.handler)
         return httpx.AsyncClient(base_url=self.base_url, transport=tr)
 
+    def _serialize_instance(self, inst: dict[str, Any]) -> dict[str, Any]:
+        if "backend" in inst:
+            return inst
+        bk = self.models.get(inst.get("model_id"), {}).get("backend", "vllm")
+        return {**inst, "backend": bk}
+
     def _page(self, items: list[Any], req: httpx.Request) -> httpx.Response:
         qp = req.url.params
         pg, pp = int(qp.get("page", 1)), int(qp.get("perPage", 200))
@@ -338,7 +353,10 @@ class FakeGPUStackService:
             if req.url.params.get("watch") == "true" and self.stream_events:
                 tx = "\n".join(self.stream_events) + "\n"
                 return R(200, headers={"content-type": "text/event-stream"}, text=tx)
-            return self._page(list(col.values()), req)
+            items = list(col.values())
+            if ps[1] == "model-instances":
+                items = [self._serialize_instance(i) for i in items]
+            return self._page(items, req)
         if len(ps) == 2 and m == "POST":
             pl = json.loads(req.content or b"{}")
             nid = max([i for i in col if isinstance(i, int)] or [100]) + 1
@@ -353,7 +371,12 @@ class FakeGPUStackService:
         key: Any = int(ps[2]) if ps[2].isdigit() else ps[2]
         if len(ps) == 3:
             if m == "GET" and key in col:
-                return R(200, json=col[key])
+                item = (
+                    self._serialize_instance(col[key])
+                    if ps[1] == "model-instances"
+                    else col[key]
+                )
+                return R(200, json=item)
             if m == "PUT" and key in col:
                 res = self._apply_put(ps[1], col, key, json.loads(req.content or b"{}"))
                 return R(200, json=res)
@@ -383,7 +406,11 @@ class FakeGPUStackService:
         if len(ps) == 4 and m == "GET":
             pair = (ps[1], ps[3])
             if pair == ("models", "instances"):
-                rows = [i for i in self.instances.values() if i.get("model_id") == key]
+                rows = [
+                    self._serialize_instance(i)
+                    for i in self.instances.values()
+                    if i.get("model_id") == key
+                ]
                 return self._page(rows, req)
             if pair == ("model-sets", "specs"):
                 return self._page(self.model_set_specs.get(key, []), req)

@@ -617,10 +617,8 @@ def test_incremental_model_update_cli_and_validation() -> None:
         )
         assert c == 2, f"Expected usage/validation exit 2 for {extra}"
     assert len(s.calls) == req_before
-    assert (
-        ci.backend_parameters_issue(["--max-model-len 8192"], "vLLM")
-        == "invalid_backend_parameters"
-    )
+    assert ci.backend_parameters_issue(["--max-model-len 8192"], "vLLM") is None
+    _fail(_V, mup.ModelUpdateRequest, {"backend_parameters": ["--max-model-len 8192"]})
 
     # Quoted spaces inside JSON '=' values stay valid
     c_sp, _, _, _ = _f.invoke_cli(
@@ -1415,8 +1413,16 @@ def test_run_command_validation_snapshot_parity_and_restore(tmp_path: Path) -> N
         "python3 -m sglang.launch_server --model-path /models/qwen --port {{port}}",
         "vllm serve /models/hf_qwen_7b --compilation-config '{\"level\": 3}' --port {{port}}",
         'python3 -m custom.srv --label "model: {{model_name}}"',
+        "vllm serve hf_internal_testing_model --port {{port}}",
+        "vllm serve /models/qwen --served-model-name sk-model-v2-large --port {{port}}",
+        "vllm serve /models/qwen --served-model-name=sk-model-v2-large --port {{port}}",
+        "vllm serve /models/qwen --model-name sk-model-v2-large --port {{port}}",
+        "vllm serve /models/qwen --bos-token-id 1 --eos-token-id 2 --pad-token-id 0 --max-tokens 1024 --token-healing",
+        "vllm serve /models/qwen --label '$HOME' --port {{port}}",
+        r"vllm serve /models/qwen --label \$HOME --port {{port}}",
+        "python3 -m custom.srv -- -c literal",
     ):
-        assert ci.run_command_issue(ok_cmd) is None
+        assert ci.run_command_issue(ok_cmd) is None, ok_cmd
 
     for bad_cmd in (
         123,
@@ -1436,9 +1442,32 @@ def test_run_command_validation_snapshot_parity_and_restore(tmp_path: Path) -> N
         "serve < /tmp/in",
         "serve $(whoami)",
         'serve "`id`"',
+        "serve --dir $HOME",
+        "serve --dir ${IFS}",
+        "serve --arg $1",
+        'serve --arg "$HOME"',
+        "FOO=1 python3 app.py",
+        "env FOO=1 python3 app.py",
+        "sh -c 'vllm serve /m'",
+        "/bin/bash -c 'vllm serve /m'",
+        "env zsh -c 'vllm serve /m'",
+        "/usr/bin/env dash -c 'vllm serve /m'",
+        "eval vllm serve /m",
+        "exec vllm serve /m",
+        "python -c 'import os'",
+        "python3 -c 'import os'",
+        "/usr/bin/python3.11 -c 'import os'",
+        "env python3 -c 'import os'",
+        "node -e 'process.exit(1)'",
+        "perl -e 'print 1'",
+        "ruby -e 'puts 1'",
+        "php -e 'echo 1'",
+        "lua -e 'print(1)'",
+        "awk -e '{print}'",
     ):
         assert ci.run_command_issue(bad_cmd) == "unsafe_value", bad_cmd
 
+    jwt_tok = "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123signature"
     for sec_cmd in (
         "serve --note [REDACTED]",
         "serve [REDACTED_CREDENTIAL]",
@@ -1446,7 +1475,22 @@ def test_run_command_validation_snapshot_parity_and_restore(tmp_path: Path) -> N
         "serve --url https://user:pass@gpu.example/model",
         "serve --api-key supersecret123",
         "env OPENAI_API_KEY=sk-secret123456 serve",
+        "DB_PASS=hunter2 python3 app.py",
+        "/usr/bin/env OPENAI_KEY=plainval serve",
+        "FOO=sk-secret123456 serve",
+        "serve --db-pass hunter2",
+        "serve --db-pass=hunter2",
+        "serve --basic-auth myval",
+        "serve --aws-cred myval",
+        "serve -k mysecret",
+        "serve -p mypass",
         "serve --opt=hf_secret123456",
+        f"serve --header {jwt_tok}",
+        f"serve --opt={jwt_tok}",
+        "vllm serve /models/qwen --served-model-name sk-proj-abc-def",
+        "vllm serve /models/qwen --served-model-name sk-live-abc-def",
+        "vllm serve /models/qwen --served-model-name sk-test-abc-def",
+        "vllm serve /models/qwen --served-model-name sk-ant-abc-def",
     ):
         assert ci.run_command_issue(sec_cmd) == "redacted_secret", sec_cmd
 
@@ -1497,9 +1541,37 @@ def test_run_command_validation_snapshot_parity_and_restore(tmp_path: Path) -> N
     assert snap_c["configuration_revision"]["version"] == 3
     assert "run_command" not in snap_c["empty_external_configuration_fields"]
 
-    # _rev_error validates version, non-empty string, and run_command safety
+    # _rev_error validates version, non-empty string, projected summary, and run_command safety
     rev_c = snap_c["configuration_revision"]
     assert ci._rev_error({**rev_c, "version": 2}) == "configuration_policy"
+    proj_cfg = {**rev_c["configuration"], "run_command": ci.run_command_summary(cmd)}
+    rev_proj = {
+        **rev_c,
+        "configuration": proj_cfg,
+        "projected_configuration_hash": ci.configuration_digest(proj_cfg),
+    }
+    assert ci._rev_error(rev_proj) is None
+    assert ci.compare_configuration_revisions(rev_proj, rev_proj)["status"] == "matched"
+    assert ci._rev_error({**rev_c, "configuration": proj_cfg}) == "configuration_hash"
+    tampered_cfg = {**proj_cfg, "replicas": 99}
+    assert (
+        ci._rev_error({**rev_proj, "configuration": tampered_cfg})
+        == "configuration_hash"
+    )
+    bad_proj_cfg = {
+        **rev_c["configuration"],
+        "run_command": {"present": True, "length": 0, "sha256": "0" * 64},
+    }
+    assert (
+        ci._rev_error(
+            {
+                **rev_c,
+                "configuration": bad_proj_cfg,
+                "hash": ci.configuration_digest(bad_proj_cfg),
+            }
+        )
+        == "configuration_policy"
+    )
     bad_empty_cfg = {**rev_c["configuration"], "run_command": ""}
     assert (
         ci._rev_error(
@@ -1566,3 +1638,87 @@ def test_run_command_validation_snapshot_parity_and_restore(tmp_path: Path) -> N
         organization_id=None,
     )[0]
     assert rp_ns["changes"] == {"run_command": ""}
+
+
+def test_legacy_space_backend_parameters_and_boolean_negation_conflicts(
+    tmp_path: Path,
+) -> None:
+    # P1-4a: 0.1.0 legacy "--flag value" entries remain valid on read/snapshot/compare without mutating list/hash
+    s = _svc()
+    s.models[10]["backend_parameters"] = ["--max-model-len 4096"]
+    assert ci.backend_parameter_items(["--max-model-len 4096"]) == [
+        ("max-model-len", "4096")
+    ]
+    assert ci.backend_parameters_issue(["--max-model-len 4096"], "vLLM") is None
+    assert (
+        ci.backend_parameters_issue(["--max-model-len\n4096"], "vLLM")
+        == "invalid_backend_parameters"
+    )
+    assert (
+        ci.backend_parameters_issue(["--max-model-len   "], "vLLM")
+        == "invalid_backend_parameters"
+    )
+
+    sch = ci.read_configuration_schema(s.adapter)
+    rev = ci.configuration_revision(s.models[10], schema=sch, require_complete=True)
+    assert rev["complete"] is True
+    assert rev["configuration"]["backend_parameters"] == ["--max-model-len 4096"]
+    assert rev["hash"] == ci.configuration_digest(rev["configuration"])
+    assert ci.compare_configuration_revisions(rev, rev)["status"] == "matched"
+
+    sp = tmp_path / "legacy-bp-snap.json"
+    out, warns = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )
+    assert out["snapshot"]["restoration_complete"] is True and warns == []
+    loaded = cs.load_snapshot(sp)
+    assert loaded["configuration"]["backend_parameters"] == ["--max-model-len 4096"]
+    assert (
+        ci.compare_configuration_revisions(loaded["configuration_revision"], rev)[
+            "status"
+        ]
+        == "matched"
+    )
+
+    # New write inputs still enforce strict "--flag=value" syntax
+    _fail(_V, mup.ModelUpdateRequest, {"backend_parameters": ["--max-model-len 4096"]})
+    _fail(
+        _V,
+        mup.ModelUpdateRequest,
+        set_backend_parameters=("--max-model-len 4096",),
+    )
+
+    # P3-2: Generalized boolean negation conflict detection across any --flag / --no-flag pair
+    assert (
+        ci.backend_parameters_issue(
+            ["--enable-prefix-caching", "--no-enable-prefix-caching"], "vLLM"
+        )
+        == "invalid_backend_parameters"
+    )
+    assert (
+        ci.backend_parameters_issue(
+            ["--no-enable-prefix-caching", "--enable-prefix-caching"], "vLLM"
+        )
+        == "invalid_backend_parameters"
+    )
+    _fail(
+        _V,
+        mup.ModelUpdateRequest,
+        {
+            "backend_parameters": [
+                "--enable-prefix-caching",
+                "--no-enable-prefix-caching",
+            ]
+        },
+    )
+    _fail(
+        _V,
+        mup.ModelUpdateRequest,
+        set_backend_parameters=("--enable-prefix-caching",),
+        remove_backend_parameters=("--no-enable-prefix-caching",),
+    )

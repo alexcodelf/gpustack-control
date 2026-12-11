@@ -356,6 +356,13 @@ def test_agent_ux_redaction_precision_and_file_error_details(tmp_path: Path) -> 
         redaction.scrub_log_text(
             "GET https://huggingface.co/Qwen/Qwen4/resolve/main/config.json?sig=1 401"
         )
+        == "GET https://huggingface.co 401"
+    )
+    assert (
+        redaction.scrub_log_text(
+            "GET https://huggingface.co/Qwen/Qwen4/resolve/main/config.json?sig=1 401",
+            preserve_url_locations=True,
+        )
         == "GET https://huggingface.co/Qwen/Qwen4/resolve/main/config.json 401"
     )
 
@@ -478,3 +485,165 @@ def test_prose_flag_scrubbing_camelcase_redaction_and_broken_k8s_data(
     with _BAD(errors.ArgumentError) as exc_rc:
         file_input.read_credential(path=str(k8s_missing / "token"))
     assert exc_rc.value.details["cause"] == "missing_file"
+
+
+def test_url_path_redaction_and_inline_auth_fail_closed() -> None:
+    assert len(redaction._ST) == 19
+    assert redaction.TOKEN_PREFIXES == redaction._TP_T
+    assert isinstance(redaction.TOKEN_PREFIXES, tuple)
+    assert {"hf_", "sk-", "gsk-", "akia"} <= set(redaction.TOKEN_PREFIXES)
+
+    # Default (preserve_locations=False) strips URL paths down to origin.
+    assert (
+        redaction.redact_url_credentials(
+            "https://gpu.example:8443/v2/models/123?sig=1#frag"
+        )
+        == "https://gpu.example:8443"
+    )
+    assert (
+        redaction.redact_url_credentials("https://u:p@gpu.example/v2/secret/path?a=1")
+        == "https://gpu.example"
+    )
+    assert redaction.redact_error_payload(
+        {"message": "GET https://gpu.example/v2/models/123 401"}
+    ) == {"message": "GET https://gpu.example 401"}
+
+    # preserve_locations=True keeps clean paths (stripping query/fragment)
+    # and strips paths containing secret indicators down to origin.
+    assert (
+        redaction.redact_url_credentials(
+            "https://huggingface.co/Qwen/Qwen4/resolve/main/config.json?sig=1#top",
+            preserve_locations=True,
+        )
+        == "https://huggingface.co/Qwen/Qwen4/resolve/main/config.json"
+    )
+    assert (
+        redaction.redact_url_credentials(
+            "https://u:p@gpu.example/v2",
+            preserve_locations=True,
+        )
+        == "[REDACTED_URL]"
+    )
+    for secret_url, expected_origin in (
+        ("https://api.example/v1/hf_abc123456789/model", "https://api.example"),
+        ("https://api.example/v1/sk-live123456", "https://api.example"),
+        (("https://api.example/v1/AK" + "IAIOSFODNN7EXAMPLE"), "https://api.example"),
+        (
+            (
+                "https://hooks.slack.com/services/"
+                + "T00000000/B00000000/XXXXXXXXXXXXXXXX"
+            ),
+            "https://hooks.slack.com",
+        ),
+        (
+            ("https://discord.com/api/webhooks/" + "123456789/secret-hook"),
+            "https://discord.com",
+        ),
+        (
+            (
+                "https://api.telegram.org/bot"
+                + "123456789:AAHdqTcvCH1vGWJxf/sendMessage"
+            ),
+            "https://api.telegram.org",
+        ),
+        ("https://vault.example/v1/token/abc123", "https://vault.example"),
+        ("https://vault.example/v1/secret/data/db", "https://vault.example"),
+        ("https://files.example/certs/server.key", "https://files.example"),
+        ("https://files.example/certs/server.pem", "https://files.example"),
+        ("https://files.example/certs/store.p12", "https://files.example"),
+        ("https://files.example/certs/store.pfx", "https://files.example"),
+        ("https://files.example/vault/db.kdbx", "https://files.example"),
+        ("https://files.example/home/.netrc", "https://files.example"),
+        ("https://files.example/auth/.htpasswd", "https://files.example"),
+    ):
+        assert (
+            redaction.redact_url_credentials(secret_url, preserve_locations=True)
+            == expected_origin
+        ), secret_url
+        assert (
+            redaction.scrub_log_text(secret_url, preserve_url_locations=True)
+            == expected_origin
+        ), secret_url
+        assert redaction.scrub_public_text(secret_url) == expected_origin, secret_url
+
+    # (a) Standalone Basic/Token/Digest values fail closed.
+    for standalone in (
+        "Token mysecrettoken",
+        "Basic synthetic-auth-value",
+        "Token synthetic-auth-value",
+        "Digest synthetic-auth-value",
+        "Basic adminpass",
+    ):
+        assert redaction.scrub_log_text(standalone) == "[REDACTED_CREDENTIAL]", (
+            standalone
+        )
+        assert (
+            redaction.redact_url_credentials(standalone) == "[REDACTED_CREDENTIAL]"
+        ), standalone
+        assert redaction.has_inline_auth_scheme(standalone) is True, standalone
+        assert redaction.object_contains_secrets({"notes": standalone}) is True, (
+            standalone
+        )
+
+    # Stopwords and redaction markers are not redacted.
+    for safe_auth in (
+        "Token missing",
+        "Token invalid",
+        "Token expired",
+        "Token is",
+        "Token count",
+        "Basic [REDACTED]",
+        "Token [REDACTED_CREDENTIAL]",
+        "401 Token expired",
+        "403 Token invalid",
+    ):
+        assert redaction.scrub_log_text(safe_auth) == safe_auth, safe_auth
+        assert not redaction.has_inline_auth_scheme(safe_auth), safe_auth
+
+    # (b) HTTP auth / error markers fail closed.
+    for raw_line, expected_line in (
+        ("401 Basic adminpass", "401 [REDACTED_CREDENTIAL]"),
+        ("403 Token mysecrettoken", "403 [REDACTED_CREDENTIAL]"),
+        ("WWW-Authenticate: Basic myrealm", "WWW-Authenticate: [REDACTED_CREDENTIAL]"),
+        ("--header Basic adminpass", "--header [REDACTED_CREDENTIAL]"),
+        (
+            "ERROR upstream rejected Basic adminpass",
+            "ERROR upstream rejected [REDACTED_CREDENTIAL]",
+        ),
+        (
+            "ERROR upstream rejected Digest opaqueval",
+            "ERROR upstream rejected [REDACTED_CREDENTIAL]",
+        ),
+        (
+            "Proxy-Authorization: Digest opaqueval",
+            "[REDACTED_CREDENTIAL]",
+        ),
+    ):
+        assert redaction.scrub_log_text(raw_line) == expected_line, raw_line
+        assert redaction.has_inline_auth_scheme(raw_line) is True, raw_line
+
+    # (c) Structured argument/env/header carriers detect and scrub secrets.
+    for carrier_obj in (
+        {"arguments": ["--header", "Basic adminpass"]},
+        {"arguments": ["--header", "token mysecrettoken"]},
+        {"arguments": ["--header", "Digest opaqueval"]},
+        {"cache_config": {"env": {"BASIC_HEADER": "Basic env-secret-4"}}},
+        {"cache_config": {"env": {"TOKEN_HEADER": "Token env-secret-4"}}},
+        {"cache_config": {"env": {"DIGEST_HEADER": "Digest env-secret-4"}}},
+    ):
+        assert redaction.object_contains_secrets(carrier_obj) is True, carrier_obj
+        assert redaction.redact_sensitive_fields(carrier_obj) == {}, carrier_obj
+
+    # ML prose with sentence-initial Basic/Token/Digest + prose nouns stays unredacted.
+    for prose_line in (
+        "Token generation failed: CUDA out of memory",
+        "Token throughput dropped to 10 tok/s",
+        "Token latency exceeded budget",
+        "Basic model loading took 12.3s",
+        "Basic check completed successfully",
+        "Digest mismatch for shard weights",
+        "Digest cache warmed in 1.2s",
+    ):
+        assert redaction.scrub_log_text(prose_line) == prose_line, prose_line
+        assert not redaction.has_inline_auth_scheme(prose_line), prose_line
+        assert not redaction.object_contains_secrets({"notes": prose_line}), prose_line

@@ -76,7 +76,7 @@ def _chk_schema(ad, rev_obj, mk):
     return schema
 
 
-def assess_change_effect(before, after):
+def assess_change_effect(before, after, *, version=2):
     """Classify the activation requirements for a configuration diff."""
 
     def _df(a, b):
@@ -87,10 +87,14 @@ def assess_change_effect(before, after):
     if b_ok and a_ok and all(isinstance(k, str) for k in set(before) | set(after)):
         if not (chg := _df(before, after)):
             cat = "no_op"
-        elif chg == {"meta"}:
-            bm, am, mr = before.get("meta"), after.get("meta"), _ci.metadata_replayable
-            if mr(bm) and mr(am) and (mc := _df(bm or {}, am or {})) and mc <= _PROV:
-                cat = "provenance_only"
+        elif (
+            chg == {"meta"}
+            and _ci.metadata_replayable(bm := before.get("meta"))
+            and _ci.metadata_replayable(am := after.get("meta"))
+            and (mc := _df(bm or {}, am or {}))
+            and mc <= _PROV
+        ):
+            cat = "provenance_only"
         elif chg == {"replicas"}:
             cat = "replica_reconciliation"
         elif chg <= _ENG | {"replicas"}:
@@ -100,7 +104,8 @@ def assess_change_effect(before, after):
     br = before.get("replicas") if b_ok else None
     ar = after.get("replicas") if a_ok else None
     cold_start = (
-        cat in {"replica_reconciliation", "engine_activation"}
+        version != 1
+        and cat in {"replica_reconciliation", "engine_activation"}
         and not before.get("roles")
         and not after.get("roles")
         and type(br) is int
@@ -109,7 +114,7 @@ def assess_change_effect(before, after):
         and ar > 0
     )
     no_r = cat not in {"no_op", "provenance_only"} and not cold_start
-    return _p(11, 1, cat, sorted(chg), no_r, True, sc)
+    return _p(11, version, cat, sorted(chg), no_r, True, sc)
 
 
 def validate_change_plan(
@@ -147,7 +152,10 @@ def validate_change_plan(
         _chk(not isinstance(b, _M) or type(b.get("id")) is not int, "bb")
     if "change_effect" in plan:
         bf, af = plan.get("configuration_before"), plan.get("configuration_after")
-        _chk(plan["change_effect"] != assess_change_effect(bf, af), "cem")
+        ce = plan["change_effect"]
+        ver = ce.get("version") if isinstance(ce, _M) else None
+        _chk(type(ver) is not int or ver not in {1, 2}, "cem")
+        _chk(ce != assess_change_effect(bf, af, version=ver), "cem")
     return dict(plan)
 
 

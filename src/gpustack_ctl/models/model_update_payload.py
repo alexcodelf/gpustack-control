@@ -14,6 +14,7 @@ from ..core import file_input as _fi
 from ..core import redaction as _rd
 from ..core import structured_input as _si
 from ..core import value_utils as _vu
+from ..core.redaction import TOKEN_PREFIXES
 from ..deploy.creation_verification import expected_model_configuration as _emc
 from ..deploy.creation_verification import model_field_matches as _mfm
 from . import configuration_identity as _cfg
@@ -46,7 +47,7 @@ _PKW["type_error_message"] = _VMSGS["p_f_type"]
 
 
 _LEGACY_BP_OPT = re.compile(
-    r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:(?:=| +)(.*))?",
+    r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:(?:=|[ \t]+)(.*))?",
     re.A,
 )
 
@@ -208,7 +209,7 @@ def validate_patch_value(field, value, schema):
 
 
 def _bp_canon(name: str) -> str:
-    return "enforce-eager" if name == "no-enforce-eager" else name
+    return name[3:] if name.startswith("no-") and len(name) > 3 else name
 
 
 def _parse_bp_option(
@@ -245,6 +246,13 @@ def _validate_bp_security_and_limits(values: list[str], backend: Any) -> None:
         if not bad_el and ok_b and _cfg.backend_parameter_items(values) is not None:
             raise _err("bp_cc", issue, field="backend_parameters")
         raise _err("bp_inv", issue, field="backend_parameters")
+    if any(
+        isinstance(s, str)
+        and _cfg._OPTION.fullmatch(s) is None
+        and _cfg._LEGACY_OPT_SPACE.fullmatch(s) is not None
+        for s in values
+    ):
+        raise _err("bp_inv", "invalid_backend_parameters", field="backend_parameters")
 
 
 def _norm_legacy_bp_tok(tok: str) -> str:
@@ -270,25 +278,7 @@ def _validate_env_security_and_limits(
     for k, v in env_map.items():
         line = f"{k}={v}"
         low = v.strip().lower()
-        tok = (
-            "/" not in low
-            and len(low) >= 12
-            and low.startswith(
-                (
-                    "sk-",
-                    "pk-",
-                    "rk-",
-                    "hf_",
-                    "ghp_",
-                    "gho_",
-                    "glpat-",
-                    "xoxb-",
-                    "xoxp-",
-                    "gsk-",
-                    "akia",
-                )
-            )
-        )
+        tok = "/" not in low and len(low) >= 12 and low.startswith(TOKEN_PREFIXES)
         red = _rd.redact_sensitive_fields({k: v}) != {k: v}
         inl = _rd.scrub_log_text(line, preserve_url_locations=True) != line
         url = _rd.redact_url_credentials(v, preserve_locations=True) != v
