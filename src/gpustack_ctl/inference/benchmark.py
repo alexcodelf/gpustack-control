@@ -23,7 +23,9 @@ from ..clients.gpustack_adapter import adapt_client
 from ..core import errors as _er
 from ..core.file_input import read_record_or_stdin_bytes
 from ..core.redaction import (
+    TOKEN_PREFIXES,
     has_credential_arguments,
+    object_contains_secrets,
     redact_sensitive_fields,
     scrub_inline_secrets,
 )
@@ -177,7 +179,13 @@ def _has_nested_credential_args(value: Any) -> bool:
             _has_nested_credential_args(x) for x in items
         )
     if isinstance(value, str):
-        return has_credential_arguments(value)
+        if has_credential_arguments(value):
+            return True
+        for tok in (value.strip(), *value.split()):
+            low = tok.strip("\"'").lower()
+            if "/" not in low and len(low) >= 12 and low.startswith(TOKEN_PREFIXES):
+                return True
+        return False
     return False
 
 
@@ -239,6 +247,7 @@ def _validate_extra_body(extra_body: Any, extra_body_json: Any) -> D | None:
             redact_sensitive_fields(eb) != eb
             or scrub_inline_secrets(eb) != eb
             or _has_nested_credential_args(eb)
+            or object_contains_secrets(eb)
         )
     except RecursionError:
         unsafe = True
@@ -664,6 +673,7 @@ def _single_run_execution_complete(doc: D) -> bool:
     )
     return (
         type(planned) is int
+        and planned > 0
         and type(sent) is int
         and type(cancelled) is int
         and sent == planned
@@ -681,13 +691,15 @@ def _execution_complete(doc: D, *, is_trials: bool) -> bool:
     if doc.get("reason") is not None:
         return False
     trials = doc.get("trials")
-    if not isinstance(trials, list) or not trials:
+    if not isinstance(trials, list) or len(trials) < 1:
         return False
-    wl_trials = doc.get("workload", {}).get("trials")
-    if type(wl_trials) is int and len(trials) != wl_trials:
+    wl = doc.get("workload")
+    wl_trials = wl.get("trials") if isinstance(wl, dict) else None
+    if type(wl_trials) is int and (wl_trials < 1 or len(trials) != wl_trials):
         return False
     return all(
         isinstance(t, dict)
+        and isinstance(t.get("runtime_after"), dict)
         and isinstance(t.get("benchmark"), dict)
         and _single_run_execution_complete(t["benchmark"])
         for t in trials
@@ -1440,10 +1452,7 @@ def complete_trial_evidence(report: Any) -> bool:
                 _req(eb.get(sv) == ea.get(sv) == env.get(sv))
             prev = aft
             reqs += cnt["sent"] + cnt["warmup_sent"]
-        if (
-            "runtime_verification_scope" in r
-            and r["runtime_verification_scope"] is not None
-        ):
+        if "runtime_verification_scope" in r:
             _req(
                 r["runtime_verification_scope"]
                 == trials[0]["runtime_before"].get("scope")

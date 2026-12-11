@@ -15,7 +15,7 @@ import httpx
 from ..clients.gpustack_adapter import HTTP_ERROR_CODE_MAP, adapt_client
 from ..core import errors
 from ..core.read_deadline import ReadDeadlineExpired, bounded_read
-from ..core.redaction import scrub_public_text
+from ..core.redaction import is_sensitive_field, scrub_public_text
 from ..core.value_utils import get_field, int_or_none
 
 T = TypeVar("T")
@@ -95,9 +95,7 @@ def _head_dict(v: Any) -> D | None:
 
 
 def _is_usage_scalar(v: Any) -> B:
-    if v is None or isinstance(v, (bool, int, str)):
-        return True
-    return isinstance(v, float) and math.isfinite(v)
+    return v is None or type(v) is int or (type(v) is float and math.isfinite(v))
 
 
 def _sanitize_usage(u: Any) -> D | None:
@@ -106,7 +104,7 @@ def _sanitize_usage(u: Any) -> D | None:
         return None
     out: D = {}
     for k, v in u.items():
-        if not isinstance(k, str):
+        if not isinstance(k, str) or is_sensitive_field(k):
             continue
         if _is_usage_scalar(v):
             out[k] = v
@@ -114,7 +112,9 @@ def _sanitize_usage(u: Any) -> D | None:
             sub = {
                 sk: sv
                 for sk, sv in v.items()
-                if isinstance(sk, str) and _is_usage_scalar(sv)
+                if isinstance(sk, str)
+                and not is_sensitive_field(sk)
+                and _is_usage_scalar(sv)
             }
             if sub:
                 out[k] = sub

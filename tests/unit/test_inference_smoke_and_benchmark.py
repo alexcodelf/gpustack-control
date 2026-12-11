@@ -2571,3 +2571,156 @@ def test_benchmark_comparison_incomplete_and_itl_release(tmp_path: Path) -> None
     assert projected["itl_seconds"]["count"] == 2
     assert projected["itl_seconds"]["p50"] == pytest.approx(0.10)
     assert "itl_samples" not in raw_s["result"]
+
+
+def test_r2_usage_sanitization_and_extra_body_secrets(tmp_path: Path) -> None:
+    # 1. _is_usage_scalar rejects bool, str, non-finite float; accepts None, int (incl. huge), finite float
+    assert ie._is_usage_scalar(None) is True
+    assert ie._is_usage_scalar(0) is True
+    assert ie._is_usage_scalar(10**400) is True
+    assert ie._is_usage_scalar(1.5) is True
+    assert ie._is_usage_scalar(True) is False
+    assert ie._is_usage_scalar(False) is False
+    assert ie._is_usage_scalar("42") is False
+    assert ie._is_usage_scalar("sk-secret1234567890") is False
+    assert ie._is_usage_scalar(float("inf")) is False
+    assert ie._is_usage_scalar(float("nan")) is False
+
+    # 2. _sanitize_usage drops sensitive keys, bools, and strings at top level and 1-level detail dicts
+    dirty_usage = {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "api_key": 123,
+        "authorization": "Bearer secret-token",
+        "bool_flag": True,
+        "raw_note": "should-be-dropped",
+        "prompt_tokens_details": {
+            "cached_tokens": 4,
+            "api_key": 99,
+            "secret": 7,
+            "flag": False,
+            "text": "nope",
+        },
+        "api_key_details": {"cached_tokens": 1},
+    }
+    cleaned = ie._sanitize_usage(dirty_usage)
+    assert cleaned == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "prompt_tokens_details": {"cached_tokens": 4},
+    }
+
+    # 3. _has_nested_credential_args detects standalone token prefixes, ignores paths/short strings
+    assert bm._has_nested_credential_args("sk-1234567890abcdef") is True
+    assert (
+        bm._has_nested_credential_args("prefix gh" + "p_1234567890abcdef suffix")
+        is True
+    )
+    assert bm._has_nested_credential_args("/tmp/sk-1234567890abcdef") is False
+    assert bm._has_nested_credential_args("sk-short") is False
+
+    # 4. _validate_extra_body & run_benchmark reject secret token prefixes and PEM blocks with 0 /v1 requests
+    s = _svc()
+    prompts = ("hello",)
+    dig = bm._prompts_digest(prompts)
+    pem_block = (
+        "-----BEGIN "
+        + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END "
+        + "RSA PRIVATE KEY-----"
+    )
+    for bad_json in (
+        json.dumps({"user_meta": "sk-1234567890abcdef"}),
+        json.dumps({"pem": pem_block}),
+    ):
+        with pytest.raises(_V) as exc_info:
+            bm.run_benchmark(
+                s.client,
+                route_name="demo",
+                management_base_url=s.base_url,
+                api_key="inf-secret",
+                prompts=prompts,
+                dataset_digest=dig,
+                iterations=1,
+                concurrency=1,
+                warmup=0,
+                max_tokens=16,
+                extra_body_json=bad_json,
+            )
+        assert exc_info.value.details["reason"] == "unsafe_extra_body"
+        assert exc_info.value.details["request_count"] == 0
+    assert s.calls == []
+
+
+def test_r2_trial_evidence_and_execution_complete_guards(tmp_path: Path) -> None:
+    s = _svc()
+    prompts = ("hello",)
+    dig = bm._prompts_digest(prompts)
+    sp = tmp_path / "snap-r2.json"
+    snap = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )[0]["snapshot"]
+    rep, _ = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+    )
+    assert bm.complete_trial_evidence(rep) is True
+
+    # Explicit None for runtime_verification_scope must fail validation
+    rep_none_scope = json.loads(json.dumps(rep))
+    rep_none_scope["runtime_verification_scope"] = None
+    assert bm.complete_trial_evidence(rep_none_scope) is False
+
+    # Omitting runtime_verification_scope (v0.1.0 report) remains valid
+    rep_legacy = json.loads(json.dumps(rep))
+    rep_legacy.pop("runtime_verification_scope", None)
+    assert bm.complete_trial_evidence(rep_legacy) is True
+
+    # _single_run_execution_complete requires planned > 0
+    zero_planned = {
+        "termination_reason": "completed",
+        "counts": {"planned": 0, "sent": 0, "cancelled": 0},
+    }
+    assert bm._single_run_execution_complete(zero_planned) is False
+
+    # _execution_complete for trials reports requires non-empty trials, wl_trials >= 1 matching len, and runtime_after dict
+    assert bm._execution_complete(rep, is_trials=True) is True
+
+    rep_empty_trials = json.loads(json.dumps(rep))
+    rep_empty_trials["trials"] = []
+    assert bm._execution_complete(rep_empty_trials, is_trials=True) is False
+
+    rep_zero_wl = json.loads(json.dumps(rep))
+    rep_zero_wl["workload"]["trials"] = 0
+    assert bm._execution_complete(rep_zero_wl, is_trials=True) is False
+
+    rep_mismatch_wl = json.loads(json.dumps(rep))
+    rep_mismatch_wl["workload"]["trials"] = 3
+    assert bm._execution_complete(rep_mismatch_wl, is_trials=True) is False
+
+    rep_no_rt_after = json.loads(json.dumps(rep))
+    rep_no_rt_after["trials"][0]["runtime_after"] = None
+    assert bm._execution_complete(rep_no_rt_after, is_trials=True) is False
+
+    rep_del_rt_after = json.loads(json.dumps(rep))
+    del rep_del_rt_after["trials"][1]["runtime_after"]
+    assert bm._execution_complete(rep_del_rt_after, is_trials=True) is False
