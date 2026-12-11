@@ -711,6 +711,9 @@ def test_multi_backend_benchmark_trials_and_generation_attribution(
         reports[bk] = rep
         assert rep["trial_success"] is True
         assert rep["attribution"] == "verified_single_target"
+        assert (
+            rep["runtime_verification_scope"] == "configuration_and_instance_generation"
+        )
         assert rep["environment"]["backend"] == bk
         assert rep["environment"]["backend_version"] == exp_bv
         assert rep["environment"]["backend_version_source"] == exp_src
@@ -1151,6 +1154,10 @@ def test_benchmark_sampling_validation_rejects_invalid_and_unsafe_inputs(
         "model",
         "messages",
         "max_tokens",
+        "max_completion_tokens",
+        "n",
+        "best_of",
+        "use_beam_search",
         "stream",
         "stream_options",
         "temperature",
@@ -1201,6 +1208,18 @@ def test_benchmark_sampling_validation_rejects_invalid_and_unsafe_inputs(
         ("--extra-body-json", '{"a": NaN}', "invalid_extra_body_json"),
         ("--extra-body-json", '{"x": "' + "z" * 16385 + '"}', "extra_body_too_large"),
         ("--extra-body-json", '{"model": "override"}', "reserved_extra_body_key"),
+        (
+            "--extra-body-json",
+            '{"max_completion_tokens": 128}',
+            "reserved_extra_body_key",
+        ),
+        ("--extra-body-json", '{"n": 4}', "reserved_extra_body_key"),
+        ("--extra-body-json", '{"best_of": 4}', "reserved_extra_body_key"),
+        (
+            "--extra-body-json",
+            '{"use_beam_search": true}',
+            "reserved_extra_body_key",
+        ),
         (
             "--extra-body-json",
             '{"api_key": "sk-never-leak"}',
@@ -1648,13 +1667,10 @@ def test_stream_empty_deltas_and_clock_regression(
     with pytest.raises(_A) as exc_non_dict:
         ie.StreamResponseParser(status=200).feed(b"data: [1]\n")
     assert exc_non_dict.value.details["validation_reason"] == "invalid_stream_event"
-    nested_list = b"data: " + b"[" * 2000 + b"]" * 2000 + b"\n"
+    nested_list = b"data: " + b"[" * 50_000 + b"]" * 50_000 + b"\n"
     with pytest.raises(_A) as exc:
         ie.StreamResponseParser(status=200).feed(nested_list)
-    assert exc.value.details["validation_reason"] in {
-        "invalid_json",
-        "invalid_stream_event",
-    }
+    assert exc.value.details["validation_reason"] == "invalid_json"
     with pytest.raises(_A) as exc_bad:
         ie.StreamResponseParser(status=200).feed(b"data: {\n")
     assert exc_bad.value.details["validation_reason"] == "invalid_json"
@@ -1664,6 +1680,54 @@ def test_stream_empty_deltas_and_clock_regression(
     with pytest.raises(_A) as exc_rec:
         ie.StreamResponseParser(status=200).feed(b"data: {}\n")
     assert exc_rec.value.details["validation_reason"] == "invalid_json"
+
+
+def test_deeply_nested_usage_sanitized_in_smoke_cli_stream_and_non_stream() -> None:
+    s = _svc()
+    deep_json = '{"a":' * 1500 + "1" + "}" * 1500
+    usage_json = (
+        '{"prompt_tokens":4,"completion_tokens":2,'
+        '"completion_tokens_details":{"reasoning_tokens":1},'
+        f'"deep":{deep_json}}}'
+    )
+
+    def _chat(req: httpx.Request) -> httpx.Response:
+        if json.loads(req.content or b"{}").get("stream"):
+            body = (
+                'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],'
+                f'"usage":{usage_json}}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, text=body)
+        body = (
+            '{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],'
+            f'"usage":{usage_json}}}'
+        )
+        return httpx.Response(
+            200,
+            content=body.encode("utf-8"),
+            headers={"content-type": "application/json"},
+        )
+
+    s.status_overrides[("POST", "/v1/chat/completions")] = _chat
+    expected_usage = {
+        "prompt_tokens": 4,
+        "completion_tokens": 2,
+        "completion_tokens_details": {"reasoning_tokens": 1},
+    }
+    for cmd in (
+        "models smoke --route demo --api-key-stdin",
+        "models smoke --route demo --stream --api-key-stdin",
+    ):
+        rc, stdout, stderr, payload = _f.invoke_cli(
+            [*cmd.split(), "--output", "json"],
+            service=s,
+            stdin_text="inf-secret\n",
+        )
+        assert rc == 0, stderr
+        assert json.loads(stdout) == payload
+        assert payload["data"]["usage"] == expected_usage
+    assert ie._sanitize_usage(["not", "a", "mapping"]) is None
 
 
 def test_benchmark_missing_prompt_usage_and_timing_bounds() -> None:
@@ -2084,6 +2148,10 @@ def test_server_version_transient_retry_and_non_retry_boundaries(
     rep_ok, _ = bm.run_trials(s.client, **base_kw)
     assert rep_ok["trial_success"] is True
     assert rep_ok["attribution"] == "verified_single_target"
+    assert (
+        rep_ok["runtime_verification_scope"]
+        == "explicit_vllm_backend_parameters_and_speculation"
+    )
     assert rep_ok["environment"]["server_version"] == s.openapi_spec["info"]["version"]
     assert sv_calls == 5
 
@@ -2364,3 +2432,142 @@ def test_baseline_preflight_overflow_and_timing_workload_parity(
     ]
     assert "baseline_workload_unknown" in cand_tr_unk["comparison"]["reasons"]
     assert any(w.get("code") == "benchmark_baseline_workload_unknown" for w in w_tr_unk)
+
+
+def test_benchmark_comparison_incomplete_and_itl_release(tmp_path: Path) -> None:
+    from array import array
+
+    from gpustack_ctl.core.file_input import write_private_file_atomic
+
+    s = _svc()
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("Prompt 1\nPrompt 2\n", encoding="utf-8")
+    prompts, dig = bm.load_prompts_file(str(pfile))
+
+    base_v1, _ = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+    )
+
+    # 1. Truncated deadline_exceeded (50/1000, cancelled=950) candidate cannot claim workload_matched=True
+    base_1000 = json.loads(json.dumps(base_v1))
+    base_1000["load"]["iterations"] = 500
+    base_1000["counts"].update(planned=1000, sent=1000, succeeded=1000, cancelled=0)
+    cand_trunc = json.loads(json.dumps(base_1000))
+    cand_trunc["termination_reason"] = "deadline_exceeded"
+    cand_trunc["run_status"] = "aborted"
+    cand_trunc["counts"].update(planned=1000, sent=50, succeeded=50, cancelled=950)
+
+    diff_trunc = bm.compare_benchmark_reports(base_1000, cand_trunc)
+    assert diff_trunc["execution_complete"] is False
+    assert diff_trunc["execution_mismatches"] == ["candidate_incomplete"]
+    assert diff_trunc["workload_matched"] is False
+    assert diff_trunc["workload_mismatches"] == []
+
+    # 2. Incomplete baseline passed to --compare-to attaches benchmark_comparison_incomplete warning
+    bad_base_path = tmp_path / "incomplete-base.json"
+    bad_base = json.loads(json.dumps(base_v1))
+    bad_base["termination_reason"] = "deadline_exceeded"
+    bad_base["counts"].update(planned=2, sent=1, succeeded=1, cancelled=1)
+    write_private_file_atomic(
+        bad_base_path, json.dumps(bad_base) + "\n", label="incomplete-base"
+    )
+    cand_vs_inc, w_inc = bm.run_benchmark(
+        s.client,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        compare_to=str(bad_base_path),
+    )
+    bdiff_inc = cand_vs_inc["comparison"]["baseline_diff"]
+    assert bdiff_inc["execution_complete"] is False
+    assert bdiff_inc["execution_mismatches"] == ["baseline_incomplete"]
+    assert bdiff_inc["workload_matched"] is False
+    assert cand_vs_inc["comparison"]["comparable"] is False
+    assert cand_vs_inc["comparison"]["reason"] == "baseline_comparison_incomplete"
+    assert any(w.get("code") == "benchmark_comparison_incomplete" for w in w_inc)
+    assert not any(
+        w.get("code") == "benchmark_baseline_workload_mismatch" for w in w_inc
+    )
+
+    # 3. Trials report with an incomplete inner trial marks execution_complete=False
+    sp = tmp_path / "snap-inc.json"
+    snap = cs.create_snapshot(
+        s.client,
+        route_name="demo",
+        model_id=None,
+        server_url=s.base_url,
+        organization_id=None,
+        path=sp,
+    )[0]["snapshot"]
+    base_tr, _ = bm.run_trials(
+        s.client,
+        snapshot=snap,
+        route_name="demo",
+        management_base_url=s.base_url,
+        api_key="inf-secret",
+        prompts=prompts,
+        dataset_digest=dig,
+        trials=2,
+        trial_seconds=5.0,
+        iterations=1,
+        concurrency=1,
+        warmup=0,
+        max_tokens=16,
+        timeout_seconds=5.0,
+        max_duration_seconds=30.0,
+    )
+    assert (
+        base_tr["runtime_verification_scope"]
+        == "explicit_vllm_backend_parameters_and_speculation"
+    )
+    cand_tr_inc = json.loads(json.dumps(base_tr))
+    cand_tr_inc["trials"][1]["benchmark"]["termination_reason"] = "deadline_exceeded"
+    cand_tr_inc["trials"][1]["benchmark"]["counts"].update(
+        planned=2, sent=1, succeeded=1, cancelled=1
+    )
+    tr_diff_inc = bm.compare_benchmark_reports(base_tr, cand_tr_inc)
+    assert tr_diff_inc["execution_complete"] is False
+    assert tr_diff_inc["execution_mismatches"] == ["candidate_incomplete"]
+    assert tr_diff_inc["workload_matched"] is False
+
+    # 4. _project_samples with pooled_itl + release_itl pools into array('d') and drops raw list
+    raw_s = {
+        "sent": True,
+        "execution": {"remote_consumption_unknown": False},
+        "success": True,
+        "latency_seconds": 0.4,
+        "error": None,
+        "result": {
+            "http_status": 200,
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3},
+            "generation_ttft_seconds": 0.1,
+            "ttft_seconds": 0.1,
+            "final_text_present": True,
+            "reasoning_present": False,
+            "itl_samples": [0.05, 0.15],
+        },
+    }
+    pooled: array[float] = array("d")
+    (projected,) = bm._project_samples(
+        [raw_s], "measurement", pooled_itl=pooled, release_itl=True
+    )
+    assert list(pooled) == pytest.approx([0.05, 0.15])
+    assert projected["itl_seconds"]["count"] == 2
+    assert projected["itl_seconds"]["p50"] == pytest.approx(0.10)
+    assert "itl_samples" not in raw_s["result"]

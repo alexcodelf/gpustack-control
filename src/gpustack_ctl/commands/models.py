@@ -38,7 +38,6 @@ _U3 = "@grp Patch input ;; Use a sparse JSON object for multiple fields; omissio
 _UM_OPTS = " || ".join((_U1, _U2, _U3))
 _UPD_TAIL = "@grp Wait for readiness ;; Optional readiness polling after saving; settings requiring restart still need models restart. || --wait ;; act=bool || --wait-timeout --timeout ;; dest=wait_timeout t=float def=300.0 || --wait-interval ;; t=float def=2.0 || @end || @prog"
 
-_BM_VM = "V::--allow-sample-failures requires runtime evidence and repeated trials.||A::--runtime-receipt-file cannot be combined with --apply-result-file.||V::A runtime plan requires its apply receipt; a snapshot takes no rollout.||V:trials_count_required::Runtime-attributed measurement requires an explicit --trials count from 2 to 10; no requests were sent.||V::--trials requires --snapshot-file, --runtime-plan-file with its receipt, or --runtime-receipt-file.||V::Runtime receipts require --runtime-plan-file.||A::Specify ROUTE or --route for route-only measurement; runtime evidence can supply the route."
 _LOG_FM = "previous_follow_incompatible::--previous cannot be combined with --follow; GPUStack Server does not support live-following previous container logs.||conflicting_log_range_options::--offset and --limit cannot be combined with --follow.||grep_follow_incompatible::--grep applies to one fetched sample; it cannot be combined with --follow."
 _BM_P = "observing runtime:observing|measuring runtime:measuring|verifying post-trial:post-trial|inspecting:inspecting|warmup:warmup|benchmarking:benchmarking|verifying:verifying"
 _BM_PAIRS = tuple(x.split(":") for x in _BM_P.split("|"))
@@ -144,15 +143,59 @@ def validate_benchmark_arguments(a: Namespace) -> None:
         _h.fail("A", m, "conflicting_stdin_inputs")
     ev = a.snapshot_file or a.runtime_plan_file or a.runtime_receipt_file
     ar, ro = a.apply_result_file, a.rollout_file
-    c = [a.allow_sample_failures and not ev, a.runtime_receipt_file and ar]
-    c += [bool(a.runtime_plan_file) != bool(ar) or (a.snapshot_file and ro)]
-    c += [ev and not 2 <= a.trials <= 10, not ev and a.trials != 1]
-    c += [not ev and (ar or ro), not a.route and not ev]
-    for bad, entry in zip(c, _BM_VM.split("||"), strict=True):
+    checks: tuple[tuple[bool, str, str | None, str], ...] = (
+        (
+            bool(a.allow_sample_failures and not ev),
+            "V",
+            None,
+            "--allow-sample-failures requires runtime evidence and repeated trials.",
+        ),
+        (
+            bool(a.runtime_receipt_file and ar),
+            "A",
+            None,
+            "--runtime-receipt-file cannot be combined with --apply-result-file.",
+        ),
+        (
+            bool(a.runtime_plan_file) != bool(ar),
+            "V",
+            None,
+            "A runtime plan requires its apply receipt; provide both --runtime-plan-file and --apply-result-file.",
+        ),
+        (
+            bool(a.snapshot_file and ro),
+            "V",
+            None,
+            "A snapshot takes no rollout; omit --rollout-file when using --snapshot-file.",
+        ),
+        (
+            bool(ev and not 2 <= a.trials <= 10),
+            "V",
+            "trials_count_required",
+            "Runtime-attributed measurement requires an explicit --trials count from 2 to 10; no requests were sent.",
+        ),
+        (
+            bool(not ev and a.trials != 1),
+            "V",
+            None,
+            "--trials requires --snapshot-file, --runtime-plan-file with its receipt, or --runtime-receipt-file.",
+        ),
+        (
+            bool(not ev and ro),
+            "V",
+            None,
+            "--rollout-file requires --runtime-plan-file with --apply-result-file, or --runtime-receipt-file.",
+        ),
+        (
+            bool(not a.route and not ev),
+            "A",
+            None,
+            "Specify ROUTE or --route for route-only measurement; runtime evidence can supply the route.",
+        ),
+    )
+    for bad, kind, reason, message in checks:
         if bad:
-            spec, _, msg = entry.partition("::")
-            k, _, rsn = spec.partition(":")
-            _h.fail(k, msg, rsn or None)
+            _h.fail(kind, message, reason)
     _bm_sampling_controls(a)
     _bm_cache_policy(a)
     _bm_compare_to(a, expect_trials=bool(ev))

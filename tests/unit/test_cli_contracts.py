@@ -1827,3 +1827,35 @@ def test_benchmark_compare_to_cli_schema_help_and_preflight(tmp_path: Path) -> N
     assert det["request_count"] == 0
     assert det["remote_consumption_unknown"] is False
     assert sv.calls == []
+
+
+def test_benchmark_rollout_file_alone_reports_accurate_message(tmp_path: Path) -> None:
+    pfile = tmp_path / "prompts.txt"
+    pfile.write_text("hi\n", encoding="utf-8")
+    ro = tmp_path / "rollout.json"
+    ro.write_text("{}\n", encoding="utf-8")
+    ro.chmod(0o600)
+    sv = fakes.FakeGPUStackService()
+
+    code, _, _, err_pl = _run(
+        [
+            "models",
+            "benchmark",
+            "--route",
+            "demo",
+            "-f",
+            str(pfile),
+            "--rollout-file",
+            str(ro),
+            "-o",
+            "json",
+        ],
+        service=sv,
+    )
+    assert code == 2
+    msg = err_pl["errors"][0]["message"]
+    assert "--rollout-file" in msg
+    assert "--runtime-plan-file" in msg
+    assert "--runtime-receipt-file" in msg
+    assert "Runtime receipts require" not in msg
+    assert sv.calls == []

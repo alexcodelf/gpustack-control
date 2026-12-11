@@ -9,6 +9,7 @@ import re
 import statistics
 import time
 import uuid
+from array import array
 from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
@@ -46,6 +47,10 @@ _RESERVED_EXTRA_BODY_KEYS = frozenset(
         "model",
         "messages",
         "max_tokens",
+        "max_completion_tokens",
+        "n",
+        "best_of",
+        "use_beam_search",
         "stream",
         "stream_options",
         "temperature",
@@ -100,7 +105,11 @@ _BVS = "current_instance_startup_logs"
 _ENV0: D = {"backend_version": None, "server_version": None}
 _ENV0 |= {"background_load": "unknown", "backend_version_source": _BVS}
 _ENV0["backend_build_identity"] = "unknown"
-_REP0: D = {"trial_success": False, "attribution": "inconclusive"}
+_REP0: D = {
+    "trial_success": False,
+    "attribution": "inconclusive",
+    "runtime_verification_scope": None,
+}
 _REP0 |= {"inference_requests": 0, "remote_consumption_unknown": False}
 _SCOPE2 = {"latency": "successful_requests_only"}
 _SCOPE2["success_rate"] = "all_measurement_requests"
@@ -642,6 +651,49 @@ def _series_diff(b_vals: list[float], c_vals: list[float]) -> D:
     }
 
 
+def _single_run_execution_complete(doc: D) -> bool:
+    if doc.get("termination_reason") != "completed":
+        return False
+    counts = doc.get("counts")
+    if not isinstance(counts, dict):
+        return False
+    planned, sent, cancelled = (
+        counts.get("planned"),
+        counts.get("sent"),
+        counts.get("cancelled"),
+    )
+    return (
+        type(planned) is int
+        and type(sent) is int
+        and type(cancelled) is int
+        and sent == planned
+        and cancelled == 0
+    )
+
+
+def _execution_complete(doc: D, *, is_trials: bool) -> bool:
+    if not is_trials:
+        return _single_run_execution_complete(doc)
+    if (tr := doc.get("termination_reason")) is not None and tr != "completed":
+        return False
+    if (rs := doc.get("run_status")) is not None and rs != "completed":
+        return False
+    if doc.get("reason") is not None:
+        return False
+    trials = doc.get("trials")
+    if not isinstance(trials, list) or not trials:
+        return False
+    wl_trials = doc.get("workload", {}).get("trials")
+    if type(wl_trials) is int and len(trials) != wl_trials:
+        return False
+    return all(
+        isinstance(t, dict)
+        and isinstance(t.get("benchmark"), dict)
+        and _single_run_execution_complete(t["benchmark"])
+        for t in trials
+    )
+
+
 def compare_benchmark_reports(
     baseline: D, candidate: D, *, baseline_path: str | None = None
 ) -> D:
@@ -666,8 +718,16 @@ def compare_benchmark_reports(
             unknown_fields.append(tk)
         elif bv != cv:
             mismatches.append(tk)
+    execution_mismatches: list[str] = []
+    if not _execution_complete(base, is_trials=is_trials):
+        execution_mismatches.append("baseline_incomplete")
+    if not _execution_complete(cand, is_trials=is_trials):
+        execution_mismatches.append("candidate_incomplete")
+    execution_complete = not execution_mismatches
     workload_matched: bool | None = (
-        False if mismatches else (None if unknown_fields else True)
+        False
+        if (mismatches or not execution_complete)
+        else (None if unknown_fields else True)
     )
     metrics_out: dict[str, D] = {}
     if is_trials:
@@ -769,10 +829,21 @@ def compare_benchmark_reports(
         "baseline_id": base.get(id_k),
         "candidate_id": cand.get(id_k),
         "baseline_file": baseline_path,
+        "execution_complete": execution_complete,
+        "execution_mismatches": execution_mismatches,
         "workload_matched": workload_matched,
         "workload_mismatches": mismatches,
         "workload_unknown_fields": unknown_fields,
         "metrics": metrics_out,
+    }
+
+
+def _comparison_incomplete_warning(execution_mismatches: list[str]) -> D:
+    joined = ", ".join(execution_mismatches)
+    return {
+        "code": "benchmark_comparison_incomplete",
+        "message": f"Baseline comparison is incomplete because execution did not finish cleanly: {joined}.",
+        "details": {"execution_mismatches": list(execution_mismatches)},
     }
 
 
@@ -924,20 +995,11 @@ def run_benchmark(client, **o):
             if exc.code != "inference_cleanup_failed":
                 raise
             run.stop_reason = "cleanup_failed"
-        itl_vals = [
-            float(dt)
-            for s in meas
-            if s.get("success") and isinstance(s.get("result"), dict)
-            for dt in (s["result"].get("itl_samples") or ())
-            if isinstance(dt, (int, float))
-            and not isinstance(dt, bool)
-            and math.isfinite(dt)
-            and dt >= 0.0
-        ]
+        itl_vals: array[float] = array("d")
         _pr = _project_samples
         return (
-            _pr(warm, "warmup"),
-            _pr(meas, "measurement"),
+            _pr(warm, "warmup", release_itl=True),
+            _pr(meas, "measurement", pooled_itl=itl_vals, release_itl=True),
             itl_vals,
             el,
             run.stop_reason,
@@ -987,7 +1049,13 @@ def run_benchmark(client, **o):
     if base_rep is not None:
         b_diff = compare_benchmark_reports(base_rep, res, baseline_path=base_path)
         cmp["baseline_diff"] = b_diff
-        if b_diff["workload_matched"] is False:
+        if not b_diff["execution_complete"]:
+            if cmp.get("comparable") is None:
+                cmp.update(comparable=False, reason="baseline_comparison_incomplete")
+            warnings.append(
+                _comparison_incomplete_warning(b_diff["execution_mismatches"])
+            )
+        if b_diff["workload_mismatches"]:
             if cmp.get("comparable") is None:
                 cmp.update(comparable=False, reason="baseline_workload_mismatch")
             warnings.append(_workload_mismatch_warning(b_diff["workload_mismatches"]))
@@ -1056,10 +1124,17 @@ def save_benchmark_result(result: D, path: str) -> str:
     return str(Path(path).expanduser())
 
 
-def _project_samples(samples, phase):
+def _project_samples(
+    samples,
+    phase,
+    *,
+    pooled_itl: array[float] | None = None,
+    release_itl: bool = False,
+):
     out = []
     for idx, s in enumerate(samples):
-        p, lat = s["result"] or {}, s["latency_seconds"]
+        raw_res = s["result"]
+        p, lat = raw_res or {}, s["latency_seconds"]
         usage = p.get("usage") if s["success"] else None
         tk = _ie.completion_tokens(usage) if s["success"] else None
         ptk = _ie.prompt_tokens(usage) if s["success"] else None
@@ -1087,10 +1162,15 @@ def _project_samples(samples, phase):
             if s["success"] and ptk is not None and timing_ok and g_ttft > 0
             else None
         )
+        src_itl = (
+            raw_res.pop("itl_samples", None)
+            if release_itl and isinstance(raw_res, dict)
+            else p.get("itl_samples")
+        )
         raw_itl = (
             [
                 float(dt)
-                for dt in (p.get("itl_samples") or ())
+                for dt in (src_itl or ())
                 if isinstance(dt, (int, float))
                 and not isinstance(dt, bool)
                 and math.isfinite(dt)
@@ -1099,6 +1179,8 @@ def _project_samples(samples, phase):
             if s["success"]
             else []
         )
+        if pooled_itl is not None and raw_itl:
+            pooled_itl.extend(raw_itl)
         item = dict(ordinal=idx, phase=phase, sent=s["sent"], execution=s["execution"])
         item |= dict(
             success=s["success"],
@@ -1358,6 +1440,14 @@ def complete_trial_evidence(report: Any) -> bool:
                 _req(eb.get(sv) == ea.get(sv) == env.get(sv))
             prev = aft
             reqs += cnt["sent"] + cnt["warmup_sent"]
+        if (
+            "runtime_verification_scope" in r
+            and r["runtime_verification_scope"] is not None
+        ):
+            _req(
+                r["runtime_verification_scope"]
+                == trials[0]["runtime_before"].get("scope")
+            )
         if mixed:
             _req(r.get("outcomes") == trial_outcomes(r))
             all_b = all(t["benchmark"]["benchmark_success"] for t in trials)
@@ -1475,6 +1565,7 @@ def run_trials(client, **o):
         ev = _server_version(client, deadline)
         rsns = cmp_d["reasons"]
         if not rep["trials"] and prev_rt is None:
+            rep["runtime_verification_scope"] = rt.get("scope")
             env["server_version"] = ev["server_version"]
             vs = [i.get("backend_version_evidence", {}) for i in rt["instances"]]
             ok_v = vs and all(v.get("status") == "observed" for v in vs)
@@ -1566,7 +1657,13 @@ def run_trials(client, **o):
         if base_rep is not None:
             b_diff = compare_benchmark_reports(base_rep, rep, baseline_path=base_path)
             cmp_d["baseline_diff"] = b_diff
-            if b_diff["workload_matched"] is False:
+            if not b_diff["execution_complete"]:
+                if "baseline_comparison_incomplete" not in cmp_d["reasons"]:
+                    cmp_d["reasons"].append("baseline_comparison_incomplete")
+                warnings.append(
+                    _comparison_incomplete_warning(b_diff["execution_mismatches"])
+                )
+            if b_diff["workload_mismatches"]:
                 if "baseline_workload_mismatch" not in cmp_d["reasons"]:
                     cmp_d["reasons"].append("baseline_workload_mismatch")
                 warnings.append(

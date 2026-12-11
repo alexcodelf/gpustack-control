@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from time import monotonic, perf_counter
 from typing import Any, TypeVar
@@ -92,6 +92,33 @@ def _bad_timeout(
 
 def _head_dict(v: Any) -> D | None:
     return v[0] if isinstance(v, list) and v and isinstance(v[0], dict) else None
+
+
+def _is_usage_scalar(v: Any) -> B:
+    if v is None or isinstance(v, (bool, int, str)):
+        return True
+    return isinstance(v, float) and math.isfinite(v)
+
+
+def _sanitize_usage(u: Any) -> D | None:
+    """Keep only scalar usage fields and 1-level scalar subdicts (max depth 2)."""
+    if not isinstance(u, Mapping):
+        return None
+    out: D = {}
+    for k, v in u.items():
+        if not isinstance(k, str):
+            continue
+        if _is_usage_scalar(v):
+            out[k] = v
+        elif isinstance(v, Mapping):
+            sub = {
+                sk: sv
+                for sk, sv in v.items()
+                if isinstance(sk, str) and _is_usage_scalar(sv)
+            }
+            if sub:
+                out[k] = sub
+    return out
 
 
 def response_limits(max_response_bytes: int | None) -> tuple[int, int]:
@@ -211,7 +238,11 @@ def parse_response(
             raise _perr(m, st, "missing_choices", response_shape=sorted(p))
         ch = cs[0] if isinstance(cs[0], dict) else {}
         msg = ch["message"] if isinstance(ch.get("message"), dict) else {}
-        ct, fin, usage = msg.get("content"), ch.get("finish_reason"), p.get("usage")
+        ct, fin, usage = (
+            msg.get("content"),
+            ch.get("finish_reason"),
+            _sanitize_usage(p.get("usage")),
+        )
         rfs = ("reasoning", "reasoning_content")
         rsn_ok = any(isinstance(msg.get(f), str) and bool(msg[f].strip()) for f in rfs)
         bad_ct = _bad_str(ct)
@@ -259,7 +290,7 @@ def parse_response(
         raise _perr(m, st, rsn)
     out = {"http_status": st, "content": ct, "finish_reason": fin}
     ps = {"protocol": protocol, **extra}
-    return out | {"usage": p.get("usage"), "protocol_summary": ps}
+    return out | {"usage": _sanitize_usage(p.get("usage")), "protocol_summary": ps}
 
 
 def completion_tokens(usage: Any) -> int | None:
@@ -359,7 +390,7 @@ class StreamResponseParser:
         if isinstance(fr := ch.get("finish_reason"), str):
             self.finish_reason = fr
         if (u := payload.get("usage")) is not None:
-            self.usage = u
+            self.usage = _sanitize_usage(u)
 
     def finish(self) -> D:
         if self.pending and not self.done:
