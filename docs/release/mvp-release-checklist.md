@@ -21,8 +21,10 @@ python3 -m venv .venv-mvp
 .venv-mvp/bin/python -m pip install --constraint constraints/mvp.txt ./dist/gpustackctl-0.1.0-py3-none-any.whl
 .venv-mvp/bin/python -m pip check
 .venv-mvp/bin/gpustackctl --help
-GPUSTACK_RELEASE_EVIDENCE_FILE=/private/path/release.json GPUSTACK_LIVE_LOCAL_PATH_MODEL=/worker/model/path sh scripts/run_tuning_release_gate.sh --live
+GPUSTACK_LIVE_CLI_BIN=.venv-mvp/bin/gpustackctl GPUSTACK_RELEASE_EVIDENCE_FILE=/private/path/release.json GPUSTACK_LIVE_LOCAL_PATH_MODEL=/worker/model/path sh scripts/run_tuning_release_gate.sh --live
 ```
+
+Pass `GPUSTACK_LIVE_CLI_BIN=.venv-mvp/bin/gpustackctl` so `--live` exercises the installed wheel binary; source-tree checks (`pytest`, `ruff`, `compileall`, and `scripts/verify_skills.py`) use `.venv/bin` by default or `GPUSTACK_GATE_VENV_BIN` when overridden.
 
 ## Revalidation After Any Freeze
 

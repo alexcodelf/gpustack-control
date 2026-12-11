@@ -20,8 +20,8 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: uv lock --check
       - run: uv sync --locked --only-dev --no-install-project
-      - run: uv run --locked --only-dev ruff check src/ tests/ scripts/
-      - run: uv run --locked --only-dev ruff format --check src/ tests/ scripts/
+      - run: uv run --locked --only-dev ruff check src/ tests/ scripts/ skills/
+      - run: uv run --locked --only-dev ruff format --check src/ tests/ scripts/ skills/
 
   test:
     runs-on: ubuntu-latest
@@ -105,7 +105,7 @@ jobs:
           PYTHONPATH: src
         run: |
           set -euo pipefail
-          for py in 3.11 3.12; do
+          for py in 3.11 3.12 3.13; do
             export UV_PROJECT_ENVIRONMENT="${{ runner.temp }}/deadline-venv-${py}"
             uv sync --locked --group dev --python "$py"
             uv run --locked --group dev --no-sync --python "$py" pytest tests/unit/test_core_foundation.py tests/unit/test_clients_and_watch.py -m "" \

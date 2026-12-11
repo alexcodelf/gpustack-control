@@ -534,3 +534,31 @@ def test_probe_script_knobs_and_benchmark_sampling_doc_contracts():
     ):
         for flag in ("--temperature", "--top-p", "--seed", "--extra-body-json"):
             assert flag in doc, (doc_name, flag)
+
+    for doc_name, doc in (
+        ("cli-command-contract.md", cmd_c),
+        ("cli_help._NT_RAW", cli_help._NT_RAW),
+    ):
+        for key in sorted(benchmark._RESERVED_EXTRA_BODY_KEYS):
+            assert re.search(rf"(?<![\w-]){re.escape(key)}(?![\w-])", doc), (
+                doc_name,
+                key,
+            )
+    for doc_name, doc in (
+        ("cli-command-contract.md", cmd_c),
+        ("gpustack-cli-mvp-spec.md", spec),
+        ("tuning.md", tun_md),
+        ("model-ops-guide.md", guide_md),
+        ("cli_help._NT_RAW", cli_help._NT_RAW),
+    ):
+        for tok in (
+            "execution_complete",
+            "execution_mismatches",
+            "benchmark_comparison_incomplete",
+        ):
+            assert tok in doc, (doc_name, tok)
+
+    assert '--engram-config={"cpu_offload":true}' in clues
+    assert "--attention-config.indexer_kv_dtype=fp8" in clues
+    assert "--engram-config '{" not in clues
+    assert "--attention-config.indexer_kv_dtype fp8" not in clues
