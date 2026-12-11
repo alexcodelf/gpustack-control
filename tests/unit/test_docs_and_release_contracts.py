@@ -454,6 +454,7 @@ def test_probe_script_knobs_and_benchmark_sampling_doc_contracts():
     rep = verify_skills.verify_skill(skill_dir)
     assert rep["max_hop_depth"] == 1
     assert rep["entry_characters"] <= 6000
+    assert "scripts/probe_agent_route.py" in rep["files"]
 
     link_sources = (
         (skill_dir / "SKILL.md", "scripts/probe_agent_route.py"),
@@ -477,18 +478,21 @@ def test_probe_script_knobs_and_benchmark_sampling_doc_contracts():
         assert (doc_path.parent / expected_target).resolve() == probe_path
 
     clues = (skill_dir / "references/tuning-clues.md").read_text(encoding="utf-8")
-    for knob in (
-        "--language-model-only",
-        "--skip-mm-profiling",
-        "--engram-config",
-        "--ple-io",
-        "indexer_kv_dtype",
-        "index_share_for_mtp_iteration",
-        "--reasoning-parser",
-        "--tool-call-parser",
-        "preserve_thinking",
+    for provenance_tok in (
+        "2026-12",
+        "docs.vllm.ai",
+        "docs.sglang.io",
+        "backends catalog",
     ):
-        assert knob in clues, knob
+        assert provenance_tok in clues, provenance_tok
+    assert "GPUSTACK_MODEL_VRAM_CLAIM" in clues
+    assert "scheduler `env`" in clues
+    for line in clues.splitlines():
+        if "| KV cache OOM" in line:
+            assert "GPUSTACK_MODEL_VRAM_CLAIM" not in line
+
+    deploy_md = (skill_dir / "references/deployment.md").read_text(encoding="utf-8")
+    assert not re.search(r"deploy evaluate\b[^\n]*--cluster-id", deploy_md)
 
     skill_md = texts[skill_dir / "SKILL.md"]
     tun_md = texts[skill_dir / "references/tuning.md"]

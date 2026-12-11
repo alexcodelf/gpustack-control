@@ -60,11 +60,17 @@ Apply two hard safety rules across every tier:
 
 ## 3. Multi-Backend Symptom-to-Knob Reference
 
-Engine flags never transfer verbatim across engines. Map the measured bottleneck to the target backend and confirm exact flag names against `backends catalog` (`common_parameters`) or version-matched docs before running `deploy plan` and attributed `models benchmark --trials`.
+Engine flags never transfer verbatim across engines. Map the measured bottleneck to the target backend and confirm exact flag names against `gpustackctl backends catalog` (`common_parameters`) or version-matched docs before running `deploy plan` and attributed `models benchmark --trials`. Build-specific and experimental switches (such as `--engram-config`, `--ple-io`, `indexer_kv_dtype`, `index_share_for_mtp_iteration`, and `--moe-backend`) vary by engine build and must be verified against `gpustackctl backends catalog` or target build documentation before running `deploy plan`.
+
+| Provenance field | Verified scope / source |
+| --- | --- |
+| Verification date | `2026-12` |
+| Verified GPUStack scope | `v2.3.0` / `v2.3.1` |
+| Official upstream docs | vLLM (`https://docs.vllm.ai`), SGLang (`https://docs.sglang.io`), Ascend MindIE docs, and GPUStack docs (`https://docs.gpustack.ai`) |
 
 | Observed symptom | `vllm` | `sglang` | `ascend_mindie` | `custom` (`run_command`) |
 | --- | --- | --- | --- | --- |
-| KV cache OOM or tight memory headroom | `--gpu-memory-utilization`, `--max-model-len`, `--kv-cache-dtype`, `GPUSTACK_MODEL_VRAM_CLAIM` | `--mem-fraction-static`, `--context-length`, `--kv-cache-dtype` | `npuMemSize`, `maxSeqLen`, modelRunner memory limits in `version_configs` / `env` | Explicit launcher memory ratio and context length flags with `{{port}}` |
+| KV cache OOM or tight memory headroom | `--gpu-memory-utilization`, `--max-model-len`, `--kv-cache-dtype` | `--mem-fraction-static`, `--context-length`, `--kv-cache-dtype` | `npuMemSize`, `maxSeqLen`, modelRunner memory limits in `version_configs` / `env` | Explicit launcher memory ratio and context length flags with `{{port}}` |
 | Slow TTFT or long-prompt prefill stall | `--enable-chunked-prefill`, `--max-num-batched-tokens`, prefix caching (`--enable-prefix-caching`) | `--chunked-prefill-size`, RadixAttention prefix cache, `--schedule-conservativeness` | `maxPrefillBatchSize`, `maxPrefillTokens`, prefill scheduling settings | Chunked prefill or prompt-batch size flags supported by the custom binary |
 | High inter-token latency (TPOT) | `--compilation-config` / CUDAGraph capture sizes (`engine_facts.graph_capture`), quantization (`fp8`/`awq`) | `--cuda-graph-max-bs`, `--attention-backend`, FP8/MoE kernel flags | `MINDIE_ASYNC_SCHEDULING_ENABLE`, ACL/graph compilation switches | Engine graph-capture max batch size or kernel selection flags |
 | High concurrency saturation | `--max-num-seqs`, inspect route-target `max_running_requests` and `engine_facts.max_concurrency` | `--max-running-requests`, `--max-total-tokens`, inspect route-target `max_running_requests` | `maxBatchSize`, `maxIterTimes`, inspect route-target `max_running_requests` | Runner max-concurrency flag plus route-target `max_running_requests` check |
@@ -74,7 +80,9 @@ Engine flags never transfer verbatim across engines. Map the measured bottleneck
 | Long-context indexer KV or MTP overhead | `--attention-config.indexer_kv_dtype fp8`, `speculative_config` / `index_share_for_mtp_iteration` | Sparse-indexer / `--kv-cache-dtype` plus `--speculative-algorithm` (`EAGLE3`/`NEXTN`) | NPU KV quantization and MTP settings in MindIE `version_configs` | Indexer KV dtype and speculative index-sharing flags in `run_command` |
 | Tool calls, reasoning tags, or prefix cache drops | `--reasoning-parser`, `--tool-call-parser`, `--enable-auto-tool-choice` | `--reasoning-parser`, `--tool-call-parser` | Parser settings in MindIE config or `env` | Custom parser flags aligned with client `chat_template_kwargs` |
 
-Notes for modern MoE, multimodal, and agent-serving knobs:
+Notes for GPUStack scheduler `env` claims and modern MoE, multimodal, and agent-serving knobs:
+
+- **GPUStack Server scheduler `env` resource claims**: `GPUSTACK_MODEL_VRAM_CLAIM` and `GPUSTACK_MODEL_RAM_CLAIM` are GPUStack Server scheduler `env` overrides (not `vllm` CLI engine parameters). They pass through `deploy evaluate` as single-line `env` entries to adjust Server resource-claim accounting across supported backends.
 
 - **Vision memory headroom**: `--language-model-only` omits multimodal vision weights at load time when supported by the model and runner, and `--skip-mm-profiling` skips multimodal encoder memory profiling so text and code deployments keep that headroom for KV cache.
 - **Host RAM offload for embedding, PLE, and Engram tables**: `--engram-config '{"cpu_offload": true}'` on `vllm` and `--ple-io ram` on `custom` engines (such as Basalt, BitNet-style, or hybrid runners) move large embedding, PLE, or Engram tables into host RAM instead of GPU HBM. Check host memory capacity in `clusters topology` and `deploy evaluate` first, because offload trades VRAM for host memory bandwidth and PCIe transfers.
