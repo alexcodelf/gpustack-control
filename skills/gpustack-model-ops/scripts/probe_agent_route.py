@@ -87,17 +87,19 @@ class ProbeError(Exception):
 
 def render_error_payload(err: ProbeError) -> dict[str, Any]:
     """Build a structured JSON error envelope without echoing secrets."""
+    safe_message = _redact_inline_secrets(err.message)
+    safe_details = _redact_value({"reason": err.reason, **err.details})
     return {
         "ok": False,
         "error": err.reason or err.code,
         "code": err.code,
         "reason": err.reason,
-        "message": err.message,
+        "message": safe_message,
         "errors": [
             {
                 "code": err.code,
-                "message": err.message,
-                "details": {"reason": err.reason, **err.details},
+                "message": safe_message,
+                "details": safe_details,
             }
         ],
     }
@@ -498,7 +500,7 @@ def _infer_ranked_top_k(raw_plp: list[Any]) -> int | None:
             continue
         ranks: list[int] = []
         for val in entry.values():
-            if isinstance(val, dict):
+            if isinstance(val, dict) and _finite_float(val.get("logprob")) is not None:
                 rank = val.get("rank")
                 if type(rank) is int and rank >= 1:
                     ranks.append(rank)
@@ -512,6 +514,28 @@ def _infer_ranked_top_k(raw_plp: list[Any]) -> int | None:
     if not inferred:
         return None
     return max(1, min(inferred))
+
+
+def _truncate_top_logprobs(top_map: dict[str, float], top_k: int) -> dict[str, float]:
+    if len(top_map) <= top_k:
+        return dict(top_map)
+    ranked = sorted(top_map.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
+    return dict(ranked)
+
+
+def _infer_record_top_k(parsed: Any) -> int | None:
+    if not isinstance(parsed, dict) or "prompts" in parsed or "choices" not in parsed:
+        return None
+    choices = parsed.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    ch = choices[0]
+    raw_plp = ch.get("prompt_logprobs")
+    if raw_plp is None:
+        raw_plp = parsed.get("prompt_logprobs")
+    if not isinstance(raw_plp, list) or not raw_plp:
+        return None
+    return _infer_ranked_top_k(raw_plp)
 
 
 def _extract_prompt_logprob_positions(
@@ -563,14 +587,38 @@ def _extract_prompt_logprob_positions(
                     actual_tok = entry["token"]
                 if (tlp := _finite_float(entry.get("token_logprob"))) is not None:
                     actual_lp = tlp
+                if (
+                    actual_lp is None
+                    and actual_tok is not None
+                    and actual_tok in top_map
+                ):
+                    actual_lp = top_map[actual_tok]
+                if validated_k is not None:
+                    top_map = _truncate_top_logprobs(top_map, validated_k)
             else:
+                dec_counts: dict[str, int] = {}
+                for val in entry.values():
+                    if (
+                        isinstance(val, dict)
+                        and _finite_float(val.get("logprob")) is not None
+                    ):
+                        dec = val.get("decoded_token")
+                        if isinstance(dec, str) and dec:
+                            dec_counts[dec] = dec_counts.get(dec, 0) + 1
                 ranked_candidates: list[tuple[int, str, float]] = []
                 for tk, val in entry.items():
                     if isinstance(val, dict):
                         if (lp_v := _finite_float(val.get("logprob"))) is None:
                             continue
                         dec = val.get("decoded_token")
-                        tok_name = str(dec) if isinstance(dec, str) and dec else str(tk)
+                        if isinstance(dec, str) and dec:
+                            tok_name = (
+                                f"id:{tk}"
+                                if ("\ufffd" in dec or dec_counts.get(dec, 0) > 1)
+                                else dec
+                            )
+                        else:
+                            tok_name = str(tk)
                         rank = val.get("rank")
                         if type(rank) is int:
                             ranked_candidates.append((rank, tok_name, lp_v))
@@ -579,6 +627,14 @@ def _extract_prompt_logprob_positions(
                         top_map[tok_name] = lp_v
                     elif (lp_v := _finite_float(val)) is not None:
                         top_map[str(tk)] = lp_v
+                if not top_map and ranked_candidates:
+                    fallback = sorted(
+                        ranked_candidates, key=lambda item: (item[0], item[1])
+                    )
+                    if effective_k is not None:
+                        fallback = fallback[:effective_k]
+                    for _, fb_tok, fb_lp in fallback:
+                        top_map[fb_tok] = fb_lp
                 if (
                     actual_lp is None
                     and actual_tok is not None
@@ -602,6 +658,8 @@ def _extract_prompt_logprob_positions(
                     ):
                         actual_tok = extra_entries[0][1]
                         actual_lp = extra_entries[0][2]
+                if validated_k is not None:
+                    top_map = _truncate_top_logprobs(top_map, validated_k)
             if top_map:
                 positions.append(
                     {
@@ -639,6 +697,8 @@ def _extract_prompt_logprob_positions(
         tok_lp = _finite_float(token_lps[idx]) if idx < len(token_lps) else None
         if tok_lp is None and tok_s is not None and tok_s in top_map:
             tok_lp = top_map[tok_s]
+        if validated_k is not None:
+            top_map = _truncate_top_logprobs(top_map, validated_k)
         positions.append(
             {
                 "token": tok_s,
@@ -712,12 +772,21 @@ def _compute_position_kl_and_metrics(
     top1_ok = ref_top1 == cand_top1
 
     delta_nll: float | None = None
-    ref_tok_lp = _finite_float(ref_pos.get("token_logprob"))
-    cand_tok_lp = _finite_float(cand_pos.get("token_logprob"))
-    if ref_tok_lp is not None and cand_tok_lp is not None:
-        dnll = (-cand_tok_lp) - (-ref_tok_lp)
-        if math.isfinite(dnll):
-            delta_nll = dnll
+    ref_tok = ref_pos.get("token") if isinstance(ref_pos.get("token"), str) else None
+    cand_tok = cand_pos.get("token") if isinstance(cand_pos.get("token"), str) else None
+    if not (ref_tok is not None and cand_tok is not None and ref_tok != cand_tok):
+        ref_tok_lp = _finite_float(ref_pos.get("token_logprob"))
+        cand_tok_lp = _finite_float(cand_pos.get("token_logprob"))
+        actual_tok = ref_tok if ref_tok is not None else cand_tok
+        if actual_tok is not None:
+            if ref_tok_lp is None:
+                ref_tok_lp = ref_lp.get(actual_tok)
+            if cand_tok_lp is None:
+                cand_tok_lp = cand_lp.get(actual_tok)
+        if ref_tok_lp is not None and cand_tok_lp is not None:
+            dnll = (-cand_tok_lp) - (-ref_tok_lp)
+            if math.isfinite(dnll):
+                delta_nll = dnll
 
     return kl, top1_ok, delta_nll
 
@@ -789,7 +858,16 @@ def _normalize_logprobs_record(
                     reason="invalid_logprobs_ref",
                     details=det,
                 )
-        normalized_prompts.append(item)
+        if validated_k is not None:
+            new_positions: list[dict[str, Any]] = []
+            for pos in pos_list:
+                cleaned = _clean_top_logprobs(pos.get("top_logprobs"))
+                new_pos = dict(pos)
+                new_pos["top_logprobs"] = _truncate_top_logprobs(cleaned, validated_k)
+                new_positions.append(new_pos)
+            normalized_prompts.append({**item, "positions": new_positions})
+        else:
+            normalized_prompts.append(item)
     return {
         "version": parsed.get("version", 1),
         "mode": parsed.get("mode", "offline"),
@@ -797,19 +875,24 @@ def _normalize_logprobs_record(
     }
 
 
-def load_logprobs_file(
-    path_str: str, *, label: str, top_k: int | None = None
-) -> dict[str, Any]:
-    """Load and normalize a saved offline logprobs JSON record."""
+def _load_raw_logprobs_json(path_str: str, *, label: str) -> Any:
+    """Read and strictly parse an offline logprobs JSON file without normalizing."""
     raw = read_bounded_regular_file(path_str, max_bytes=MAX_REF_BYTES, label=label)
     try:
-        parsed = strict_json_loads(raw.decode("utf-8"))
+        return strict_json_loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise ProbeError(
             f"Invalid JSON in {label}: {path_str}",
             reason="invalid_logprobs_ref",
             details={"path": path_str, "error": type(exc).__name__},
         ) from None
+
+
+def load_logprobs_file(
+    path_str: str, *, label: str, top_k: int | None = None
+) -> dict[str, Any]:
+    """Load and normalize a saved offline logprobs JSON record."""
+    parsed = _load_raw_logprobs_json(path_str, label=label)
     return _normalize_logprobs_record(
         parsed, label=label, path_str=path_str, top_k=top_k
     )
@@ -821,12 +904,25 @@ def compare_logprob_records(
     *,
     prompts: list[str] | None = None,
     top_k: int | None = None,
+    _ref_path: str | None = None,
+    _cand_path: str | None = None,
 ) -> dict[str, Any]:
     """Compute offline KL divergence, Top-1 agreement, and delta_nll without threshold gates."""
     validated_k = _validate_top_k(top_k)
-    ref_norm = _normalize_logprobs_record(ref_record, label="--ref", top_k=validated_k)
+    if validated_k is not None:
+        effective_k: int | None = validated_k
+    else:
+        inferred = [
+            k
+            for k in (_infer_record_top_k(ref_record), _infer_record_top_k(cand_record))
+            if k is not None
+        ]
+        effective_k = min(inferred) if inferred else None
+    ref_norm = _normalize_logprobs_record(
+        ref_record, label="--ref", path_str=_ref_path, top_k=effective_k
+    )
     cand_norm = _normalize_logprobs_record(
-        cand_record, label="--candidate", top_k=validated_k
+        cand_record, label="--candidate", path_str=_cand_path, top_k=effective_k
     )
 
     ref_prompts = [item["prompt"] for item in ref_norm["prompts"]]
@@ -974,7 +1070,7 @@ def generate_vision_image(
     norm_color = str(color).strip().lower()
     if norm_color not in _COLOR_RGB:
         raise ProbeError(
-            f"Unsupported color '{color}'. Choose from: {', '.join(sorted(_COLOR_RGB))}.",
+            "Unsupported --color value. Choose from: black, blue, green, red, white.",
             reason="invalid_color",
             details={"valid_colors": sorted(_COLOR_RGB)},
         )
@@ -1183,8 +1279,13 @@ _UNRECOGNIZED_ARGS_RE = re.compile(r"(unrecognized arguments:\s*)(.+)$", re.DOTA
 _INLINE_FLAG_VAL_RE = re.compile(r"(--?[A-Za-z0-9][A-Za-z0-9_-]*)=[^\s]+")
 _AUTH_TOKEN_RE = re.compile(r"(?i)\b(Bearer|Basic|Token)\s+\S+")
 _SECRET_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:sk-|pk-|rk-|gsk[-_]|hf_|ghp_)[A-Za-z0-9._-]+"
+    r"(?<![A-Za-z0-9])(?:"
+    r"(?i:sk-|pk-|rk-|gsk[-_]|hf_|ghp[-_]|gho[-_]|ghu_|ghs_|ghr_|"
+    r"github_pat_|glpat-|xox[abprs]-|akia|asia|gpustack_)[A-Za-z0-9._-]+"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"
+    r")"
 )
+_CLEAN_FLAG_RE = re.compile(r"^--?[a-z][a-z0-9-]*$")
 
 
 def _redact_inline_secrets(text: str) -> str:
@@ -1193,16 +1294,28 @@ def _redact_inline_secrets(text: str) -> str:
     return _SECRET_PREFIX_RE.sub("[REDACTED]", text)
 
 
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_inline_secrets(value)
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item) for item in value]
+    return value
+
+
 def _sanitize_unrecognized_args(match: re.Match[str]) -> str:
     prefix, tail = match.group(1), match.group(2)
     redacted_tokens: list[str] = []
     for tok in tail.split():
-        if tok.startswith("-"):
-            if "=" in tok:
-                flag, _ = tok.split("=", 1)
-                redacted_tokens.append(f"{_redact_inline_secrets(flag)}=[REDACTED]")
+        if "=" in tok:
+            flag, _ = tok.split("=", 1)
+            if _CLEAN_FLAG_RE.fullmatch(flag) and not _SECRET_PREFIX_RE.search(flag):
+                redacted_tokens.append(f"{flag}=[REDACTED]")
             else:
-                redacted_tokens.append(_redact_inline_secrets(tok))
+                redacted_tokens.append("[REDACTED]")
+        elif _CLEAN_FLAG_RE.fullmatch(tok) and not _SECRET_PREFIX_RE.search(tok):
+            redacted_tokens.append(tok)
         else:
             redacted_tokens.append("[REDACTED]")
     return prefix + " ".join(redacted_tokens)
@@ -1458,17 +1571,20 @@ def main(argv: list[str] | None = None) -> int:
                 if args.top_k is not None
                 else None
             )
-            ref_doc = load_logprobs_file(args.ref, label="--ref", top_k=top_k)
-            cand_doc = load_logprobs_file(
-                args.candidate, label="--candidate", top_k=top_k
-            )
+            ref_raw = _load_raw_logprobs_json(args.ref, label="--ref")
+            cand_raw = _load_raw_logprobs_json(args.candidate, label="--candidate")
             kl_prompts = (
                 load_kl_prompts(args.prompts_file)
                 if args.prompts_file is not None
                 else None
             )
             res = compare_logprob_records(
-                ref_doc, cand_doc, prompts=kl_prompts, top_k=top_k
+                ref_raw,
+                cand_raw,
+                prompts=kl_prompts,
+                top_k=top_k,
+                _ref_path=args.ref,
+                _cand_path=args.candidate,
             )
             rc = EXIT_OK if res["status"] == "compared" else EXIT_FAILED
         elif args.command == "evaluate-vision":
