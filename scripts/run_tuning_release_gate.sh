@@ -8,7 +8,14 @@ for p in "$evidence_file" "$GPUSTACK_ACCEPTANCE_EVIDENCE_FILE" "${GPUSTACK_ACCEP
 tmp_dir=$(mktemp -d); trap 'rm -rf "$tmp_dir"' EXIT; export PYTHONDONTWRITEBYTECODE=1; mkdir -p "$(dirname -- "$evidence_file")"
 export GPUSTACK_ACCEPTANCE_RUN_ID=$(.venv/bin/python -c 'from uuid import uuid4; print(uuid4().hex)') GPUSTACK_ACCEPTANCE_BUILD=$(.venv/bin/python -c 'import json; from tests.live.test_live_smoke import current_build; print(json.dumps(current_build()))')
 run_chk() { out="$tmp_dir/$1.txt"; shift; if "$@" >"$out" 2>&1; then printf passed; else printf failed; fi; }
-local_tests=$(run_chk pytest .venv/bin/python -c 'import os,subprocess; raise SystemExit(subprocess.call([".venv/bin/pytest","tests/unit","-q","-m",""],env={k:v for k,v in os.environ.items() if not k.startswith(("GPUSTACK_","RUN_GPUSTACK_"))}))'); ruff_status=$(run_chk ruff .venv/bin/ruff check src tests scripts); ruff_format_status=$(run_chk ruff-format .venv/bin/ruff format --check src tests scripts); compile_status=$(run_chk compile .venv/bin/python -m compileall -q src); shell_status=$(run_chk shell sh -n scripts/run_live_smoke.sh scripts/run_tuning_release_gate.sh); diff_status=$(run_chk diff git -c core.fsmonitor=false diff HEAD --check); skills_status=skipped; : >"$tmp_dir/skills.txt"
+local_tests=$(run_chk pytest .venv/bin/python -c 'import os,subprocess; raise SystemExit(subprocess.call([".venv/bin/pytest","tests/unit","-q","-m",""],env={k:v for k,v in os.environ.items() if not k.startswith(("GPUSTACK_","RUN_GPUSTACK_"))}))')
+ruff_status=$(run_chk ruff .venv/bin/ruff check src tests scripts)
+ruff_format_status=$(run_chk ruff-format .venv/bin/ruff format --check src tests scripts)
+compile_status=$(run_chk compile .venv/bin/python -m compileall -q src)
+shell_status=$(run_chk shell sh -c 'for f in scripts/run_live_smoke.sh scripts/run_tuning_release_gate.sh; do sh -n "$f" || exit 1; done')
+diff_status=$(run_chk diff git -c core.fsmonitor=false diff HEAD --check)
+skills_status=skipped
+: >"$tmp_dir/skills.txt"
 if [ -f scripts/verify_skills.py ] && [ -d skills/gpustack-model-ops ]; then skills_status=$(run_chk skills .venv/bin/python scripts/verify_skills.py); fi
 live_status=unverified; [ "$live_requested" = true ] && [ "$local_tests:$ruff_status:$ruff_format_status:$compile_status:$shell_status:$diff_status" = "passed:passed:passed:passed:passed:passed" ] && [ "$skills_status" != failed ] && [ -n "${GPUSTACK_URL:-}" ] && [ -n "${GPUSTACK_API_KEY:-}" ] && live_status=$(run_chk live sh scripts/run_live_smoke.sh --strict --local-path-apply) || printf '%s\n' 'Live gate skipped: --live, passing local checks, GPUSTACK_URL, and GPUSTACK_API_KEY are required.' >"$tmp_dir/live.txt"
 EVIDENCE_FILE="$evidence_file" LOCAL_TESTS="$local_tests" RUFF_STATUS="$ruff_status" RUFF_FORMAT_STATUS="$ruff_format_status" COMPILE_STATUS="$compile_status" SHELL_STATUS="$shell_status" DIFF_STATUS="$diff_status" SKILLS_STATUS="$skills_status" LIVE_STATUS="$live_status" LIVE_REQUESTED="$live_requested" TMP_DIR="$tmp_dir" .venv/bin/python - <<'PY'

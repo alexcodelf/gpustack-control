@@ -80,6 +80,9 @@ jobs:
           tests/unit/test_deploy_workflows.py
           tests/unit/test_runtime_rollout.py
           tests/unit/test_inference_smoke_and_benchmark.py
+          tests/unit/test_write_outcome.py
+          tests/unit/test_skill_agent_probe.py
+          tests/unit/test_e2e_http_and_openapi.py
           -v --junitxml=${{ runner.temp }}/gpustack-pure-3.13.xml
       - uses: actions/upload-artifact@v6
         if: always()
@@ -164,6 +167,8 @@ jobs:
           tests/unit/test_deploy_workflows.py
           tests/unit/test_runtime_rollout.py
           tests/unit/test_inference_smoke_and_benchmark.py
+          tests/unit/test_write_outcome.py
+          tests/unit/test_skill_agent_probe.py
           tests/unit/test_e2e_http_and_openapi.py
           -v --junitxml=${{ runner.temp }}/gpustack-candidate/installed-cli.xml
       - uses: actions/upload-artifact@v6

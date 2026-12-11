@@ -415,25 +415,86 @@ def test_watch_stream_sse_snapshots_and_limits() -> None:
         assert e_w.value.code == code
 
 
+def test_watch_stream_runtime_timeout_and_incomplete_line_limit() -> None:
+    svc = FakeGPUStackService()
+
+    class _ChunkStream(httpx.SyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        def __iter__(self):
+            yield from self._chunks
+
+    def _run_watch(stream_chunks: list[bytes], **kw):
+        buf = StringIO()
+        svc.status_overrides[("GET", "/v2/models")] = httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=_ChunkStream(stream_chunks),
+        )
+        res = watch_stream.watch_collection(
+            svc.client,
+            "models",
+            resource_name="models",
+            events=EventStream(buf, jsonl=True),
+            scrub_item=lambda x: x,
+            **kw,
+        )
+        return res, buf.getvalue()
+
+    # Exit via watch_timeout before processing an arriving chunk (line 142).
+    ticks_pre = iter([0.0, 10.0])
+    with patch.object(watch_stream, "monotonic", side_effect=lambda: next(ticks_pre)):
+        res_pre, out_pre = _run_watch(
+            [b'data: {"type": "added", "data": {"id": 10, "name": "demo"}}\n'],
+            watch_timeout=5.0,
+            max_events=5,
+        )
+    assert res_pre["reason"] == "watch_timeout" and res_pre["event_count"] == 0
+    assert '"reason": "watch_timeout"' in out_pre
+
+    # Exit via watch_timeout between events inside a single chunk (line 152).
+    two_events = (
+        b'data: {"type": "added", "data": {"id": 10, "name": "demo"}}\n'
+        b'data: {"type": "added", "data": {"id": 11, "name": "demo2"}}\n'
+    )
+    ticks_mid = iter([0.0, 1.0, 6.0])
+    with patch.object(watch_stream, "monotonic", side_effect=lambda: next(ticks_mid)):
+        res_mid, out_mid = _run_watch([two_events], watch_timeout=5.0, max_events=5)
+    assert res_mid["reason"] == "watch_timeout" and res_mid["event_count"] == 1
+    assert '"reason": "watch_timeout"' in out_mid
+
+    # Incomplete-line buffer without a newline exceeds max_line_bytes (lines 153-154).
+    with _BAD(errors.APIError) as exc_line:
+        _run_watch([b"x" * 20, b"x" * 20], max_line_bytes=32, max_stream_bytes=200)
+    assert exc_line.value.code == "watch_line_too_large"
+    assert exc_line.value.details["max_line_bytes"] == 32
+    assert exc_line.value.details["line_bytes"] == 40
+
+
 @pytest.mark.slow
 def test_slow_aclose_delete_timeout_and_watch_read_timeout() -> None:
     svc = FakeGPUStackService()
+    aclose_called = False
 
     class _SlowAsync(httpx.AsyncClient):
         async def aclose(self) -> None:
-            await asyncio.sleep(0.15)
+            nonlocal aclose_called
+            aclose_called = True
+            raise TimeoutError("aclose timed out")
 
     svc.client.inference_client_factory = lambda: _SlowAsync(
         base_url=svc.base_url, transport=httpx.MockTransport(svc.handler)
     )
-    svc.adapter.delete_runtime_instance_once(20, timeout_seconds=0.05)
+    svc.adapter.delete_runtime_instance_once(20, timeout_seconds=1.0)
+    assert aclose_called is True and 20 not in svc.instances
 
     svc.instances[21] = {**(svc.instances.get(20) or {}), "id": 21}
     svc.status_overrides[("DELETE", "/v2/model-instances/21")] = httpx.ReadTimeout(
         "lost"
     )
     with _BAD(errors.APIError) as exc:
-        svc.adapter.delete_runtime_instance_once(21, timeout_seconds=0.1)
+        svc.adapter.delete_runtime_instance_once(21, timeout_seconds=1.0)
     assert exc.value.code == "remote_unavailable"
 
     svc.status_overrides[("GET", "/v2/models")] = httpx.ReadTimeout("slow")

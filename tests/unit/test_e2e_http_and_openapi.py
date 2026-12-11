@@ -268,13 +268,14 @@ def test_scripts_self_test_and_shell_contracts() -> None:
     assert {"ADV_UNTRUSTED_LOGS", "D1", "D2", "D3"} <= set(ev["pass_cases"])
     live_sh = _ROOT / "scripts" / "run_live_smoke.sh"
     gate_sh = _ROOT / "scripts" / "run_tuning_release_gate.sh"
-    sh_chk = subprocess.run(
-        ["sh", "-n", str(live_sh), str(gate_sh)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert sh_chk.returncode == 0, sh_chk.stderr
+    for script_path in (live_sh, gate_sh):
+        sh_chk = subprocess.run(
+            ["sh", "-n", str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sh_chk.returncode == 0, (script_path, sh_chk.stderr)
     refs = set(re.findall(r"\$P\.(test_[a-z0-9_]+)", live_sh.read_text()))
     assert len(refs) == 14
     assert all(callable(getattr(live_smoke.LiveCLISmokeTests, n, None)) for n in refs)

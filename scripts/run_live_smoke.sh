@@ -1,7 +1,13 @@
 #!/usr/bin/env sh
 set -eu
 P="tests.live.test_live_smoke.LiveCLISmokeTests"
-usage() { printf '%s\n' 'Usage: sh scripts/run_live_smoke.sh [--strict] [--readonly|--assess|--apply|--capability-check|--catalog-capability|--readiness-check|--scoped-key|--isolated-writes|--hf-apply|--modelscope-apply|--local-path-apply|--server-recheck-apply] [-- <unittest args...>]' 'Env: GPUSTACK_URL, GPUSTACK_API_KEY (required); .env auto-loaded; RUN_GPUSTACK_LIVE=1 default.' 'Notes: default/--readonly runs read-only observations; --assess permits Server evaluation; --capability-check runs non-deployment environment gates including cluster-scoped Catalog filtering; --scoped-key tests scope=["inference"].'; }
+usage() {
+  printf '%s\n' \
+    'Usage: sh scripts/run_live_smoke.sh [--strict] [--readonly|--assess|--apply|--capability-check|--catalog-capability|--readiness-check|--scoped-key|--isolated-writes|--hf-apply|--modelscope-apply|--local-path-apply|--server-recheck-apply] [-- <unittest args...>]' \
+    'Required env: GPUSTACK_URL, GPUSTACK_API_KEY (.env auto-loaded; RUN_GPUSTACK_LIVE=1 default).' \
+    'Optional env: GPUSTACK_ORGANIZATION_ID, GPUSTACK_LIVE_PYTHON, GPUSTACK_LIVE_CLI_BIN, GPUSTACK_LIVE_ROUTE, GPUSTACK_LIVE_CLUSTER, GPUSTACK_LIVE_BACKEND, GPUSTACK_LIVE_HF_MODEL, GPUSTACK_LIVE_HF_BACKEND, GPUSTACK_LIVE_MODELSCOPE_MODEL, GPUSTACK_LIVE_MODELSCOPE_BACKEND, GPUSTACK_LIVE_LOCAL_PATH_MODEL, GPUSTACK_LIVE_LOCAL_PATH_BACKEND, GPUSTACK_LIVE_RUN_DEPLOY_APPLY, GPUSTACK_LIVE_RUN_SCOPED_KEY, GPUSTACK_LIVE_RUN_ROUTE_KEY, GPUSTACK_LIVE_STRICT, GPUSTACK_LIVE_WAIT_TIMEOUT, GPUSTACK_LIVE_WAIT_INTERVAL, GPUSTACK_LIVE_CONTROL_EVIDENCE_FILE.' \
+    'Notes: default/--readonly runs read-only observations; --assess permits Server evaluation; --capability-check runs non-deployment environment gates including cluster-scoped Catalog filtering; --scoped-key tests scope=["inference"].'
+}
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 load_dotenv() { [ -f "${1:-.env}" ] || return 0; while IFS= read -r l || [ -n "$l" ]; do case "$l" in ""|\#*) continue ;; export\ *) l="${l#export }" ;; esac; name="${l%%=*}"; case "$name" in ""|*[!A-Za-z0-9_]*) continue ;; esac; eval "existing=\${$name+x}"; if [ -n "$existing" ]; then continue; fi; set -a; eval "$l"; set +a; done < "${1:-.env}"; }
 default_live_python() { if [ -x ".venv/bin/python" ]; then printf '%s' ".venv/bin/python"; else printf '%s' "python3"; fi; }
