@@ -1684,7 +1684,7 @@ def test_stream_empty_deltas_and_clock_regression(
 
 def test_deeply_nested_usage_sanitized_in_smoke_cli_stream_and_non_stream() -> None:
     s = _svc()
-    deep_json = '{"a":' * 1500 + "1" + "}" * 1500
+    deep_json = '{"a":' * 600 + "1" + "}" * 600
     usage_json = (
         '{"prompt_tokens":4,"completion_tokens":2,'
         '"completion_tokens_details":{"reasoning_tokens":1},'
@@ -1728,6 +1728,12 @@ def test_deeply_nested_usage_sanitized_in_smoke_cli_stream_and_non_stream() -> N
         assert json.loads(stdout) == payload
         assert payload["data"]["usage"] == expected_usage
     assert ie._sanitize_usage(["not", "a", "mapping"]) is None
+    deep_mapping: dict[str, object] = {"leaf": 1}
+    for _ in range(2500):
+        deep_mapping = {"a": deep_mapping}
+    assert (
+        ie._sanitize_usage({**expected_usage, "deep": deep_mapping}) == expected_usage
+    )
 
 
 def test_benchmark_missing_prompt_usage_and_timing_bounds() -> None:
