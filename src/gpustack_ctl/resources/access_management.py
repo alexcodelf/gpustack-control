@@ -154,7 +154,7 @@ def require_api_key_write_scope(adapter: Any, key_id: int) -> None:
     """Refuse an API key write when its owner disagrees with requested organization."""
     if (req := adapter.requested_organization_id()) is None:
         return
-    key = next((i for i in _all_keys(adapter) if _in(i, "id") == key_id), None)
+    key = next((i for i in _all_keys(adapter) if WW.same_id(i, key_id)), None)
     if key is None:
         d = {"reason": "api_key_not_found", "id": key_id}
         d |= {"request_outcome": "not_sent", "requested_organization_id": req}

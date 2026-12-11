@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
@@ -118,10 +119,22 @@ def get_target(client: Any, target_id: int) -> dict[str, Any]:
     """Retrieve one model route target by positive ID."""
     _pos(target_id, _E["tid"])
     for item in list_targets(client)["items"]:
-        if WW.in_(item, "id") == target_id:
+        if WW.same_id(item, target_id):
             return item
     _req(False, _E["nf"], target_id=target_id)
     raise AssertionError("unreachable")
+
+
+def _owner_matches(p_own: Any, t_own: Any, *, allow_platform_target: bool) -> bool:
+    if p_own is None:
+        return t_own is None
+    p_id = WW.pos_id(p_own)
+    if p_id is None:
+        return False
+    if t_own is None:
+        return allow_platform_target
+    t_id = WW.pos_id(t_own)
+    return t_id is not None and t_id == p_id
 
 
 def target_relationship(adapter: Any, parent: Any, target: Any) -> None:
@@ -134,7 +147,7 @@ def target_relationship(adapter: Any, parent: Any, target: Any) -> None:
             d = {"reason": "target_identity_mismatch", "model_id": mid}
             _vr(False, "t_id", True, d=d)
         m_own = WW.gf(mod, "owner_principal_id")
-        if p_own is not None and (type(m_own) is not type(p_own) or m_own != p_own):
+        if not _owner_matches(p_own, m_own, allow_platform_target=False):
             _vr(False, "m_own", True, d={"route_id": rid, "model_id": mid})
     if pid is not None:
         prov = adapter.get_item_json("model_providers", pid, resource_name=_E["mp"])
@@ -142,7 +155,7 @@ def target_relationship(adapter: Any, parent: Any, target: Any) -> None:
             d = {"reason": "target_identity_mismatch", "provider_id": pid}
             _vr(False, "t_id", True, d=d)
         p_m_own = WW.gf(prov, "owner_principal_id")
-        if p_own is not None and (type(p_m_own) is not type(p_own) or p_m_own != p_own):
+        if not _owner_matches(p_own, p_m_own, allow_platform_target=True):
             _vr(False, "p_own", True, d={"route_id": rid, "provider_id": pid})
         cfg = WW.gf(prov, "config")
         if (
@@ -150,22 +163,29 @@ def target_relationship(adapter: Any, parent: Any, target: Any) -> None:
             and str(cfg.get("type") or "") == "gpustack-lb-typesafe"
         ):
             lid = WW.gf(prov, "name") or pid
-            d = {"reason": "decision_provider_not_targetable", "provider_id": pid}
+            d = {
+                "reason": "provider_decision_service_unsupported",
+                "provider_id": pid,
+            }
             _req(False, _E["ds"].format(lid=lid), True, d=d)
-        if (ov := target.get("overridden_model_name")) is not None:
-            raw_models = WW.gf(prov, "models")
-            exposed = (
-                {WW.gf(m, "name") for m in raw_models if m is not None}
-                if isinstance(raw_models, (list, tuple))
-                else set()
-            )
-            if ov not in exposed:
-                d = {
-                    "reason": "provider_model_not_exposed",
-                    "provider_id": pid,
-                    "overridden_model_name": ov,
-                }
-                _vr(False, "p_mod", True, d=d)
+        raw_models = WW.gf(prov, "models")
+        exposed = (
+            {
+                n
+                for m in raw_models
+                if isinstance(m, Mapping) and isinstance(n := m.get("name"), str) and n
+            }
+            if isinstance(raw_models, (list, tuple))
+            else set()
+        )
+        ov = target.get("overridden_model_name")
+        if not isinstance(ov, str) or not ov.strip() or ov not in exposed:
+            d = {
+                "reason": "provider_model_not_exposed",
+                "provider_id": pid,
+                "overridden_model_name": ov,
+            }
+            _vr(False, "p_mod", True, d=d)
 
 
 def _rtgt(adp, tid):
@@ -270,7 +290,9 @@ def delete_target(client: Any, target_id: int, yes: bool = False, **kw_o: Any) -
 
     def _obs():
         rows = list_targets(adp)["items"]
-        return {"deleted": all(i.get("id") != target_id for i in rows)}
+        if any(WW.pos_id(WW.gf(i, "id")) is None for i in rows):
+            raise E.DependencyError(_E["miss"])
+        return {"deleted": all(not WW.same_id(i, target_id) for i in rows)}
 
     return WW.run_delete(**kw, observe=_obs)
 

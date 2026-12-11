@@ -354,12 +354,12 @@ def verify_org_scope(adp, owner, iid, id_key, mis_key, miss_msg, mis_msg) -> Non
 
 
 def require_route_write_scope(adapter: Any, route: Any, *, route_id: int) -> None:
-    """Refuse a write when the route owner does not match the requested org."""
-    if adapter.requested_organization_id() is None:
-        return
+    """Refuse a write when the route identity or owner does not match."""
     if not same_id(route, route_id):
         d = {"reason": "route_identity_mismatch", "requested_route_id": route_id}
         req(False, _E["rid"], True, d=d, observed_route_id=gf(route, "id"))
+    if adapter.requested_organization_id() is None:
+        return
     own, mk = gf(route, "owner_principal_id"), "observed_route_owner_principal_id"
     verify_org_scope(adapter, own, route_id, "route_id", mk, _E["r1"], _E["r2"])
 

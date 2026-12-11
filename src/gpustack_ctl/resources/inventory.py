@@ -637,8 +637,8 @@ def get_instance(
             _ar("in_no", path=path)
     else:
         raw = adp.get_item_json("model_instances", iid, resource_name="model instance")
-    if (obs_id := _in(raw, "id")) != iid:
-        di = {"instance_id": iid, "observed_id": obs_id}
+    if not WW.same_id(raw, iid):
+        di = {"instance_id": iid, "observed_id": _gf(raw, "id")}
         _ar("in_id", "instance_identity_unverified", di)
     res = {"instance": _wr(raw), "check_configuration": bool(check_configuration)}
     res["configuration_fresh"] = True if check_configuration else None
@@ -668,7 +668,7 @@ def get_key(client: Any, key_id: int) -> dict[str, Any]:
     _vr(key_id > 0, "ak_pos")
     res = _list_col(client, "api_keys", "api keys", _scrub_api_key, {"user_id": "*"})
     for item in res["items"]:
-        if _in(item, "id") == key_id:
+        if WW.same_id(item, key_id):
             return item
     raise _req(False, _E["ak_nf"], id=key_id)
 
@@ -739,7 +739,7 @@ def update_key(client: Any, key_id: int, payload: dict, yes: bool, **opts: Any) 
     def _matches(obs):
         ok_o = req_org is None or WW.org_matches(req_org, obs.get("owner_principal_id"))
         same = all(_km(obs, f, v) for f, v in payload.items())
-        return ok_o and obs.get("id") == key_id and same
+        return ok_o and WW.same_id(obs, key_id) and same
 
     def _w():
         pa = ("api_keys", key_id, payload)

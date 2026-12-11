@@ -584,12 +584,15 @@ def test_routes_and_targets_validation_and_conflicts():
         == "no_changes"
     )
     _st = st.providers
-    _st[1]["owner_principal_id"] = "1"
+    st.routes[7]["owner_principal_id"] = 1
+    _st[1]["owner_principal_id"] = 1
     _st[1]["models"] = [{"name": "ov"}]
     _st[2] = fakes.make_provider(
         id=2, name="dec", config={"type": "gpustack-lb-typesafe"}
     )
-    _err(RTM.target_relationship, st.adapter, {"id": 7}, {"provider_id": 2})
+    ds_err = _err(RTM.target_relationship, st.adapter, {"id": 7}, {"provider_id": 2})
+    assert ds_err.details["reason"] == "provider_decision_service_unsupported"
+    assert ds_err.details["request_outcome"] == "not_sent"
     t_ov = {"provider_id": 1, "overridden_model_name": "ov"}
     dt = RTM.update_target(st.client, 8, t_ov, yes=False, dry_run=True)
     assert dt["dry_run"] is True
@@ -998,3 +1001,228 @@ def test_route_target_relationship_prewrite_checks() -> None:
         )
         assert err_p.details["request_outcome"] == "not_sent"
         assert not any(r.method == "PUT" for r in so.calls)
+
+
+def test_target_relationship_owner_matrix_and_provider_requirements() -> None:
+    # 1. Decision service provider rejected with canonical reason
+    sd = _SVC()
+    sd.routes[7]["owner_principal_id"] = 1
+    sd.providers[2] = fakes.make_provider(
+        id=2,
+        name="dec",
+        owner_principal_id=None,
+        config={"type": "gpustack-lb-typesafe"},
+        models=[{"name": "m1"}],
+    )
+    err_ds = _err(
+        RM.update_route,
+        sd.client,
+        route_id=7,
+        targets=[{"provider_id": 2, "overridden_model_name": "m1", "weight": 100}],
+        yes=True,
+    )
+    assert err_ds.details["reason"] == "provider_decision_service_unsupported"
+    assert err_ds.details["provider_id"] == 2
+    assert err_ds.details["request_outcome"] == "not_sent"
+    assert not any(r.method == "PUT" for r in sd.calls)
+
+    # 2. Provider target ALWAYS requires non-empty overridden_model_name in exposed models
+    sp = _SVC()
+    sp.providers[1]["owner_principal_id"] = None
+    sp.providers[1]["models"] = [{"name": "gpt-4o"}, "bad-entry", {"name": 123}]
+    for bad_ov in (None, "", "   ", "other"):
+        err_ov = _err(
+            RTM.target_relationship,
+            sp.adapter,
+            {"id": 7, "owner_principal_id": 1},
+            {"provider_id": 1, "overridden_model_name": bad_ov},
+        )
+        assert err_ov.details["reason"] == "provider_model_not_exposed"
+        assert err_ov.details["request_outcome"] == "not_sent"
+    # Missing key altogether is also rejected
+    err_missing = _err(
+        RTM.target_relationship,
+        sp.adapter,
+        {"id": 7, "owner_principal_id": 1},
+        {"provider_id": 1},
+    )
+    assert err_missing.details["reason"] == "provider_model_not_exposed"
+    assert err_missing.details["request_outcome"] == "not_sent"
+
+    # 3. Org-scoped route can bind platform-wide shared ModelProvider (owner None),
+    #    but NOT a platform-wide Model (owner None).
+    RTM.target_relationship(
+        sp.adapter,
+        {"id": 7, "owner_principal_id": 1},
+        {"provider_id": 1, "overridden_model_name": "gpt-4o"},
+    )
+    sp.models[10]["owner_principal_id"] = None
+    err_org_plat_m = _err(
+        RTM.target_relationship,
+        sp.adapter,
+        {"id": 7, "owner_principal_id": 1},
+        {"model_id": 10},
+    )
+    assert err_org_plat_m.details["request_outcome"] == "not_sent"
+
+    # 4. Platform route (owner None) allows platform targets, rejects tenant-private targets
+    RTM.target_relationship(
+        sp.adapter, {"id": 7, "owner_principal_id": None}, {"model_id": 10}
+    )
+    RTM.target_relationship(
+        sp.adapter,
+        {"id": 7, "owner_principal_id": None},
+        {"provider_id": 1, "overridden_model_name": "gpt-4o"},
+    )
+    sp.models[10]["owner_principal_id"] = 1
+    err_pm = _err(
+        RTM.target_relationship,
+        sp.adapter,
+        {"id": 7, "owner_principal_id": None},
+        {"model_id": 10},
+    )
+    assert err_pm.details["request_outcome"] == "not_sent"
+    sp.providers[1]["owner_principal_id"] = 1
+    err_pp = _err(
+        RTM.target_relationship,
+        sp.adapter,
+        {"id": 7, "owner_principal_id": None},
+        {"provider_id": 1, "overridden_model_name": "gpt-4o"},
+    )
+    assert err_pp.details["request_outcome"] == "not_sent"
+
+    # 5. Reject non-positive-int, bool, string, negative, zero, or mismatched owners
+    for p_own, t_own in (
+        (0, 0),
+        (-1, -1),
+        (True, True),
+        ("1", "1"),
+        (1, 2),
+        (1, 0),
+        (1, -2),
+        (0, None),
+        (True, None),
+        ("1", None),
+    ):
+        sp.models[10]["owner_principal_id"] = t_own
+        em = _err(
+            RTM.target_relationship,
+            sp.adapter,
+            {"id": 7, "owner_principal_id": p_own},
+            {"model_id": 10},
+        )
+        assert em.details["request_outcome"] == "not_sent"
+        sp.providers[1]["owner_principal_id"] = t_own
+        ep = _err(
+            RTM.target_relationship,
+            sp.adapter,
+            {"id": 7, "owner_principal_id": p_own},
+            {"provider_id": 1, "overridden_model_name": "gpt-4o"},
+        )
+        assert ep.details["request_outcome"] == "not_sent"
+
+
+def test_route_update_strict_identity_and_target_snap_validation() -> None:
+    # 1. routes update without --organization-id rejects mismatched route id with zero PUTs
+    for bad_rid in (999, "7", True):
+        sv = _SVC()
+        sv.routes[7]["id"] = bad_rid
+        err = _err(RM.update_route, sv.client, route_id=7, description="x", yes=True)
+        assert err.details["reason"] == "route_identity_mismatch"
+        assert err.details["request_outcome"] == "not_sent"
+        assert not any(r.method == "PUT" for r in sv.calls)
+
+    # 2. _target_snap rejects None/string/non-positive target IDs without TypeError or PUTs
+    for bad_tid in (None, "8", 0, -1, True):
+        sv = _SVC()
+        sv.route_targets[8]["id"] = bad_tid
+        sv.route_targets[9] = fakes.make_route_target(id=9, route_id=7, model_id=10)
+        err = _err(RM.update_route, sv.client, route_id=7, description="x", yes=True)
+        assert err.details["reason"] == "target_identity_unverified"
+        assert err.details["request_outcome"] == "not_sent"
+        assert not any(r.method == "PUT" for r in sv.calls)
+
+    # 3. _recheck rejects mismatched route id on second GET before PUT
+    sr = _SVC()
+    rc_seq = [
+        fakes.make_route(id=7, description="old"),
+        fakes.make_route(id=999, description="old"),
+    ]
+    sr.status_overrides[("GET", "/v2/model-routes/7")] = lambda _r: httpx.Response(
+        200, json=rc_seq.pop(0)
+    )
+    err_rc = _err(RM.update_route, sr.client, route_id=7, description="new", yes=True)
+    assert err_rc.details["reason"] == "route_identity_mismatch"
+    assert err_rc.details["request_outcome"] == "not_sent"
+    assert not any(r.method == "PUT" for r in sr.calls)
+
+    # 4. _verify fails observation when post-write GET returns mismatched route id
+    sv2 = _SVC()
+    r_before = fakes.make_route(id=7, description="old")
+    r_after_bad = fakes.make_route(id="7", description="new")
+    v_seq = [r_before, r_before, r_after_bad]
+    sv2.status_overrides[("GET", "/v2/model-routes/7")] = lambda _r: httpx.Response(
+        200, json=v_seq.pop(0)
+    )
+    err_v = _err(
+        RM.update_route,
+        sv2.client,
+        route_id=7,
+        description="new",
+        yes=True,
+        exc=APIError,
+    )
+    assert err_v.code == "write_observation_failed"
+    assert err_v.details["request_outcome"] == "succeeded"
+
+
+def test_strict_id_rejects_coerced_strings_across_targets_instances_and_keys() -> None:
+    # 1. get_target rejects string "8"
+    st = _SVC()
+    st.route_targets[8]["id"] = "8"
+    _err(RTM.get_target, st.client, 8)
+
+    # 2. delete_target._obs fails closed when surviving target has string "8"
+    sd = _SVC()
+    sd.status_overrides[("GET", "/v2/model-route-targets")] = httpx.Response(
+        200,
+        json={
+            "items": [fakes.make_route_target(id="8", route_id=7)],
+            "pagination": {"totalPage": 1},
+        },
+    )
+    err_del = _err(RTM.delete_target, sd.client, 8, yes=True, exc=APIError)
+    assert err_del.code == "write_observation_failed"
+    assert err_del.data["deleted"] is None
+
+    # 3. get_instance rejects string "20"
+    si = _SVC()
+    si.instances[20]["id"] = "20"
+    err_inst = _err(INV.get_instance, si.client, 20, exc=APIError)
+    assert err_inst.code == "instance_identity_unverified"
+    assert err_inst.details["observed_id"] == "20"
+
+    # 4. get_key and require_api_key_write_scope / update_key reject string "401" pre-write
+    sk = _SVC()
+    sk.api_keys[401]["id"] = "401"
+    sk.api_keys[401]["owner_principal_id"] = 1
+    _err(INV.get_key, sk.client, 401)
+    sk.http.headers["X-Organization-Id"] = "1"
+    err_scope = _err(AM.require_api_key_write_scope, sk.adapter, 401)
+    assert err_scope.details["reason"] == "api_key_not_found"
+    assert err_scope.details["request_outcome"] == "not_sent"
+    err_upd = _err(INV.update_key, sk.client, 401, {"description": "d2"}, yes=True)
+    assert err_upd.details["request_outcome"] == "not_sent"
+    assert not any(r.method == "PUT" for r in sk.calls)
+
+    # 5. update_key post-write observation fails if returned key id is non-int "401"
+    sk2 = _SVC()
+    k_str = fakes.make_api_key(id="401", description="d2", owner_principal_id=1)
+    sk2.status_overrides[("GET", "/v2/api-keys")] = httpx.Response(
+        200, json={"items": [k_str], "pagination": {"totalPage": 1}}
+    )
+    err_obs = _err(
+        INV.update_key, sk2.client, 401, {"description": "d2"}, yes=True, exc=APIError
+    )
+    assert err_obs.code == "write_observation_failed"
+    assert err_obs.details["request_outcome"] == "succeeded"
