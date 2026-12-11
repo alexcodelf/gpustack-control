@@ -57,6 +57,18 @@ def _attach_projected_config_hash(orig: dict, out: dict) -> None:
         ).hexdigest()
 
 
+_USER_KV_FIELDS = frozenset(
+    {
+        "env",
+        "default_env",
+        "meta",
+        "worker_selector",
+        "gpu_selector",
+        "gpu_type_selector",
+    }
+)
+
+
 def _project_run_commands(v):
     if isinstance(v, list):
         return [_project_run_commands(i) for i in v]
@@ -66,29 +78,43 @@ def _project_run_commands(v):
     for k, x in v.items():
         if k == "run_command" and isinstance(x, str) and x:
             out[k] = _summarize_run_command(x)
+        elif k in _USER_KV_FIELDS:
+            out[k] = x
         else:
             out[k] = _project_run_commands(x)
     _attach_projected_config_hash(v, out)
     return out
 
 
-def public_deployment_output(v):
-    """Narrow deployment configuration while keeping connection identities intact."""
+def _public_output(v, *, project_rc: bool = True):
     if isinstance(v, list):
-        return [public_deployment_output(i) for i in v]
+        return [_public_output(i, project_rc=project_rc) for i in v]
     if not isinstance(v, dict):
         return _pub_s(v) if isinstance(v, str) else v
-    out, f = {}, public_deployment_output
+    out = {}
     for k, x in v.items():
         k2 = _pub_s(k) if isinstance(k, str) else k
-        if k == "run_command" and isinstance(x, str) and x:
+        if project_rc and k == "run_command" and isinstance(x, str) and x:
             out[k2] = _summarize_run_command(x)
         elif k in _DFLDS:
-            out[k2] = _sc_s(C.redact_url_credentials(_project_run_commands(x)))
+            val = (
+                _project_run_commands(x)
+                if project_rc and k not in _USER_KV_FIELDS
+                else x
+            )
+            out[k2] = _sc_s(C.redact_url_credentials(val, preserve_locations=True))
+        elif k in _USER_KV_FIELDS:
+            out[k2] = _public_output(x, project_rc=False)
         else:
-            out[k2] = f(x)
-    _attach_projected_config_hash(v, out)
+            out[k2] = _public_output(x, project_rc=project_rc)
+    if project_rc:
+        _attach_projected_config_hash(v, out)
     return out
+
+
+def public_deployment_output(v):
+    """Narrow deployment configuration while keeping connection identities intact."""
+    return _public_output(v, project_rc=True)
 
 
 def project_deployment_response(envelope: dict) -> dict:

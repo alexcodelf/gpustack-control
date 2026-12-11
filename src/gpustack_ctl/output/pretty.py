@@ -645,7 +645,9 @@ def _print_baseline_diff(s, bdiff: dict) -> None:
         return
     mm = _L(bdiff.get("workload_mismatches"))
     unk = _L(bdiff.get("workload_unknown_fields"))
+    emm = _L(bdiff.get("execution_mismatches"))
     wm = bdiff.get("workload_matched")
+    ec = bdiff.get("execution_complete")
     kv_rows = [
         ("mode", bdiff.get("mode")),
         ("baseline_id", bdiff.get("baseline_id")),
@@ -653,6 +655,8 @@ def _print_baseline_diff(s, bdiff: dict) -> None:
         ("workload_matched", "unknown" if wm is None else wm),
         ("workload_mismatches", (", ".join(_S(x) for x in mm) or None)),
         ("workload_unknown_fields", (", ".join(_S(x) for x in unk) or None)),
+        ("execution_complete", ec),
+        ("execution_mismatches", (", ".join(_S(x) for x in emm) or None)),
     ]
     _KV(s, "Baseline comparison", kv_rows)
     is_tr = bdiff.get("mode") == "trials"

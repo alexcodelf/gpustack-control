@@ -134,11 +134,37 @@ def validate_change_plan(
     _chk(eo and po and not _di.same_org_scope(po, eo), "om")
     ch, id_ = plan.get("changes"), plan.get("target_identity")
     _chk(not isinstance(ch, _M) or not isinstance(id_, _M), "inc")
+    for cfg in (
+        plan.get("configuration_before"),
+        plan.get("configuration_after"),
+        (
+            rev.get("configuration")
+            if isinstance(rev := plan.get("configuration_revision"), _M)
+            else None
+        ),
+        (
+            arev.get("configuration")
+            if isinstance(arev := plan.get("configuration_after_revision"), _M)
+            else None
+        ),
+    ):
+        if isinstance(cfg, _M) and "run_command" in cfg:
+            rc_v = cfg["run_command"]
+            _chk(
+                rc_v is not None and not isinstance(rc_v, str),
+                "cfa",
+                fields=["run_command"],
+            )
+    bf_cfg = plan.get("configuration_before")
+    allowed_legacy = _mu.legacy_space_backend_parameters(
+        bf_cfg.get("backend_parameters") if isinstance(bf_cfg, _M) else None
+    )
     try:
         validate_model_changes(
             ch,
             restoring=plan.get("plan_kind") == RESTORE_PLAN_KIND,
             allow_empty=plan.get("status") == "no_changes",
+            allowed_legacy_parameters=allowed_legacy,
         )
     except _VE as exc:
         det = {"reason": "change_field_not_allowed", **exc.details}
@@ -159,7 +185,13 @@ def validate_change_plan(
     return dict(plan)
 
 
-def validate_model_changes(changes, *, restoring=False, allow_empty=False):
+def validate_model_changes(
+    changes,
+    *,
+    restoring=False,
+    allow_empty=False,
+    allowed_legacy_parameters=frozenset(),
+):
     """Validate proposed changes against the change or restore allowlist."""
     if (restoring or allow_empty) and isinstance(changes, _M) and not changes:
         return {}
@@ -177,7 +209,11 @@ def validate_model_changes(changes, *, restoring=False, allow_empty=False):
     ):
         mk = "rcsec" if rc_issue == "redacted_secret" else "rcr"
         _chk(True, mk, fields=["run_command"])
-    return _mu.ModelUpdateRequest(dict(changes)).all_values()
+    return _mu.ModelUpdateRequest(
+        dict(changes),
+        allow_legacy_space=restoring,
+        allowed_legacy_parameters=allowed_legacy_parameters,
+    ).all_values()
 
 
 def observe_change_impact(adapter, model_id):
@@ -250,7 +286,19 @@ def build_model_change_plan(
     schema = _ci.read_configuration_schema(ad)
     _di.require_route_attribution(ad, id_, reason=_R_CR)
     brev, arev = _checked_revs(m1, nc, schema, rest)
-    prep = _mu.prepare_model_update(m1, _mu.ModelUpdateRequest(nc)) if nc else None
+    allowed_legacy = _mu.legacy_space_backend_parameters(m1.get("backend_parameters"))
+    prep = (
+        _mu.prepare_model_update(
+            m1,
+            _mu.ModelUpdateRequest(
+                nc,
+                allow_legacy_space=rest,
+                allowed_legacy_parameters=allowed_legacy,
+            ),
+        )
+        if nc
+        else None
+    )
     bc, ac = brev["configuration"], arev["configuration"]
     eff, imp = assess_change_effect(bc, ac), observe_change_impact(ad, mid)
     unsup, base, rtb = _re.runtime_support(ac, nc), None, None
@@ -413,12 +461,28 @@ def apply_model_change_plan(
         _chk(not _re.same_runtime_observation(rtb, rt0), "crd")
         _chk(observe_change_impact(ad, mid) != imp, "pi")
     no_chg, after, upd, rr, rw = chk["status"] == "no_changes", cur, {}, None, []
+    pre_inst_ids = None
+    if not no_chg and crev["configuration"].get("replicas") == 0:
+        insts = _mo.list_model_instances(ad, mid)
+        pre_inst_ids = sorted(
+            {
+                iid
+                for it in insts
+                if isinstance(it, _M)
+                and it.get("model_id") == mid
+                and type(iid := it.get("id")) is int
+            }
+        )
     if not no_chg:
-        after, upd = _write_verified_change(ad, cur, chgs, mid, expires_at=exp_at)
+        after, upd = _write_verified_change(
+            ad, cur, chgs, mid, expires_at=exp_at, restoring=is_rst
+        )
     w_c = _cmd(mid, "wait")
     arev, rep = _cr(after, schema=sch), eff["instance_replacement_required"]
     ir, v_s = _IR_RP if rep else _IR_NR, "unchanged" if no_chg else "matched"
     ver = _p(4, v_s, arev, True, rr, ir, _RT_C, is_rst, is_rst)
+    if pre_inst_ids is not None:
+        ver["pre_existing_instance_ids"] = pre_inst_ids
     if rep:
         act0 = _p(16, _RP_ACT[0], _RP_REC if is_rst else _RP_ACT[1])
     elif is_rst:
@@ -463,7 +527,9 @@ def apply_model_change_plan(
     return rcpt, rw
 
 
-def _write_verified_change(adapter, current, changes, model_id, *, expires_at=None):
+def _write_verified_change(
+    adapter, current, changes, model_id, *, expires_at=None, restoring=False
+):
     """Submit one update and verify every requested field in readback."""
 
     def _pw_err(exc, mk):
@@ -473,7 +539,14 @@ def _write_verified_change(adapter, current, changes, model_id, *, expires_at=No
         det = _p(14, _PW_R, cd, "succeeded", _PW_P, True, model_id, [_cmd(model_id)])
         return _UA(_TBL[mk][2], details=det)
 
-    req = _mu.ModelUpdateRequest(dict(changes))
+    allowed_legacy = _mu.legacy_space_backend_parameters(
+        current.get("backend_parameters") if isinstance(current, _M) else None
+    )
+    req = _mu.ModelUpdateRequest(
+        dict(changes),
+        allow_legacy_space=restoring,
+        allowed_legacy_parameters=allowed_legacy,
+    )
     _mu.validate_model_update_capabilities(adapter, req)
     prep = _mu.prepare_model_update(current, req)
     _chk(expires_at is not None and expires_at <= datetime.now(UTC), "pe")

@@ -907,8 +907,96 @@ def test_pretty_benchmark_and_trials_baseline_diff():
     unk_data["comparison"]["baseline_diff"]["workload_unknown_fields"] = [
         "timeout_seconds"
     ]
+    unk_data["comparison"]["baseline_diff"]["execution_complete"] = True
+    unk_data["comparison"]["baseline_diff"]["execution_mismatches"] = []
     s_unk = StringIO()
     pretty.print_pretty_benchmark({"data": unk_data}, stream=s_unk)
     out_unk = "\n".join(" ".join(ln.split()) for ln in s_unk.getvalue().splitlines())
     assert "- workload_matched: unknown" in out_unk
     assert "- workload_unknown_fields: timeout_seconds" in out_unk
+    assert "- execution_complete: true" in out_unk
+    assert "- execution_mismatches:" not in out_unk
+
+    inc_data = json.loads(json.dumps(single_data))
+    inc_data["comparison"]["baseline_diff"]["workload_mismatches"] = []
+    inc_data["comparison"]["baseline_diff"]["execution_complete"] = False
+    inc_data["comparison"]["baseline_diff"]["execution_mismatches"] = [
+        "baseline_incomplete",
+        "candidate_incomplete",
+    ]
+    s_inc = StringIO()
+    pretty.print_pretty_benchmark({"data": inc_data}, stream=s_inc)
+    out_inc = "\n".join(" ".join(ln.split()) for ln in s_inc.getvalue().splitlines())
+    assert "- workload_matched: false" in out_inc
+    assert "- execution_complete: false" in out_inc
+    assert (
+        "- execution_mismatches: baseline_incomplete, candidate_incomplete" in out_inc
+    )
+
+
+def test_projection_preserves_benign_urls_and_user_kv_run_command() -> None:
+    from gpustack_ctl.models import configuration_identity as ci
+
+    cfg = {
+        "backend": "vLLM",
+        "backend_parameters": [
+            "--otlp-traces-endpoint=http://jaeger.internal:4318/v1/traces"
+        ],
+        "env": {"run_command": "custom_value", "APP_MODE": "prod"},
+        "worker_selector": {"run_command": "ws_value"},
+        "gpu_selector": {"run_command": "gs_value"},
+        "gpu_type_selector": {"run_command": "gts_value"},
+        "run_command": "vllm serve /models/qwen --port {{port}}",
+    }
+    rev = {
+        "version": 3,
+        "hash": ci.configuration_digest(cfg),
+        "configuration": cfg,
+        "missing_fields": [],
+        "missing_field_reasons": {},
+    }
+    env_doc = {
+        "ok": True,
+        "data": {
+            "configuration_revision": rev,
+            "env": {"run_command": "top_level_env_val"},
+            "default_env": {"run_command": "default_env_val"},
+            "meta": {"run_command": "top_level_meta_val"},
+            "backend_parameters": [
+                "--otlp-traces-endpoint=http://jaeger.internal:4318/v1/traces",
+            ],
+        },
+        "meta": {"command": "gpustackctl deploy apply"},
+    }
+    pub = projection.project_deployment_response(env_doc)
+    p_rev = pub["data"]["configuration_revision"]
+    p_cfg = p_rev["configuration"]
+
+    # Benign URL path preserved in backend_parameters; credentials still redacted on public_deployment_output
+    assert p_cfg["backend_parameters"] == [
+        "--otlp-traces-endpoint=http://jaeger.internal:4318/v1/traces"
+    ]
+    assert (
+        pub["data"]["backend_parameters"][0]
+        == "--otlp-traces-endpoint=http://jaeger.internal:4318/v1/traces"
+    )
+    pub_cred = projection.public_deployment_output(
+        {"backend_parameters": ["--proxy=http://user:secret@proxy.internal:8080/path"]}
+    )
+    assert "user:secret" not in pub_cred["backend_parameters"][0]
+    assert "[REDACTED_URL]" in pub_cred["backend_parameters"][0]
+
+    # User KV maps keep literal "run_command" keys untouched
+    assert p_cfg["env"]["run_command"] == "custom_value"
+    assert p_cfg["worker_selector"]["run_command"] == "ws_value"
+    assert p_cfg["gpu_selector"]["run_command"] == "gs_value"
+    assert p_cfg["gpu_type_selector"]["run_command"] == "gts_value"
+    assert pub["data"]["env"]["run_command"] == "top_level_env_val"
+    assert pub["data"]["default_env"]["run_command"] == "default_env_val"
+    assert pub["data"]["meta"]["run_command"] == "top_level_meta_val"
+
+    # Real run_command is summarized and projected_configuration_hash validates
+    assert ci.is_projected_run_command(p_cfg["run_command"])
+    assert p_rev["projected_configuration_hash"] == ci.configuration_digest(p_cfg)
+    assert ci._rev_error(p_rev) is None
+    assert ci.compare_configuration_revisions(rev, p_rev)["status"] == "matched"

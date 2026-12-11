@@ -1442,3 +1442,129 @@ def test_meta_only_engine_activation_and_change_effect_version_compat() -> None:
         bad_plan = dc._seal_plan({**plan_v2, "change_effect": bad_ce})
         err = _fail(dc._PI, dc.validate_change_plan, bad_plan, expected_url=s.base_url)
         assert err.details["reason"] == "change_effect_mismatch"
+
+
+def test_r2_projected_plan_rejection_legacy_restore_inc_and_cold_start_pre_existing_ids(
+    tmp_path: Path,
+) -> None:
+    from gpustack_ctl.models import configuration_identity as ci
+
+    # P1-R3: resealed plans containing projected run_command dicts must fail validate_change_plan
+    s_rc = _svc()
+    s_rc.models[10]["backend"] = "Custom"
+    s_rc.models[10]["backend_version"] = None
+    s_rc.models[10]["run_command"] = "python3 -m custom_srv --port {{port}}"
+    p_rc = _chg(s_rc, {"replicas": 2})
+    dc.validate_change_plan(p_rc, expected_url=s_rc.base_url)
+    rc_sum = ci.run_command_summary(s_rc.models[10]["run_command"])
+    for mut in (
+        lambda p: {
+            **p,
+            "configuration_before": {
+                **p["configuration_before"],
+                "run_command": rc_sum,
+            },
+        },
+        lambda p: {
+            **p,
+            "configuration_after": {**p["configuration_after"], "run_command": rc_sum},
+        },
+        lambda p: {
+            **p,
+            "configuration_revision": {
+                **p["configuration_revision"],
+                "configuration": {
+                    **p["configuration_revision"]["configuration"],
+                    "run_command": rc_sum,
+                },
+            },
+        },
+        lambda p: {
+            **p,
+            "configuration_after_revision": {
+                **p["configuration_after_revision"],
+                "configuration": {
+                    **p["configuration_after_revision"]["configuration"],
+                    "run_command": rc_sum,
+                },
+            },
+        },
+    ):
+        resealed = dc._seal_plan(mut(p_rc))
+        err = _fail(
+            dc._PI, dc.validate_change_plan, resealed, expected_url=s_rc.base_url
+        )
+        assert err.details["reason"] == "change_field_not_allowed"
+        assert err.details["fields"] == ["run_command"]
+
+    # P1-5: 0.1.0 legacy "--flag value" snapshot succeeds through restore-plan, validate, and apply
+    s_leg = _svc()
+    s_leg.models[10]["backend_parameters"] = ["--max-model-len 4096"]
+    sp_leg = _snap(tmp_path, s_leg)
+    s_leg.models[10]["backend_parameters"] = ["--max-model-len=8192"]
+    rp_leg, _ = dc.build_restore_plan(
+        s_leg.client,
+        snapshot_path=str(sp_leg),
+        server_url=s_leg.base_url,
+        organization_id=None,
+    )
+    dc.validate_change_plan(rp_leg, expected_url=s_leg.base_url)
+    rcpt_leg, _ = dc.apply_model_change_plan(
+        s_leg.client, plan=rp_leg, confirmed=True, expected_url=s_leg.base_url
+    )
+    assert rcpt_leg["request_outcome"] == "succeeded"
+    assert s_leg.models[10]["backend_parameters"] == ["--max-model-len 4096"]
+
+    # P1-5: incremental change preserves unmodified legacy "--flag value" end-to-end
+    plan_inc, warns_inc = dc.build_model_change_plan(
+        s_leg.client,
+        selector=dc._mo.ModelSelector(model_id=10),
+        changes={},
+        server_url=s_leg.base_url,
+        organization_id=None,
+        set_backend_parameters=("--enforce-eager",),
+    )
+    assert warns_inc == []
+    assert plan_inc["changes"]["backend_parameters"] == [
+        "--max-model-len 4096",
+        "--enforce-eager",
+    ]
+    dc.validate_change_plan(plan_inc, expected_url=s_leg.base_url)
+    rcpt_inc, _ = dc.apply_model_change_plan(
+        s_leg.client, plan=plan_inc, confirmed=True, expected_url=s_leg.base_url
+    )
+    assert rcpt_inc["request_outcome"] == "succeeded"
+    assert s_leg.models[10]["backend_parameters"] == [
+        "--max-model-len 4096",
+        "--enforce-eager",
+    ]
+
+    # Newly supplied "--flag value" in a regular change plan is still rejected
+    _fail(
+        dc._VE,
+        dc.build_model_change_plan,
+        s_leg.client,
+        selector=dc._mo.ModelSelector(model_id=10),
+        changes={"backend_parameters": ["--tensor-parallel-size 2"]},
+        server_url=s_leg.base_url,
+        organization_id=None,
+    )
+
+    # P1-6: cold-start 0 -> N apply captures pre_existing_instance_ids right before PUT
+    s_cs = _svc()
+    s_cs.models[10]["replicas"] = 0
+    s_cs.models[10]["ready_replicas"] = 0
+    s_cs.instances = {20: _f.make_instance(id=20, name="demo-stale", state="error")}
+    plan_cs = _chg(s_cs, {"replicas": 1})
+
+    def _put_cs(req: httpx.Request) -> httpx.Response:
+        pl = json.loads(req.content)
+        s_cs.models[10].update(pl)
+        s_cs.instances[21] = _f.make_instance(id=21, name="demo-new", state="running")
+        return httpx.Response(200, json=s_cs.models[10])
+
+    s_cs.status_overrides[("PUT", "/v2/models/10")] = _put_cs
+    rcpt_cs, _ = dc.apply_model_change_plan(
+        s_cs.client, plan=plan_cs, confirmed=True, expected_url=s_cs.base_url
+    )
+    assert rcpt_cs["verification"]["pre_existing_instance_ids"] == [20]

@@ -927,33 +927,37 @@ def unverified_runtime_fields(configuration: M) -> list[str]:
         out.extend("backend_parameters." + o for o in uo)
         if configuration.get("run_command"):
             out.append("run_command")
-        return out
-    if (bp := configuration.get("backend_parameters")) is not None:
-        opts: list[str] = []
-        if isinstance(bp, (list, tuple)) and all(isinstance(x, str) for x in bp):
-            items = _ci.backend_parameter_items(bp)
-            if items is not None:
-                opts = sorted({name for name, _ in items})
-            else:
-                opts = sorted(
-                    {
-                        x[2:].split("=", 1)[0]
-                        for x in bp
-                        if x.startswith("--") and len(x) > 2
-                    }
-                )
-        if opts:
-            out.extend("backend_parameters." + o for o in opts)
-        elif bp:
-            out.append("backend_parameters")
-    if configuration.get("speculative_config"):
-        out.append("speculative_config")
-    if configuration.get("extended_kv_cache"):
-        out.append("extended_kv_cache")
-    if configuration.get("run_command"):
-        out.append("run_command")
-    if configuration.get("lora_list"):
-        out.append("lora_list")
+    else:
+        if (bp := configuration.get("backend_parameters")) is not None:
+            opts: list[str] = []
+            if isinstance(bp, (list, tuple)) and all(isinstance(x, str) for x in bp):
+                items = _ci.backend_parameter_items(bp)
+                if items is not None:
+                    opts = sorted({name for name, _ in items})
+                else:
+                    opts = sorted(
+                        {
+                            name
+                            for x in bp
+                            if x.startswith("--")
+                            and len(x) > 2
+                            and (name := re.split(r"[=\s]", x[2:], maxsplit=1)[0])
+                        }
+                    )
+            if opts:
+                out.extend("backend_parameters." + o for o in opts)
+            elif bp:
+                out.append("backend_parameters")
+        sc = configuration.get("speculative_config")
+        if sc and not (isinstance(sc, Mapping) and sc.get("enabled") is False):
+            out.append("speculative_config")
+        ec = configuration.get("extended_kv_cache")
+        if ec and not (isinstance(ec, Mapping) and ec.get("enabled") is False):
+            out.append("extended_kv_cache")
+        if configuration.get("run_command"):
+            out.append("run_command")
+        if configuration.get("lora_list"):
+            out.append("lora_list")
     if (
         isinstance(configuration.get("image_name"), str)
         and configuration["image_name"].strip()
@@ -963,10 +967,17 @@ def unverified_runtime_fields(configuration: M) -> list[str]:
         out.append("cpu_offloading")
     if configuration.get("distributed_inference_across_workers") is True:
         out.append("distributed_inference_across_workers")
-    for map_field in ("worker_selector", "gpu_selector", "gpu_type_selector"):
-        val = configuration.get(map_field)
-        if isinstance(val, Mapping) and val:
-            out.append(map_field)
+    if configuration.get("distributable") is True:
+        out.append("distributable")
+    for sel_field in ("worker_selector", "gpu_selector", "gpu_type_selector"):
+        if configuration.get(sel_field):
+            out.append(sel_field)
+    ps = configuration.get("placement_strategy")
+    if isinstance(ps, str) and ps and ps != "spread":
+        out.append("placement_strategy")
+    ss = configuration.get("scaling_schedule")
+    if isinstance(ss, Mapping) and ss.get("enabled") is True:
+        out.append("scaling_schedule")
     if configuration.get("generic_proxy") is True:
         out.append("generic_proxy")
     if configuration.get("native_anthropic_api") is True:
@@ -1315,6 +1326,7 @@ def _non_vllm_instance_evidence(inst: M, configuration: M) -> D:
     cfg_bk = _inv.canonicalize_backend_name(configuration.get("backend"))
     inst_bk = _inv.canonicalize_backend_name(inst.get("backend"))
     bk_conflict = inst_bk is not None and cfg_bk is not None and inst_bk != cfg_bk
+    bk_missing = cfg_bk is not None and inst_bk is None
     stale = inst.get("stale") is True
     state = inst.get("state")
     running_ok = state == "running" and not stale
@@ -1327,9 +1339,16 @@ def _non_vllm_instance_evidence(inst: M, configuration: M) -> D:
     bve, bv_chk, bv_reason = _extract_instance_backend_version_evidence(
         inst, configuration
     )
+    cfg_bv = configuration.get("backend_version")
+    bv_missing = (
+        isinstance(cfg_bv, str)
+        and bool(cfg_bv.strip())
+        and bve.get("version") is None
+        and bv_reason is None
+    )
     if bk_conflict or bv_reason is not None or stale or state in _ERR_STATES:
         gen_st = "mismatched"
-    elif not running_ok:
+    elif not running_ok or bk_missing or bv_missing:
         gen_st = "unknown"
     else:
         gen_st = "generation_verified"
@@ -1355,7 +1374,14 @@ def _non_vllm_instance_evidence(inst: M, configuration: M) -> D:
     elif not running_ok:
         status = "unknown"
         reason = "runtime_instance_stale" if stale else "runtime_generation_unverified"
-        unknown_fields = ["instance_state"]
+        unknown_fields.append("instance_state")
+    elif bk_missing or bv_missing:
+        status = "unknown"
+        reason = "runtime_generation_unverified"
+    if bk_missing:
+        unknown_fields.append("backend")
+    if bv_missing:
+        unknown_fields.append("backend_version")
     res: D = {
         "status": status,
         "source": _GEN_SRC,

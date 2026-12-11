@@ -453,30 +453,61 @@ _FLAG_SECRET_SEGS = frozenset(
     {"auth", "cred", "passwd", "pwd", "pass", "secret", "bearer", "cookie", "apikey"}
 )
 _SHELL_WRAPPERS = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "eval", "exec"}
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "eval",
+        "exec",
+        "awk",
+        "gawk",
+        "mawk",
+    }
 )
-_INLINE_INTERP_RE = re.compile(
-    r"^(?:python|python3(?:\.\d+)?|perl|ruby|node|php|lua|awk)$"
-)
+_ENV_ARG_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-a", "--argv0"})
+_PYTHON_BASE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_LUA_BASE_RE = re.compile(r"^lua(?:\d+(?:\.\d+)*)?$")
 
 
-def _split_leading_env(tokens: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+def _split_leading_env(
+    tokens: list[str],
+) -> tuple[list[tuple[str, str]], list[str], bool]:
     assigns: list[tuple[str, str]] = []
+    env_unsafe = False
     i, n = 0, len(tokens)
     while i < n and (m := _ENV_ASSIGN_RE.match(tokens[i])):
         assigns.append((m[1], m[2]))
         i += 1
-    if i < n and tokens[i].rsplit("/", 1)[-1] == "env":
+    if i < n and tokens[i].rsplit("/", 1)[-1].lower() == "env":
         i += 1
         while i < n:
             tok = tokens[i]
             if tok == "--":
                 i += 1
                 break
-            if tok in {"-u", "--unset"} and i + 1 < n:
-                i += 2
+            if tok == "-":
+                i += 1
                 continue
-            if tok.startswith("-") and tok != "-":
+            if tok in _ENV_ARG_FLAGS:
+                i += 2 if i + 1 < n else 1
+                continue
+            if tok in {"-S", "--split-string"} or tok.startswith(
+                ("-S", "--split-string=")
+            ):
+                env_unsafe = True
+                i += 2 if tok in {"-S", "--split-string"} and i + 1 < n else 1
+                continue
+            if tok.startswith(("--unset=", "--chdir=", "--argv0=", "-u", "-C", "-a")):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                if not tok.startswith("--") and "S" in tok[1:]:
+                    env_unsafe = True
                 i += 1
                 continue
             if (m := _ENV_ASSIGN_RE.match(tok)) is not None:
@@ -484,7 +515,7 @@ def _split_leading_env(tokens: list[str]) -> tuple[list[tuple[str, str]], list[s
                 i += 1
                 continue
             break
-    return assigns, tokens[i:]
+    return assigns, tokens[i:], env_unsafe
 
 
 def _is_secret_token_value(raw: str, *, allow_model_slug: bool = False) -> bool:
@@ -530,20 +561,82 @@ def _has_unsafe_shell_ops(value: str) -> bool:
     return False
 
 
+def _has_inline_interp_eval(base: str, args: list[str]) -> bool:
+    if _PYTHON_BASE_RE.fullmatch(base):
+        bad_short, bad_long = frozenset("c"), frozenset()
+        val_flags = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+        attached_pfx: tuple[str, ...] = ("-W", "-X")
+        stop_short = "m"
+    elif base == "perl":
+        bad_short, bad_long = frozenset("eE"), frozenset()
+        val_flags = frozenset({"-I"})
+        attached_pfx = ("-I", "-M", "-m")
+        stop_short = ""
+    elif base == "ruby":
+        bad_short, bad_long = frozenset("eE"), frozenset()
+        val_flags = frozenset({"-I", "-r", "-C"})
+        attached_pfx = ("-I", "-r", "-C")
+        stop_short = ""
+    elif base == "node":
+        bad_short, bad_long = frozenset("ep"), frozenset({"--eval", "--print"})
+        val_flags = frozenset(
+            {"-r", "--require", "--import", "--loader", "--conditions", "-C"}
+        )
+        attached_pfx = ()
+        stop_short = ""
+    elif base == "php":
+        bad_short, bad_long = frozenset("er"), frozenset({"--run"})
+        val_flags = frozenset({"-c", "-d", "-f", "-z"})
+        attached_pfx = ("-c", "-d", "-f", "-z")
+        stop_short = ""
+    elif _LUA_BASE_RE.fullmatch(base):
+        bad_short, bad_long = frozenset("e"), frozenset()
+        val_flags = frozenset({"-l"})
+        attached_pfx = ("-l",)
+        stop_short = ""
+    else:
+        return False
+
+    i, n = 0, len(args)
+    while i < n:
+        arg = args[i]
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            return False
+        if arg in val_flags:
+            i += 2
+            continue
+        if arg.startswith("--"):
+            if arg.partition("=")[0] in bad_long:
+                return True
+            i += 1
+            continue
+        if attached_pfx and arg.startswith(attached_pfx):
+            i += 1
+            continue
+        chars = arg[1:]
+        if stop_short:
+            for ch in chars:
+                if ch in bad_short:
+                    return True
+                if ch == stop_short:
+                    return False
+        elif bad_short & set(chars):
+            return True
+        i += 1
+    return False
+
+
 def _has_unsafe_command_tokens(tokens: list[str]) -> bool:
-    assigns, cmd_tokens = _split_leading_env(tokens)
-    if assigns or not cmd_tokens:
+    assigns, cmd_tokens, env_unsafe = _split_leading_env(tokens)
+    if assigns or env_unsafe or not cmd_tokens:
         return True
     base = cmd_tokens[0].rsplit("/", 1)[-1].lower()
+    while base == "busybox" and len(cmd_tokens) > 1:
+        cmd_tokens = cmd_tokens[1:]
+        base = cmd_tokens[0].rsplit("/", 1)[-1].lower()
     if base in _SHELL_WRAPPERS:
         return True
-    if _INLINE_INTERP_RE.fullmatch(base):
-        for arg in cmd_tokens[1:]:
-            if arg == "--":
-                break
-            if arg in {"-c", "-e"} or arg.startswith(("-c", "-e")):
-                return True
-    return False
+    return _has_inline_interp_eval(base, cmd_tokens[1:])
 
 
 def _has_run_command_secret(value: str, tokens: list[str] | None) -> bool:
@@ -556,7 +649,7 @@ def _has_run_command_secret(value: str, tokens: list[str] | None) -> bool:
     if tokens:
         if _rd.has_credential_arguments(tokens):
             return True
-        assigns, _ = _split_leading_env(tokens)
+        assigns, _, _ = _split_leading_env(tokens)
         for name, rhs in assigns:
             segs = {s for s in _SEG_SPLIT_RE.split(name.lower()) if s}
             if (
@@ -920,13 +1013,35 @@ def compare_configuration_revisions(
             synced = {**dict(before.get("meta") or {}), "max_model_len": clen}
             if metadata_replayable(synced) and after.get("meta") == synced:
                 before["meta"] = synced
-    if mm := sorted(f for f in before.keys() & after.keys() if before[f] != after[f]):
+
+    def _field_matches(f, bv, av):
+        if bv == av:
+            return True
+        if f == "run_command":
+            if isinstance(bv, str) and bv and is_projected_run_command(av):
+                return run_command_summary(bv) == av
+            if isinstance(av, str) and av and is_projected_run_command(bv):
+                return run_command_summary(av) == bv
+        return False
+
+    if mm := sorted(
+        f
+        for f in before.keys() & after.keys()
+        if not _field_matches(f, before[f], after[f])
+    ):
         return {"status": "mismatched", "fields": mm}
     unavail = set(before) ^ set(after)
     for rev in (expected, observed):
         mr, mf = rev["missing_field_reasons"], rev["missing_fields"]
         unavail |= {f for f in mf if mr.get(f) != "preserved_current"}
-    return {"status": "unknown" if unavail else "matched", "fields": sorted(unavail)}
+    if unavail:
+        return {"status": "unknown", "fields": sorted(unavail)}
+    any_proj_rc = is_projected_run_command(
+        before.get("run_command")
+    ) or is_projected_run_command(after.get("run_command"))
+    if any_proj_rc and not diff_m and expected.get("hash") != observed.get("hash"):
+        return {"status": "mismatched", "fields": ["run_command"]}
+    return {"status": "matched", "fields": []}
 
 
 def configuration_revision(model, *, schema=None, require_complete=False):

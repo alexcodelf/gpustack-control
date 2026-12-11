@@ -1722,3 +1722,205 @@ def test_legacy_space_backend_parameters_and_boolean_negation_conflicts(
         set_backend_parameters=("--enable-prefix-caching",),
         remove_backend_parameters=("--no-enable-prefix-caching",),
     )
+
+
+def test_r2_run_command_wrappers_interp_and_projected_comparison() -> None:
+    # P1-10: legitimate python -m / script args with -c or -e must pass
+    for ok_cmd in (
+        "python3 -m custom.srv -c /etc/config.yaml",
+        "python3 -u -m custom.srv -c /etc/config.yaml",
+        "python3 -um custom.srv -c /etc/config.yaml",
+        "python3 -Wonce -m custom.srv -c /etc/config.yaml",
+        "python3 /app/serve.py -c /etc/config.yaml",
+        "node /app/server.js -e prod --port 8000",
+        "perl /app/serve.pl -e prod",
+    ):
+        assert ci.run_command_issue(ok_cmd) is None, ok_cmd
+
+    # P1-10: wrapper / split-string / short-option cluster bypasses rejected as unsafe_value
+    for bad_cmd in (
+        "env -S 'sh -c id'",
+        "env --split-string='vllm serve /m'",
+        "/usr/bin/ENV -S 'vllm serve /m'",
+        "fish -c 'vllm serve /m'",
+        "busybox sh -c 'vllm serve /m'",
+        "busybox awk 'BEGIN{system(\"id\")}'",
+        "awk '{print}'",
+        "gawk '{print}'",
+        "mawk '{print}'",
+        "python3 -W ignore -c 'import os'",
+        "python3 -X utf8 -Ic 'import os'",
+        "python3 -uc 'print(1)'",
+        "perl -pe 's/a/b/'",
+        "perl -ne 'print'",
+        "perl -le 'print 1'",
+        "perl -E 'say 1'",
+        "ruby -pe 'puts 1'",
+        "ruby -ne 'puts 1'",
+        "ruby -E utf-8",
+        "node --eval 'process.exit(1)'",
+        "node --eval=1",
+        "node -ip '1+1'",
+        "node --print '1+1'",
+        "node --print=1",
+        "node -r dotenv --print 1",
+        "php -r 'echo 1;'",
+        "php --run 'echo 1;'",
+        "php -nr 'echo 1;'",
+        "lua -ie 'print(1)'",
+    ):
+        assert ci.run_command_issue(bad_cmd) == "unsafe_value", bad_cmd
+
+    # P1-10: env flags before secret assignments still classify as redacted_secret
+    for sec_cmd in (
+        "env - DB_PASS=hunter2 serve",
+        "env -C /tmp DB_PASS=hunter2 serve",
+        "env -u FOO DB_PASS=hunter2 serve",
+        "env --chdir=/tmp DB_PASS=hunter2 serve",
+        "env -a myarg DB_PASS=hunter2 serve",
+        "/usr/bin/ENV - DB_PASS=hunter2 serve",
+    ):
+        assert ci.run_command_issue(sec_cmd) == "redacted_secret", sec_cmd
+
+    # P1-R3: compare_configuration_revisions correlates raw vs projected run_command and guards raw hash
+    s = _svc()
+    sch = ci.read_configuration_schema(s.adapter)
+    cmd = "python3 -m custom_srv --model /models/demo --port {{port}}"
+    s.models[10]["backend"] = "Custom"
+    s.models[10]["backend_version"] = None
+    s.models[10]["backend_parameters"] = ["--max-model-len=4096"]
+    s.models[10]["run_command"] = cmd
+    rev_raw = ci.configuration_revision(s.models[10], schema=sch)
+    proj_cfg = {**rev_raw["configuration"], "run_command": ci.run_command_summary(cmd)}
+    rev_proj = {
+        **rev_raw,
+        "configuration": proj_cfg,
+        "projected_configuration_hash": ci.configuration_digest(proj_cfg),
+    }
+
+    assert ci.compare_configuration_revisions(rev_raw, rev_proj) == {
+        "status": "matched",
+        "fields": [],
+    }
+    assert ci.compare_configuration_revisions(rev_proj, rev_raw) == {
+        "status": "matched",
+        "fields": [],
+    }
+
+    # Mismatched raw hash with matching projected summary must report mismatched run_command
+    other_hash = "0" * 64 if rev_raw["hash"] != "0" * 64 else "1" * 64
+    rev_proj_bad_h = {**rev_proj, "hash": other_hash}
+    assert ci.compare_configuration_revisions(rev_raw, rev_proj_bad_h) == {
+        "status": "mismatched",
+        "fields": ["run_command"],
+    }
+    assert ci.compare_configuration_revisions(rev_proj, rev_proj_bad_h) == {
+        "status": "mismatched",
+        "fields": ["run_command"],
+    }
+
+    # Different run_command summary reports mismatched run_command
+    other_proj_cfg = {
+        **rev_raw["configuration"],
+        "run_command": ci.run_command_summary(cmd + " --extra"),
+    }
+    rev_proj_other = {
+        **rev_raw,
+        "configuration": other_proj_cfg,
+        "projected_configuration_hash": ci.configuration_digest(other_proj_cfg),
+    }
+    assert ci.compare_configuration_revisions(rev_raw, rev_proj_other) == {
+        "status": "mismatched",
+        "fields": ["run_command"],
+    }
+
+    # allow_runtime_meta_sync with raw vs projected run_command succeeds when meta syncs
+    s_sync = _svc()
+    s_sync.models[10].update(
+        {
+            "backend": "Custom",
+            "backend_version": None,
+            "backend_parameters": ["--max-model-len=4096"],
+            "run_command": cmd,
+            "meta": {**(s.models[10].get("meta") or {}), "max_model_len": 4096},
+        }
+    )
+    rev_synced = ci.configuration_revision(s_sync.models[10], schema=sch)
+    proj_synced_cfg = {
+        **rev_synced["configuration"],
+        "run_command": ci.run_command_summary(cmd),
+    }
+    rev_proj_synced = {
+        **rev_synced,
+        "configuration": proj_synced_cfg,
+        "projected_configuration_hash": ci.configuration_digest(proj_synced_cfg),
+    }
+    assert ci.compare_configuration_revisions(
+        rev_raw, rev_proj_synced, allow_runtime_meta_sync=True
+    ) == {"status": "matched", "fields": []}
+
+
+def test_r2_legacy_bp_trailing_space_backend_case_and_exact_removal() -> None:
+    # P1-5: trailing whitespace in legacy backend_parameters must fail incremental validation
+    model_ws = _f.make_model(id=10, backend_parameters=["--max-model-len   "])
+    req_inc = mup.ModelUpdateRequest(set_backend_parameters=("--enforce-eager",))
+    _fail(_V, mup.resolve_incremental_model_update, model_ws, req_inc)
+
+    # P1-5: unmodified valid legacy "--flag value" survives incremental update
+    model_leg = _f.make_model(id=10, backend_parameters=["--max-model-len 4096"])
+    resolved, warns = mup.resolve_incremental_model_update(model_leg, req_inc)
+    assert warns == []
+    assert resolved.all_values()["backend_parameters"] == [
+        "--max-model-len 4096",
+        "--enforce-eager",
+    ]
+
+    # P2-2: case-insensitive backend comparison catches image_name vs backend_version conflict
+    model_vllm = _f.make_model(
+        id=10, backend="vLLM", backend_version="0.11.0", local_path="/models/demo"
+    )
+    err = _fail(
+        _V,
+        mup.build_model_update_payload,
+        model_vllm,
+        overrides={"backend": "vllm", "image_name": "custom/vllm:v1"},
+    )
+    assert err.details["reason"] == "image_backend_version_conflict"
+
+    # Switching to a genuinely different backend still allows image_name
+    pl_sw = mup.build_model_update_payload(
+        model_vllm,
+        overrides={"backend": "sglang", "image_name": "custom/sglang:v1"},
+    )
+    assert pl_sw["backend"] == "sglang" and pl_sw["image_name"] == "custom/sglang:v1"
+
+    # P2-2: --remove-backend-parameter matches exact flag name (preserving no- prefix)
+    model_pc = _f.make_model(id=10, backend_parameters=["--enable-prefix-caching"])
+    req_rem_no = mup.ModelUpdateRequest(
+        remove_backend_parameters=("--no-enable-prefix-caching",)
+    )
+    res_rem_no, warns_rem_no = mup.resolve_incremental_model_update(
+        model_pc, req_rem_no
+    )
+    assert res_rem_no.all_values()["backend_parameters"] == ["--enable-prefix-caching"]
+    assert [w["code"] for w in warns_rem_no] == ["backend_parameter_not_found"]
+
+    # Removing the exact matching --no-flag still works
+    model_nopc = _f.make_model(id=10, backend_parameters=["--no-enable-prefix-caching"])
+    res_rem_ok, warns_rem_ok = mup.resolve_incremental_model_update(
+        model_nopc, req_rem_no
+    )
+    assert res_rem_ok.all_values()["backend_parameters"] == []
+    assert warns_rem_ok == []
+
+    # --set-backend-parameter still replaces opposite boolean polarity via canonical key
+    req_set_no = mup.ModelUpdateRequest(
+        set_backend_parameters=("--no-enable-prefix-caching",)
+    )
+    res_set_no, warns_set_no = mup.resolve_incremental_model_update(
+        model_pc, req_set_no
+    )
+    assert res_set_no.all_values()["backend_parameters"] == [
+        "--no-enable-prefix-caching"
+    ]
+    assert warns_set_no == []

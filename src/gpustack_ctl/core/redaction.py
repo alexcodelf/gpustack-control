@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .value_utils import string_or_none
 
@@ -326,24 +326,40 @@ _PR_SET = frozenset(_PR.split("|"))
 _AUTH_STOPWORDS = _PR_SET | frozenset({"missing", "invalid", "expired"})
 _AUTH_PROSE_NOUNS = frozenset(
     {
-        "generation",
-        "classification",
-        "model",
-        "mismatch",
+        "algorithm",
+        "budget",
+        "cache",
         "check",
+        "classification",
         "count",
+        "embedding",
+        "embeddings",
+        "error",
+        "format",
+        "generation",
         "healing",
         "id",
         "ids",
-        "type",
-        "limit",
-        "budget",
-        "stream",
-        "length",
-        "size",
-        "cache",
-        "throughput",
+        "info",
         "latency",
+        "length",
+        "limit",
+        "mismatch",
+        "mode",
+        "model",
+        "policy",
+        "scheduler",
+        "server",
+        "size",
+        "status",
+        "stream",
+        "successfully",
+        "summary",
+        "throughput",
+        "type",
+        "verification",
+        "verified",
+        "warning",
     }
 )
 _ML_SAFE = frozenset(
@@ -362,15 +378,43 @@ _ML_SAFE = frozenset(
     }
 )
 _ML_DTYPES = frozenset(
-    {"bfloat16", "float16", "float32", "float64", "uint16", "uint32", "uint64"}
+    {
+        "bf16",
+        "bfloat16",
+        "float16",
+        "float32",
+        "float64",
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "fp16",
+        "fp32",
+        "fp8",
+        "fp8_e4m3",
+        "fp8_e5m2",
+        "int4",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+    }
 )
 _DP = rf"[A-Za-z_][A-Za-z0-9_-]*=(?:{_QV}|[^\s,\"'\\]+)"
+_DT = rf"(?:{_QV}|[^\s\"'\\),;\]}}]+)"
 _A0 = r"^\s*(?:-\s+)?(?:export\s+)?[\"']?([A-Za-z0-9_.-]+)[\"']?\s*(?:=|:(?=\s|$))\s*(.+?)\s*$"
 _A1 = r"(\\?\x22|\\?')([A-Za-z_][A-Za-z0-9_.-]*)\1(\s*:\s*)\1([^\x22'\\]*(?:\\.[^\x22'\\]*)*)\1"
 _A2 = rf"(^|[\s=,(;\[\"'{{:/])([A-Za-z_][A-Za-z0-9_.-]*)([ \t]*=[ \t]*)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
 _A2C = rf"(^|[\s=,(;\[\"'{{])([A-Za-z_][A-Za-z0-9_.-]*)(:[ \t]+)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
-_A4 = rf"\b(?:proxy-)?authorization\s*[:=]\s*(?:Digest\s+{_DP}(?:\s*,\s*{_DP})*|(?:Bearer|Basic|Token|Digest)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?:{_QV}|[^\s\"'\\),;\]}}]+))"
-_A5 = rf"\bBearer\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?!(?:{_PR})(?=[.,;:!?)]*(?:[\s\"',;)\]}}]|$)))(?:{_QV}|[^\s\"'\\),;\]}}]+)"
+_A4 = (
+    rf"\b(?:proxy-)?authorization\s*[:=]\s*"
+    rf"(?:Digest\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?:{_DP}|{_DT})(?:\s*,\s*(?:{_DP}|{_DT}))*"
+    rf"|(?:Bearer|Basic|Token)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$)){_DT})"
+)
+_A5 = rf"\bBearer\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?!(?:{_PR})(?=[.,;:!?)]*(?:[\s\"',;)\]}}]|$))){_DT}"
+_A5C = rf"\b(?:Bearer|Basic|(?-i:Token))\s*:\s*(?!{_RED}(?:[\s\"',;)\]}}]|$))(?!(?:{_PR}|missing|invalid|expired)(?=[.,;:!?)]*(?:[\s\"',;)\]}}]|$))){_DT}"
 _CFG_KV, _JKV, _LKV, _LCV, _EAH = (
     _C(_A0),
     _C(_A1),
@@ -380,6 +424,8 @@ _CFG_KV, _JKV, _LKV, _LCV, _EAH = (
 )
 _PKEY, _PS = _C(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), _C(r"[/\\._-]+")
 _URL = _C(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'\\\x00-\x1f\x7f]+")
+_URL_TRAIL_PUNCT = ".,;:!?)]}"
+_SLACK_WEBHOOK_PATH_RE = _C(r"/services/t[a-z0-9]+/", re.I)
 _TELEGRAM_BOT_PATH_RE = _C(r"/bot\d+:", re.I)
 _LFG = _C(r"(^|[\s\[({,;\"'])(--?[A-Za-z][A-Za-z0-9_.-]*)(?:=|\s+(?![-\s]))")
 _AN, _LQ = _C(r"--([A-Za-z][A-Za-z0-9_.-]*)"), _C(r'^(\\\\["\']|\\["\']|["\'])')
@@ -389,13 +435,13 @@ _IF = _C(r"(?:^|(?<=\s))(--?[A-Za-z0-9_.-]+)(?:=|\s+(?=-|\S))")
 CAMEL_BOUNDARY_RE = _C(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 KV_ASSIGNMENT_RE = _C(r"^([A-Za-z_][A-Za-z0-9_.-]*)=(.*)$")
 _DIG_M = _C(r"\bDigest\s+[A-Za-z_][A-Za-z0-9_-]*=", re.I)
-_URX = _C(rf"{_A4}|\bDigest\s+{_DP}(?:\s*,\s*{_DP})*|{_A5}", re.I)
+_URX = _C(rf"{_A4}|\bDigest\s+{_DP}(?:\s*,\s*{_DP})*|{_A5}|{_A5C}", re.I)
 _BARE_BT = _C(
     rf"\b(Basic|Token|Digest)\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))({_QV}|[^\s\"'\\),;\]}}]+)",
     re.I,
 )
 _AUTH_CONTEXT_RE = _C(
-    r"(?:\b(?:401|403|authorization|proxy-authorization|www-authenticate|rejected)\b|--header\b)",
+    r"(?:\b(?:401|403|authorization|proxy-authorization|www-authenticate|rejected|header)\b|(?:^|[\s(])-H\b|--header\b|[A-Za-z0-9_-]*auth[A-Za-z0-9_-]*\s*[:=])",
     re.I,
 )
 _OPAQUE_TOK_RE, _LOWER_HYPHEN_RE = (
@@ -491,7 +537,13 @@ def _argv_has_secrets(val, entry_url=False, raw=True):
         cont = cont and iv and s.endswith(",")
         if any(is_sensitive_field(m[1]) for m in _AN.finditer(entry)):
             return True
-        if (m := _FKV.match(s)) and _scan_rhs(_unquote(m[2].strip())[1], urls=raw)[1]:
+        if (m := _FKV.match(s)) and (
+            _scan_rhs(_unquote(m[2].strip())[1], urls=raw)[1]
+            or (
+                bool(_AUTH_CONTEXT_RE.search(m[1]))
+                and _has_inline_auth(f"{m[1]} {_unquote(m[2].strip())[1]}", strict=True)
+            )
+        ):
             return True
         for m in _IF.finditer(entry):
             rs = (entry.find("=", m.start()) + 1) if "=" in m[0] else m.end() - 1
@@ -511,7 +563,10 @@ def _argv_has_secrets(val, entry_url=False, raw=True):
         if isinstance(nxt, str) and _BF.fullmatch(s):
             ns = nxt.strip()
             if ns[:1] in "\"'" or not ns.startswith("-"):
-                nh = raw and _has_inline_auth(nxt, strict=True)
+                nh = (raw and _has_inline_auth(nxt, strict=True)) or (
+                    bool(_AUTH_CONTEXT_RE.search(s))
+                    and _has_inline_auth(f"{s} {nxt}", strict=True)
+                )
                 if _scan_rhs(nxt, urls=raw)[1] or nh:
                     return True
                 cont = ns.endswith(",")
@@ -575,11 +630,9 @@ def _should_redact_bare_auth(
         return False
     tok = unq.rstrip(".,:;)]}\"'")
     low = tok.lower()
-    if not tok or low in _AUTH_STOPWORDS:
+    if not tok or low in _AUTH_STOPWORDS or low in _ML_DTYPES:
         return False
     if _is_bare_secret_token(sch, raw_tok):
-        return True
-    if strict:
         return True
     line_start = text.rfind("\n", 0, m.start()) + 1
     line_end = text.find("\n", m.end())
@@ -589,11 +642,13 @@ def _should_redact_bare_auth(
     line_suffix = text[m.end() : line_end]
     if _AUTH_CONTEXT_RE.search(line_prefix):
         return True
-    if raw_sch == "token":
+    if low in _AUTH_PROSE_NOUNS:
         return False
-    if not line_prefix.strip() and not line_suffix.strip():
-        return True
-    return not (low in _AUTH_PROSE_NOUNS and line_suffix.strip())
+    if strict:
+        return bool(raw_sch[0].isupper())
+    return bool(
+        raw_sch[0].isupper() and not line_prefix.strip() and not line_suffix.strip()
+    )
 
 
 def _sub_bare_bt(text: str, *, strict: bool = False) -> str:
@@ -616,13 +671,25 @@ def has_inline_auth_scheme(text: str) -> bool:
     return _has_inline_auth(text, strict=False)
 
 
+def _split_url_trailing_punct(raw: str) -> tuple[str, str]:
+    end = len(raw)
+    while end > 0 and raw[end - 1] in _URL_TRAIL_PUNCT:
+        if raw[end - 1] == ")" and raw[:end].count("(") >= raw[:end].count(")"):
+            break
+        end -= 1
+    return raw[:end], raw[end:]
+
+
 def has_credential_url(text: str, *, include_query: bool = True) -> bool:
-    """Return True when text contains a URL with credentials or query/fragment."""
+    """Return True when text contains a URL with credentials, secret path, or query/fragment."""
     for m in _URL.finditer(text):
+        raw_url, _ = _split_url_trailing_punct(m[0])
         p = None
         with suppress(ValueError):
-            p = urlsplit(m[0])
+            p = urlsplit(raw_url)
         if not p or p.username is not None or p.password is not None:
+            return True
+        if _url_path_has_secret(p.path):
             return True
         if include_query and (not p.scheme or not p.netloc or p.query or p.fragment):
             return True
@@ -829,15 +896,21 @@ def redact_error_payload(payload: Any) -> Any:
 def _url_path_has_secret(path: str) -> bool:
     if not path:
         return False
-    if "/services/T" in path or _TELEGRAM_BOT_PATH_RE.search(path):
+    decoded = path
+    for _ in range(2):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if _SLACK_WEBHOOK_PATH_RE.search(decoded) or _TELEGRAM_BOT_PATH_RE.search(decoded):
         return True
-    for raw_seg in path.split("/"):
+    for raw_seg in decoded.split("/"):
         if not raw_seg:
             continue
         seg = raw_seg.lower()
         if (
             seg.startswith(TOKEN_PREFIXES)
-            or seg in {"token", "secret", "webhooks"}
+            or seg in {"token", "tokens", "secret", "secrets", "webhooks"}
             or seg.endswith(_BAD_EXT)
         ):
             return True
@@ -845,18 +918,19 @@ def _url_path_has_secret(path: str) -> bool:
 
 
 def _public_url(m: re.Match[str], keep: bool = False) -> str:
+    raw_url, trail = _split_url_trailing_punct(m[0])
     with suppress(ValueError):
-        p = urlsplit(m[0])
+        p = urlsplit(raw_url)
         host = p.netloc.rsplit("@", 1)[-1]
         if p.scheme and host:
             if not keep:
-                return f"{p.scheme}://{host}"
+                return f"{p.scheme}://{host}{trail}"
             if p.username is not None or p.password is not None:
-                return "[REDACTED_URL]"
+                return f"[REDACTED_URL]{trail}"
             if _url_path_has_secret(p.path):
-                return f"{p.scheme}://{host}"
-            return f"{p.scheme}://{host}{p.path}"
-    return "[REDACTED_URL]"
+                return f"{p.scheme}://{host}{trail}"
+            return f"{p.scheme}://{host}{p.path}{trail}"
+    return f"[REDACTED_URL]{trail}"
 
 
 def _redact_url_str(text: str, keep: bool) -> str:

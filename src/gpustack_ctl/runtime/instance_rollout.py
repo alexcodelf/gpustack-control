@@ -448,6 +448,41 @@ def _require_completed_generations(record, instances):
         _blocked("rollout_generation_unverified")
 
 
+def _verify_cold_start_instances(ch: M, ar: M, res: D) -> None:
+    insts = res.get("instances") or ()
+    if not insts:
+        _blocked("runtime_generation_unverified", status="unknown")
+    ver = ar.get("verification") if _map(ar) else None
+    pre_ids = ver.get("pre_existing_instance_ids") if _map(ver) else None
+    if isinstance(pre_ids, list):
+        pre_set = set(pre_ids)
+        for inst in insts:
+            gen = inst.get("generation") if _map(inst) else None
+            iid = (
+                gen.get("id")
+                if _map(gen)
+                else (inst.get("instance_id") if _map(inst) else None)
+            )
+            if iid is None or iid in pre_set:
+                _blocked("runtime_generation_unverified", status="unknown")
+        return
+    try:
+        plan_ts = _dc.parse_plan_timestamp(ch.get("created_at"), field="created_at")
+    except _er.ValidationError:
+        _blocked("runtime_generation_unverified", status="unknown")
+    for inst in insts:
+        gen = inst.get("generation") if _map(inst) else None
+        raw_ts = gen.get("created_at") if _map(gen) else None
+        if not isinstance(raw_ts, str) or not raw_ts:
+            _blocked("runtime_generation_unverified", status="unknown")
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        except ValueError:
+            _blocked("runtime_generation_unverified", status="unknown")
+        if dt.tzinfo is None or dt.astimezone(UTC) < plan_ts:
+            _blocked("runtime_generation_unverified", status="unknown")
+
+
 def verify_runtime_configuration(client: Any, **o) -> D:
     """Select replacement or fresh-current evidence without causing a restart."""
     path, plan, ar, dl = o["path"], o["plan"], o["applied_result"], o.get("deadline")
@@ -466,6 +501,8 @@ def verify_runtime_configuration(client: Any, **o) -> D:
     res = observe_current_runtime(client, identity=ti, revision=rev, deadline=dl)
     if res.get("status") not in _re.VERIFIED_RUNTIME_STATUSES:
         _blocked("runtime_generation_unverified", status="unknown")
+    if cb_cfg.get("replicas") == 0 and ch.get("changes"):
+        _verify_cold_start_instances(ch, ar, res)
     return res
 
 

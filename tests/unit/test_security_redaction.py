@@ -647,3 +647,164 @@ def test_url_path_redaction_and_inline_auth_fail_closed() -> None:
         assert redaction.scrub_log_text(prose_line) == prose_line, prose_line
         assert not redaction.has_inline_auth_scheme(prose_line), prose_line
         assert not redaction.object_contains_secrets({"notes": prose_line}), prose_line
+
+
+def test_bare_auth_prose_precision_and_url_auth_edge_cases() -> None:
+    # P1-R1: Prose phrases, ML dtypes, and lowercase carrier values must not false-positive.
+    for prose_line in (
+        "Using basic scheduler",
+        "Verified shard digest successfully",
+        "Token embeddings initialized",
+        "INFO worker-1 Token embeddings initialized",
+        "token float8_e4m3fn",
+        "token float8_e5m2",
+        "token fp8_e4m3",
+        "token bf16",
+        "token int4",
+        "token uint8",
+        "Basic check.",
+        '{"mode": "basic mode"}',
+        "python3 -m srv --mode 'basic server'",
+    ):
+        assert redaction.scrub_log_text(prose_line) == prose_line, prose_line
+        assert not redaction.has_inline_auth_scheme(prose_line), prose_line
+        assert not redaction.object_contains_secrets({"notes": prose_line}), prose_line
+
+    assert not redaction.object_contains_secrets({"mode": "basic mode"})
+    assert not redaction.object_contains_secrets({"LOG_STYLE": "basic format"})
+    assert not redaction.object_contains_secrets(
+        {"cache_config": {"env": {"LOG_STYLE": "basic format"}}}
+    )
+    assert redaction.redact_sensitive_fields(
+        {"cache_config": {"env": {"LOG_STYLE": "basic format"}}}
+    ) == {"cache_config": {"env": {"LOG_STYLE": "basic format"}}}
+    assert not redaction.has_credential_arguments(
+        "python3 -m srv --mode 'basic server'"
+    )
+    assert not redaction.object_contains_secrets(
+        {"command": "python3 -m srv --mode 'basic server'"}
+    )
+    assert not redaction.object_contains_secrets(
+        {"arguments": ["--mode", "basic custom"]}
+    )
+
+    # P1-9: Trailing punctuation on URLs is preserved outside redaction.
+    assert (
+        redaction.redact_url_credentials(
+            "(https://files.example/certs/server.pem)", preserve_locations=True
+        )
+        == "(https://files.example)"
+    )
+    assert (
+        redaction.redact_url_credentials(
+            "fetch https://files.example/home/.netrc.", preserve_locations=True
+        )
+        == "fetch https://files.example."
+    )
+    assert (
+        redaction.scrub_log_text(
+            "(https://files.example/certs/server.pem)", preserve_url_locations=True
+        )
+        == "(https://files.example)"
+    )
+    assert (
+        redaction.scrub_public_text("fetch https://files.example/home/.netrc.")
+        == "fetch https://files.example."
+    )
+    assert (
+        redaction.redact_url_credentials(
+            "https://en.wikipedia.org/wiki/Foo_(bar)", preserve_locations=True
+        )
+        == "https://en.wikipedia.org/wiki/Foo_(bar)"
+    )
+    assert (
+        redaction.redact_url_credentials(
+            "(https://en.wikipedia.org/wiki/Foo_(bar)).", preserve_locations=True
+        )
+        == "(https://en.wikipedia.org/wiki/Foo_(bar))."
+    )
+    assert redaction.has_credential_url(
+        "(https://files.example/certs/server.pem)", include_query=False
+    )
+
+    # P1-9: Percent-encoded and case-insensitive secret URL paths.
+    for encoded_url, expected_origin in (
+        ("https://vault.example/v1/%74oken/abc123", "https://vault.example"),
+        ("https://vault.example/v1/%2573ecret/data/db", "https://vault.example"),
+        ("https://vault.example/v1/TOKENS/abc123", "https://vault.example"),
+        ("https://vault.example/v1/SECRETS/data/db", "https://vault.example"),
+        ("https://files.example/certs/server%2epem", "https://files.example"),
+        (
+            (
+                "https://hooks.slack.com/services/"
+                + "t00000000/b00000000/xxxxxxxxxxxxxxxx"
+            ),
+            "https://hooks.slack.com",
+        ),
+        (
+            ("https://api.telegram.org/bot" + "123456%3AAAHdqTcvCH1vGWJxf/sendMessage"),
+            "https://api.telegram.org",
+        ),
+    ):
+        assert (
+            redaction.redact_url_credentials(encoded_url, preserve_locations=True)
+            == expected_origin
+        ), encoded_url
+        assert redaction.has_credential_url(encoded_url, include_query=False), (
+            encoded_url
+        )
+
+    # P1-9: has_credential_url detects secret-bearing paths in objects and arguments.
+    assert redaction.object_contains_secrets(
+        {
+            "hook": (
+                "https://api.telegram.org/bot" + "123456:AAHdqTcvCH1vGWJxf/sendMessage"
+            )
+        }
+    )
+    assert (
+        redaction.redact_sensitive_fields(
+            {
+                "arguments": [
+                    (
+                        "--webhook=https://hooks.slack.com/services/"
+                        + "T000/B000/secret-hook"
+                    )
+                ]
+            }
+        )
+        == {}
+    )
+
+    # P1-9: Extended auth context (-H, header, *auth*:=), colon-form schemes, multi-part Digest.
+    for raw_line, expected_line in (
+        (
+            'curl -H "X-Custom-Auth: token hunter2"',
+            'curl -H "X-Custom-Auth: [REDACTED_CREDENTIAL]"',
+        ),
+        (
+            "X-Custom-Auth: token hunter2",
+            "X-Custom-Auth: [REDACTED_CREDENTIAL]",
+        ),
+        ("header: Basic mypass", "header: [REDACTED_CREDENTIAL]"),
+        ('-H "Basic mypass"', '-H "[REDACTED_CREDENTIAL]"'),
+        ("Basic: dXNlcjpwYXNz", "[REDACTED_CREDENTIAL]"),
+        ("Bearer: tok123", "[REDACTED_CREDENTIAL]"),
+        ("Token: mysecret", "[REDACTED_CREDENTIAL]"),
+        ("Authorization: Digest opaque1, opaque2", "[REDACTED_CREDENTIAL]"),
+        ("Proxy-Authorization: Digest opaque1, opaque2", "[REDACTED_CREDENTIAL]"),
+        ("Authorization: Digest username=a, opaque2", "[REDACTED_CREDENTIAL]"),
+    ):
+        assert redaction.scrub_log_text(raw_line) == expected_line, raw_line
+        assert redaction.redact_url_credentials(raw_line) == expected_line, raw_line
+        assert redaction.has_inline_auth_scheme(raw_line) is True, raw_line
+
+    assert (
+        redaction.redact_error_payload("Authorization: Digest opaque1, opaque2")
+        == "[REDACTED_CREDENTIAL]"
+    )
+    assert redaction.object_contains_secrets({"notes": "Basic: dXNlcjpwYXNz"}) is True
+    assert (
+        redaction.scrub_log_text("Basic: [REDACTED_CREDENTIAL]")
+        == "Basic: [REDACTED_CREDENTIAL]"
+    )

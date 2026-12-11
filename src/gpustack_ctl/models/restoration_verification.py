@@ -152,11 +152,15 @@ def verify_restoration(
         if not (rname := cid.get("effective_name") or cid.get("route_name")):
             _blk("restore_route_name_unknown", "unknown")
         ad.validate_restricted_inference_key(inference_api_key)
-        rep["verification_phase"] = "runtime_before"
-        _vprog("runtime_before", "Observing pre-smoke runtime evidence.")
         rt_kw = {"path": rfile, "plan": chk, "applied_result": ar}
-        rt = _ir.verify_runtime_configuration(client, **rt_kw)
-        rep["runtime_configuration"], rep["verification_phase"] = rt, "readiness"
+        ce_chk = assess_change_effect(
+            chk.get("configuration_before"), chk.get("configuration_after")
+        )
+        if not rfile and ce_chk["instance_replacement_required"]:
+            rep["verification_phase"] = "runtime_before"
+            _vprog("runtime_before", "Observing pre-smoke runtime evidence.")
+            _ir.verify_runtime_configuration(client, **rt_kw)
+        rep["verification_phase"] = "readiness"
         dn, rid = cid.get("route_name") or rname, ident["route_id"]
         wkw = {"initial_model": m, "default_route_name": dn, "expected_route_id": rid}
         wkw |= {"progress_callback": cb, "timeout_seconds": to, "interval_seconds": iv}
@@ -167,6 +171,10 @@ def verify_restoration(
         if not (ok_w and ok_m) or rdn.get("route", {}).get("route_id") != rid:
             _blk("restore_readiness_unverified", "unknown")
         _observe(ad, chk, conn, read_timeout_s=obs_to)
+        rep["verification_phase"] = "runtime_before"
+        _vprog("runtime_before", "Observing pre-smoke runtime evidence.")
+        rt = _ir.verify_runtime_configuration(client, **rt_kw)
+        rep["runtime_configuration"] = rt
         rep["verification_phase"] = "smoke"
         _vprog("smoke", "Running verification inference smoke.")
         skw = {"management_base_url": management_base_url, "route_name": rname}

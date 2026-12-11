@@ -47,7 +47,7 @@ _PKW["type_error_message"] = _VMSGS["p_f_type"]
 
 
 _LEGACY_BP_OPT = re.compile(
-    r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:(?:=|[ \t]+)(.*))?",
+    r"--([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)(?:=(.*)|[ \t]+(\S.*))?",
     re.A,
 )
 
@@ -213,7 +213,7 @@ def _bp_canon(name: str) -> str:
 
 
 def _parse_bp_option(
-    raw: Any, *, allow_value: bool = True, field: str
+    raw: Any, *, allow_value: bool = True, field: str, canonicalize: bool = True
 ) -> tuple[str, str | None]:
     msg_k = "bp_item" if field == "set_backend_parameters" else "bp_rem"
     _vr(
@@ -225,10 +225,29 @@ def _parse_bp_option(
     _vr(m is None, msg_k, field=field)
     name, arg = m.groups()
     _vr(not allow_value and arg is not None, "bp_rem", field=field, parameter=raw)
-    return _bp_canon(name), arg
+    return (_bp_canon(name) if canonicalize else name), arg
 
 
-def _validate_bp_security_and_limits(values: list[str], backend: Any) -> None:
+def legacy_space_backend_parameters(values: Any) -> frozenset[str]:
+    """Return existing '--flag value' legacy tokens present in a parameter list."""
+    if not isinstance(values, list):
+        return frozenset()
+    return frozenset(
+        s
+        for s in values
+        if isinstance(s, str)
+        and _cfg._OPTION.fullmatch(s) is None
+        and _cfg._LEGACY_OPT_SPACE.fullmatch(s) is not None
+    )
+
+
+def _validate_bp_security_and_limits(
+    values: list[str],
+    backend: Any,
+    *,
+    allow_legacy_space: bool = False,
+    allowed_legacy_parameters: frozenset[str] = frozenset(),
+) -> None:
     issue = _cfg.backend_parameters_issue(values, backend)
     if issue in {"redacted_secret", "unsafe_value"}:
         raise _err("bp_sec", issue, field="backend_parameters")
@@ -246,8 +265,9 @@ def _validate_bp_security_and_limits(values: list[str], backend: Any) -> None:
         if not bad_el and ok_b and _cfg.backend_parameter_items(values) is not None:
             raise _err("bp_cc", issue, field="backend_parameters")
         raise _err("bp_inv", issue, field="backend_parameters")
-    if any(
+    if not allow_legacy_space and any(
         isinstance(s, str)
+        and s not in allowed_legacy_parameters
         and _cfg._OPTION.fullmatch(s) is None
         and _cfg._LEGACY_OPT_SPACE.fullmatch(s) is not None
         for s in values
@@ -259,7 +279,8 @@ def _norm_legacy_bp_tok(tok: str) -> str:
     if _cfg._OPTION.fullmatch(tok) is not None:
         return tok
     if (m := _LEGACY_BP_OPT.fullmatch(tok)) is not None:
-        name, arg = m.groups()
+        name, eq_arg, sp_arg = m.groups()
+        arg = eq_arg if eq_arg is not None else sp_arg
         if arg is not None:
             return f"--{name}={arg}"
     return tok
@@ -287,9 +308,9 @@ def _validate_env_security_and_limits(
 
 
 def _span_matches_removal(
-    toks: list[str], canon: str | None, rem_canon: str, rem_arg: str | None
+    toks: list[str], raw_name: str | None, rem_name: str, rem_arg: str | None
 ) -> bool:
-    if canon != rem_canon:
+    if raw_name != rem_name:
         return False
     if rem_arg is None:
         return True
@@ -327,8 +348,17 @@ class ModelUpdateRequest:
     set_env: Mapping[str, str] = dataclass_field(default_factory=dict)
     unset_env: tuple[str, ...] = ()
     _bp_validated: InitVar[bool] = dataclass_field(default=False, kw_only=True)
+    allow_legacy_space: InitVar[bool] = dataclass_field(default=False, kw_only=True)
+    allowed_legacy_parameters: InitVar[frozenset[str]] = dataclass_field(
+        default=frozenset(), kw_only=True
+    )
 
-    def __post_init__(self, _bp_validated: bool):
+    def __post_init__(
+        self,
+        _bp_validated: bool,
+        allow_legacy_space: bool,
+        allowed_legacy_parameters: frozenset[str],
+    ):
         _vr(not isinstance(self.values, Mapping), "req_obj", field="overrides")
         _vr(not isinstance(self.patch, Mapping), "patch_obj", field="patch")
         bad_sbp = not isinstance(self.set_backend_parameters, (list, tuple))
@@ -396,7 +426,12 @@ class ModelUpdateRequest:
         if (bp_val := merged.get("backend_parameters")) is not None and not (
             sbp or rbp or _bp_validated
         ):
-            _validate_bp_security_and_limits(bp_val, None)
+            _validate_bp_security_and_limits(
+                bp_val,
+                None,
+                allow_legacy_space=allow_legacy_space,
+                allowed_legacy_parameters=frozenset(allowed_legacy_parameters),
+            )
         _vr(
             "backend_parameters" in merged and bool(sbp or rbp),
             "bp_inc_confl",
@@ -452,36 +487,40 @@ def resolve_incremental_model_update(
             or any(not isinstance(x, str) for x in cur_raw)
         )
         _vr(bad_cur, "bp_inv", "invalid_backend_parameters", field="backend_parameters")
-        spans: list[tuple[list[str], str | None]] = []
+        spans: list[tuple[list[str], str | None, str | None]] = []
         cur_list = list(cur_raw) if isinstance(cur_raw, list) else []
         i = 0
         while i < len(cur_list):
             tok = cur_list[i]
             if (m := _LEGACY_BP_OPT.fullmatch(tok)) is not None:
-                name, arg = m.groups()
+                name, eq_arg, sp_arg = m.groups()
+                arg = eq_arg if eq_arg is not None else sp_arg
                 cn = _bp_canon(name)
                 if (
                     arg is None
                     and i + 1 < len(cur_list)
                     and not cur_list[i + 1].startswith("--")
                 ):
-                    spans.append(([tok, cur_list[i + 1]], cn))
+                    spans.append(([tok, cur_list[i + 1]], name, cn))
                     i += 2
                 else:
-                    spans.append(([tok], cn))
+                    spans.append(([tok], name, cn))
                     i += 1
             else:
-                spans.append(([tok], None))
+                spans.append(([tok], None, None))
                 i += 1
         removed_any = False
         for rem_raw in request.remove_backend_parameters:
-            rk, rarg = _parse_bp_option(
-                rem_raw, allow_value=True, field="remove_backend_parameters"
+            rname, rarg = _parse_bp_option(
+                rem_raw,
+                allow_value=True,
+                field="remove_backend_parameters",
+                canonicalize=False,
             )
             kept = [
-                (toks, c)
-                for toks, c in spans
-                if not _span_matches_removal(toks, c, rk, rarg)
+                (toks, rn, c)
+                for toks, rn, c in spans
+                if not _span_matches_removal(toks, rn, rname, rarg)
             ]
             if len(kept) == len(spans):
                 safe_p = (
@@ -501,29 +540,31 @@ def resolve_incremental_model_update(
             sk, _ = _parse_bp_option(
                 set_raw, allow_value=True, field="set_backend_parameters"
             )
-            idx = next((j for j, (_, c) in enumerate(spans) if c == sk), None)
+            sname, _ = _parse_bp_option(
+                set_raw,
+                allow_value=True,
+                field="set_backend_parameters",
+                canonicalize=False,
+            )
+            idx = next((j for j, (_, _, c) in enumerate(spans) if c == sk), None)
             if idx is None:
-                spans.append(([set_raw], sk))
+                spans.append(([set_raw], sname, sk))
             else:
                 spans = [
-                    ([set_raw], sk) if j == idx else (toks, c)
-                    for j, (toks, c) in enumerate(spans)
+                    ([set_raw], sname, sk) if j == idx else (toks, rn, c)
+                    for j, (toks, rn, c) in enumerate(spans)
                     if j == idx or c != sk
                 ]
-        merged_bp = [t for toks, _ in spans for t in toks]
+        merged_bp = [t for toks, _, _ in spans for t in toks]
         if cur_raw is None and not request.set_backend_parameters and not removed_any:
             vals["backend_parameters"] = None
         else:
             vals["backend_parameters"] = merged_bp
             backend = gf(model, "backend", None)
-            if (
-                len(merged_bp) > 128
-                or any(_cfg._ctl(s) for s in merged_bp)
-                or sum(map(len, merged_bp)) > 8192
-            ):
-                _validate_bp_security_and_limits(merged_bp, backend)
-            check_bp = [_norm_legacy_bp_tok(t) for t in merged_bp]
-            _validate_bp_security_and_limits(check_bp, backend)
+            allowed_legacy = legacy_space_backend_parameters(cur_list)
+            _validate_bp_security_and_limits(
+                merged_bp, backend, allowed_legacy_parameters=allowed_legacy
+            )
     if request.set_env or request.unset_env:
         cur_env_raw = gf(model, "env", None)
         _vr(
@@ -709,7 +750,9 @@ def build_model_update_payload(model, *, overrides=None):
         if "backend" in norm
         else None
     )
-    be_sw = be_new is not None and be_new != be
+    be_norm = be.strip().lower() if isinstance(be, str) else None
+    be_new_norm = be_new.strip().lower() if isinstance(be_new, str) else None
+    be_sw = be_new_norm is not None and be_new_norm != be_norm
     cur_bv = bool(gf(model, "backend_version"))
     cur_img = bool(gf(model, "image_name"))
     clr_bv = "backend_version" in norm and norm["backend_version"] is None

@@ -1649,3 +1649,256 @@ def test_non_vllm_backend_mismatch_with_vllm_instance_and_unverified_fields() ->
     assert "image_name" in unverified
     assert "gpu_selector" in unverified
     assert "cpu_offloading" in unverified
+
+
+def test_cold_start_rejects_lingering_pre_existing_instance() -> None:
+    from datetime import UTC
+
+    s = _svc()
+    s.models[10]["replicas"] = 0
+    s.models[10]["ready_replicas"] = 0
+    s.instances[20] = _f.make_instance(
+        id=20, state="running", created_at="2020-01-01T00:00:00Z"
+    )
+    pl = dc.build_model_change_plan(
+        s.client,
+        selector=mo.ModelSelector(model_id=10),
+        changes={"replicas": 1},
+        server_url=s.base_url,
+        organization_id=None,
+    )[0]
+    rc = dc.apply_model_change_plan(
+        s.client, plan=pl, confirmed=True, expected_url=s.base_url
+    )[0]
+    assert rc["verification"]["pre_existing_instance_ids"] == [20]
+    s.models[10]["ready_replicas"] = 1
+
+    # Lingering pre-existing instance id=20 must be rejected via pre_existing_instance_ids.
+    err_pre = _fail(
+        _U,
+        ir.verify_runtime_configuration,
+        s.client,
+        path=None,
+        plan=pl,
+        applied_result=rc,
+    )
+    assert err_pre.details["reason"] == "runtime_generation_unverified"
+
+    # Fresh instance id=21 passes when pre_existing_instance_ids is recorded.
+    s.instances.clear()
+    s.instances[21] = _f.make_instance(
+        id=21, state="running", created_at="2020-01-01T00:00:00Z"
+    )
+    s.logs_by_instance[21] = _LM
+    res_ok = ir.verify_runtime_configuration(
+        s.client, path=None, plan=pl, applied_result=rc
+    )
+    assert res_ok["status"] == "matched"
+
+    # Fallback when pre_existing_instance_ids is absent from receipt: reject created_at < plan.created_at.
+    rc_no_pre = {
+        **rc,
+        "verification": {
+            k: v
+            for k, v in rc["verification"].items()
+            if k != "pre_existing_instance_ids"
+        },
+    }
+    err_ts = _fail(
+        _U,
+        ir.verify_runtime_configuration,
+        s.client,
+        path=None,
+        plan=pl,
+        applied_result=rc_no_pre,
+    )
+    assert err_ts.details["reason"] == "runtime_generation_unverified"
+
+    # Fallback succeeds once instance created_at >= plan.created_at.
+    s.instances[21]["created_at"] = (
+        datetime.now(UTC) + timedelta(seconds=60)
+    ).isoformat()
+    res_fb = ir.verify_runtime_configuration(
+        s.client, path=None, plan=pl, applied_result=rc_no_pre
+    )
+    assert res_fb["status"] == "matched"
+
+
+def test_cold_start_verify_restoration_waits_for_starting_instance() -> None:
+    from gpustack_ctl.models import restoration_verification as rv
+
+    s = _svc()
+    s.models[10]["replicas"] = 0
+    s.models[10]["ready_replicas"] = 0
+    s.instances.clear()
+    pl = dc.build_model_change_plan(
+        s.client,
+        selector=mo.ModelSelector(model_id=10),
+        changes={"replicas": 1},
+        server_url=s.base_url,
+        organization_id=None,
+    )[0]
+    rc = dc.apply_model_change_plan(
+        s.client, plan=pl, confirmed=True, expected_url=s.base_url
+    )[0]
+    s.models[10]["ready_replicas"] = 0
+    s.instances[21] = _f.make_instance(id=21, state="starting")
+    s.logs_by_instance[21] = _LM
+
+    polls = {"n": 0}
+
+    def _inst_list(_r: httpx.Request) -> httpx.Response:
+        polls["n"] += 1
+        if polls["n"] >= 2:
+            s.instances[21]["state"] = "running"
+            s.models[10]["ready_replicas"] = 1
+        items = list(s.instances.values())
+        pg = {"page": 1, "perPage": 100, "total": len(items), "totalPage": 1}
+        return httpx.Response(200, json={"items": items, "pagination": pg})
+
+    s.status_overrides[("GET", "/v2/model-instances")] = _inst_list
+    phases: list[str] = []
+    res, _ = rv.verify_restoration(
+        s.client,
+        plan=pl,
+        applied_result=rc,
+        management_base_url=s.base_url,
+        inference_api_key="inf-secret-value",
+        allow_model_change=True,
+        wait_timeout_seconds=10.0,
+        wait_interval_seconds=0.01,
+        progress_callback=lambda ev: phases.append(str(ev.get("phase"))),
+    )
+    assert res["runtime_success"] is True
+    assert res["readiness"]["wait"]["completed"] is True
+    assert res["runtime_configuration"]["status"] == "matched"
+    assert res["smoke"]["smoke_success"] is True
+    assert polls["n"] >= 2
+    assert phases.index("runtime_before") < phases.index("smoke")
+
+    # Fail-fast when instance replacement is required and rollout_file is omitted.
+    s_rep = _svc()
+    pl_rep, rc_rep = _cp(s_rep)
+    s_rep.models[10]["ready_replicas"] = 0
+    s_rep.instances[20]["state"] = "starting"
+    err_rep = _fail(
+        _U,
+        rv.verify_restoration,
+        s_rep.client,
+        plan=pl_rep,
+        applied_result=rc_rep,
+        management_base_url=s_rep.base_url,
+        inference_api_key="inf-secret-value",
+        allow_model_change=True,
+        wait_timeout_seconds=10.0,
+        wait_interval_seconds=0.01,
+    )
+    assert err_rep.details["reason"] == "runtime_rollout_evidence_required"
+
+
+def test_unverified_runtime_fields_excludes_disabled_and_shares_scheduling() -> None:
+    cfg_disabled = {
+        "backend": "sglang",
+        "speculative_config": {"enabled": False, "algorithm": "eagle"},
+        "extended_kv_cache": {"enabled": False, "ram_ratio": 1.5},
+        "placement_strategy": "spread",
+        "scaling_schedule": {"enabled": False},
+    }
+    assert re_m.unverified_runtime_fields(cfg_disabled) == []
+
+    shared_cfg = {
+        "image_name": "custom/engine:v1",
+        "cpu_offloading": True,
+        "distributed_inference_across_workers": True,
+        "distributable": True,
+        "worker_selector": {"role": "gpu"},
+        "gpu_selector": {"gpu_ids": ["11-0"]},
+        "gpu_type_selector": {"vendor": "nvidia"},
+        "placement_strategy": "binpack",
+        "scaling_schedule": {"enabled": True},
+        "generic_proxy": True,
+        "native_anthropic_api": True,
+    }
+    expected_shared = {
+        "image_name",
+        "cpu_offloading",
+        "distributed_inference_across_workers",
+        "distributable",
+        "worker_selector",
+        "gpu_selector",
+        "gpu_type_selector",
+        "placement_strategy",
+        "scaling_schedule",
+        "generic_proxy",
+        "native_anthropic_api",
+    }
+    for bk in ("vllm", "sglang"):
+        got = set(re_m.unverified_runtime_fields({"backend": bk, **shared_cfg}))
+        assert expected_shared <= got, (bk, got)
+
+    # Duplicate space-separated parameters trigger fallback; parameter values must not leak.
+    dup_bp = ["--tp-size 4", "--tp-size 8", "--mem-fraction-static=0.9"]
+    unv_dup = re_m.unverified_runtime_fields(
+        {"backend": "sglang", "backend_parameters": dup_bp}
+    )
+    assert unv_dup == [
+        "backend_parameters.mem-fraction-static",
+        "backend_parameters.tp-size",
+    ]
+
+
+def test_non_vllm_instance_evidence_unknown_when_backend_or_pinned_version_missing() -> (
+    None
+):
+    from gpustack_ctl.deploy import deployment_identity as di
+    from gpustack_ctl.models import configuration_identity as ci
+
+    s = _svc(bps=[])
+    s.models[10]["backend"] = "sglang"
+    s.models[10]["backend_version"] = None
+    s.instances[20] = _f.make_instance(id=20, state="running")
+    s.instances[20]["backend"] = None
+    rev = ci.configuration_revision(s.models[10])
+    _, id_sg = di.observe_deployment_identity(
+        s.adapter,
+        model_id=10,
+        route_id=7,
+        server_url=s.base_url,
+        organization_id=None,
+        require_unique_target=True,
+    )
+
+    # Missing instance backend when model backend is known -> unknown, not generation_verified.
+    err_bk = _fail(
+        _U, re_m.observe_current_runtime, s.client, identity=id_sg, revision=rev
+    )
+    assert err_bk.details["reason"] == "runtime_configuration_unknown"
+    ev_bk = err_bk.details["evidence"]
+    assert ev_bk["status"] == "unknown"
+    assert "backend" in ev_bk["unknown_fields"]
+    gen_bk = next(c for c in ev_bk["checks"] if c["field"] == "instance_generation")
+    assert gen_bk["status"] == "unknown"
+
+    # Pinned backend_version unobserved on instance -> unknown with backend_version in unknown_fields.
+    s.models[10]["backend_version"] = "0.4.6"
+    s.instances[20]["backend"] = "sglang"
+    s.instances[20]["backend_version"] = None
+    s.instances[20]["api_detected_backend_version"] = None
+    rev_bv = ci.configuration_revision(s.models[10])
+    err_bv = _fail(
+        _U, re_m.observe_current_runtime, s.client, identity=id_sg, revision=rev_bv
+    )
+    assert err_bv.details["reason"] == "runtime_configuration_unknown"
+    ev_bv = err_bv.details["evidence"]
+    assert ev_bv["status"] == "unknown"
+    assert "backend_version" in ev_bv["unknown_fields"]
+    gen_bv = next(c for c in ev_bv["checks"] if c["field"] == "instance_generation")
+    assert gen_bv["status"] == "unknown"
+
+    # allow_unverified=True returns unverified result instead of claiming generation_verified.
+    unv = re_m.observe_current_runtime(
+        s.client, identity=id_sg, revision=rev_bv, allow_unverified=True
+    )
+    assert unv["status"] == "unverified"
+    assert unv["instances"][0]["status"] == "unknown"
+    assert "backend_version" in unv["instances"][0]["unknown_fields"]
