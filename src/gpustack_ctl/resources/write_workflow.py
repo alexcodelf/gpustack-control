@@ -99,13 +99,14 @@ def pos_id(val: Any) -> int | None:
 
 def same_id(item: Any, iid: int) -> bool:
     """Check whether item's id matches iid."""
-    return in_(item, "id") == iid
+    return (
+        (obs := pos_id(gf(item, "id"))) is not None and type(iid) is int and obs == iid
+    )
 
 
 def org_matches(req_o: Any, owner: Any) -> bool:
     """Compare requested org ID and resource owner_principal_id safely."""
-    no = VU.normalize_positive_org_id
-    r, o = no(req_o), no(owner)
+    r, o = VU.normalize_positive_org_id(req_o), pos_id(owner)
     return r is not None and o is not None and r == o
 
 
@@ -356,9 +357,9 @@ def require_route_write_scope(adapter: Any, route: Any, *, route_id: int) -> Non
     """Refuse a write when the route owner does not match the requested org."""
     if adapter.requested_organization_id() is None:
         return
-    if (obs_id := in_(route, "id")) != route_id:
+    if not same_id(route, route_id):
         d = {"reason": "route_identity_mismatch", "requested_route_id": route_id}
-        req(False, _E["rid"], True, d=d, observed_route_id=obs_id)
+        req(False, _E["rid"], True, d=d, observed_route_id=gf(route, "id"))
     own, mk = gf(route, "owner_principal_id"), "observed_route_owner_principal_id"
     verify_org_scope(adapter, own, route_id, "route_id", mk, _E["r1"], _E["r2"])
 

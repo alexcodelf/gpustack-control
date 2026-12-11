@@ -585,6 +585,7 @@ def test_routes_and_targets_validation_and_conflicts():
     )
     _st = st.providers
     _st[1]["owner_principal_id"] = "1"
+    _st[1]["models"] = [{"name": "ov"}]
     _st[2] = fakes.make_provider(
         id=2, name="dec", config={"type": "gpustack-lb-typesafe"}
     )
@@ -884,3 +885,116 @@ def test_access_create_save_key_to_write_failure_cleans_up_remote_key(
     assert det2["cleanup"]["request_outcome"] == "unknown"
     assert det2["cleanup_required"] is True
     sv.status_overrides.clear()
+
+
+def test_strict_id_and_org_matching_helpers() -> None:
+    assert WW.same_id({"id": 7}, 7) is True
+    for bad in ("7", " 7 ", 7.0, 0, -7, None):
+        assert WW.same_id({"id": bad}, 7) is False
+    assert WW.same_id({"id": True}, 1) is False
+    assert WW.same_id({"id": 1}, True) is False
+
+    assert WW.org_matches("9", 9) is True
+    assert WW.org_matches(9, 9) is True
+    for bad_owner in ("9", " 9 ", 9.0, 0, -9, None):
+        assert WW.org_matches(9, bad_owner) is False
+    assert WW.org_matches(1, True) is False
+
+
+def test_route_target_relationship_prewrite_checks() -> None:
+    # 1. routes update --targets-json rejects unexposed provider model before any PUT
+    sv = _SVC()
+    sv.routes[7]["owner_principal_id"] = 1
+    sv.providers[1]["owner_principal_id"] = 1
+    sv.providers[1]["models"] = [{"name": "gpt-4o"}]
+    bad_targets = json.dumps(
+        [{"provider_id": 1, "overridden_model_name": "not-exposed", "weight": 100}]
+    )
+    code, _, _, payload = _run(
+        [
+            "routes",
+            "update",
+            "--id",
+            "7",
+            "--targets-json",
+            bad_targets,
+            "--yes",
+            "-o",
+            "json",
+        ],
+        svc=sv,
+    )
+    assert code == 2
+    det = payload["errors"][0]["details"]
+    assert det["reason"] == "provider_model_not_exposed"
+    assert det["provider_id"] == 1
+    assert det["overridden_model_name"] == "not-exposed"
+    assert det["request_outcome"] == "not_sent"
+    assert not any(r.method == "PUT" for r in sv.calls)
+
+    # 2. Mismatched or string id on referenced model/provider fails with zero PUTs
+    for bad_id in (999, "10", 10.0):
+        sm = _SVC()
+        sm.routes[7]["owner_principal_id"] = 1
+        sm.models[10]["owner_principal_id"] = 1
+        sm.models[10]["id"] = bad_id
+        err = _err(
+            RM.update_route,
+            sm.client,
+            route_id=7,
+            targets=[{"model_id": 10, "weight": 100}],
+            yes=True,
+        )
+        assert err.details["reason"] == "target_identity_mismatch"
+        assert err.details["model_id"] == 10
+        assert err.details["request_outcome"] == "not_sent"
+        assert not any(r.method == "PUT" for r in sm.calls)
+
+    for bad_id in (999, "1", 1.0):
+        sp = _SVC()
+        sp.routes[7]["owner_principal_id"] = 1
+        sp.providers[1]["owner_principal_id"] = 1
+        sp.providers[1]["models"] = [{"name": "gpt-4o"}]
+        sp.providers[1]["id"] = bad_id
+        err = _err(
+            RM.update_route,
+            sp.client,
+            route_id=7,
+            targets=[
+                {"provider_id": 1, "overridden_model_name": "gpt-4o", "weight": 100}
+            ],
+            yes=True,
+        )
+        assert err.details["reason"] == "target_identity_mismatch"
+        assert err.details["provider_id"] == 1
+        assert err.details["request_outcome"] == "not_sent"
+        assert not any(r.method == "PUT" for r in sp.calls)
+
+    # 3. Strict owner_principal_id type comparison rejects float/bool/str against int
+    for bad_owner in ("1", 1.0, True):
+        so = _SVC()
+        so.routes[7]["owner_principal_id"] = 1
+        so.models[10]["owner_principal_id"] = bad_owner
+        err_m = _err(
+            RM.update_route,
+            so.client,
+            route_id=7,
+            targets=[{"model_id": 10, "weight": 100}],
+            yes=True,
+        )
+        assert err_m.details["request_outcome"] == "not_sent"
+        assert not any(r.method == "PUT" for r in so.calls)
+
+        so.providers[1]["owner_principal_id"] = bad_owner
+        so.providers[1]["models"] = [{"name": "gpt-4o"}]
+        err_p = _err(
+            RM.update_route,
+            so.client,
+            route_id=7,
+            targets=[
+                {"provider_id": 1, "overridden_model_name": "gpt-4o", "weight": 100}
+            ],
+            yes=True,
+        )
+        assert err_p.details["request_outcome"] == "not_sent"
+        assert not any(r.method == "PUT" for r in so.calls)

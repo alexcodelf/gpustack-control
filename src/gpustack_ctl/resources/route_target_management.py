@@ -18,7 +18,7 @@ _G1 = "model_id provider_id overridden_model_name weight max_running_requests fa
 _PARTS = [WW.t(s) for s in _G1.split(";;")]
 TARGET_FIELDS, ROUTE_TARGET_SORTABLE_FIELDS, _VOL, _ID_KS = _PARTS
 _LORA_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:[A-Za-z0-9_.:-]*[A-Za-z0-9]")
-_E_S = "fb_put=PUT /v2/model-route-targets/{id} ignores fallback_status_codes; use `gpustackctl route-targets set-fallback` instead.;;ds=ModelProvider {lid} is a decision service (gpustack-lb-typesafe) and cannot serve as a route target.;;mr=Target max_running_requests must be null or a non-negative integer.;;lora=Local target overridden_model_name must be <base_model_name>:<lora_name>.;;rid=GPUStack returned a different route identity than requested; no write was sent.;;chg=Target configuration or identity changed before writing; inspect it before a new operation.;;miss=Route target inventory has missing or conflicting identities.;;drift=Route targets changed before writing; inspect them again.;;rel=Parent route metadata was not loaded for target relationship check.;;belong=route target does not belong to the specified route;;no_rid=Target has no reliable route identity.;;pair=Target requires exactly one model_id or provider_id.;;ids=Target IDs must be positive integers.;;wt=Target weight must be a non-negative integer.;;onm=overridden_model_name must be a non-empty string.;;p_onm=Provider targets require overridden_model_name.;;supp=Target must contain only supported writable fields.;;codes=fallback_status_codes must contain only 4xx or 5xx.;;u_supp=Route target update requires explicit supported changes.;;u_id=Target response is missing a verifiable identity.;;m_own=Target model owner disagrees with route owner.;;p_own=Target provider owner disagrees with route owner.;;fb_m=Route-wide fallback effects did not match.;;to=Target observation exceeded its 10 second limit.;;pf_to=Fallback preflight exceeded its observation budget.;;ob_to=Fallback observation exceeded its budget.;;pw_to=Fallback prewrite observation exceeded its budget.;;nf=GPUStack model route target was not found;;tid=target id must be a positive integer;;rid_p=route id must be a positive integer;;u_y=Route target update requires --yes.;;d_y=Route target deletion requires --yes.;;f_y=Setting fallback requires --yes.;;fb_b=fallback status codes must be 4xx or 5xx;;rn=model route target;;rns=model route targets;;mp=model provider"
+_E_S = "fb_put=PUT /v2/model-route-targets/{id} ignores fallback_status_codes; use `gpustackctl route-targets set-fallback` instead.;;ds=ModelProvider {lid} is a decision service (gpustack-lb-typesafe) and cannot serve as a route target.;;mr=Target max_running_requests must be null or a non-negative integer.;;lora=Local target overridden_model_name must be <base_model_name>:<lora_name>.;;rid=GPUStack returned a different route identity than requested; no write was sent.;;chg=Target configuration or identity changed before writing; inspect it before a new operation.;;miss=Route target inventory has missing or conflicting identities.;;drift=Route targets changed before writing; inspect them again.;;rel=Parent route metadata was not loaded for target relationship check.;;belong=route target does not belong to the specified route;;no_rid=Target has no reliable route identity.;;pair=Target requires exactly one model_id or provider_id.;;ids=Target IDs must be positive integers.;;wt=Target weight must be a non-negative integer.;;onm=overridden_model_name must be a non-empty string.;;p_onm=Provider targets require overridden_model_name.;;supp=Target must contain only supported writable fields.;;codes=fallback_status_codes must contain only 4xx or 5xx.;;u_supp=Route target update requires explicit supported changes.;;u_id=Target response is missing a verifiable identity.;;t_id=Target resource identity does not match.;;p_mod=Provider does not expose the requested model.;;m_own=Target model owner disagrees with route owner.;;p_own=Target provider owner disagrees with route owner.;;fb_m=Route-wide fallback effects did not match.;;to=Target observation exceeded its 10 second limit.;;pf_to=Fallback preflight exceeded its observation budget.;;ob_to=Fallback observation exceeded its budget.;;pw_to=Fallback prewrite observation exceeded its budget.;;nf=GPUStack model route target was not found;;tid=target id must be a positive integer;;rid_p=route id must be a positive integer;;u_y=Route target update requires --yes.;;d_y=Route target deletion requires --yes.;;f_y=Setting fallback requires --yes.;;fb_b=fallback status codes must be 4xx or 5xx;;rn=model route target;;rns=model route targets;;mp=model provider"
 _E = WW.emap(_E_S)
 _MRT, _RTG, _TOC = "model_route_targets", "route-targets", "target_observation_timeout"
 _TO_D = {"reason": "observation_timeout"}
@@ -130,12 +130,20 @@ def target_relationship(adapter: Any, parent: Any, target: Any) -> None:
     mid, pid = target.get("model_id"), target.get("provider_id")
     if mid is not None:
         mod = adapter.get_item("models", mid, resource_name="model")
-        if p_own is not None and WW.gf(mod, "owner_principal_id") != p_own:
-            _vr(False, "m_own", d={"route_id": rid, "model_id": mid})
+        if WW.pos_id(WW.gf(mod, "id")) != mid:
+            d = {"reason": "target_identity_mismatch", "model_id": mid}
+            _vr(False, "t_id", True, d=d)
+        m_own = WW.gf(mod, "owner_principal_id")
+        if p_own is not None and (type(m_own) is not type(p_own) or m_own != p_own):
+            _vr(False, "m_own", True, d={"route_id": rid, "model_id": mid})
     if pid is not None:
         prov = adapter.get_item_json("model_providers", pid, resource_name=_E["mp"])
-        if p_own is not None and WW.gf(prov, "owner_principal_id") != p_own:
-            _vr(False, "p_own", d={"route_id": rid, "provider_id": pid})
+        if WW.pos_id(WW.gf(prov, "id")) != pid:
+            d = {"reason": "target_identity_mismatch", "provider_id": pid}
+            _vr(False, "t_id", True, d=d)
+        p_m_own = WW.gf(prov, "owner_principal_id")
+        if p_own is not None and (type(p_m_own) is not type(p_own) or p_m_own != p_own):
+            _vr(False, "p_own", True, d={"route_id": rid, "provider_id": pid})
         cfg = WW.gf(prov, "config")
         if (
             isinstance(cfg, dict)
@@ -143,7 +151,21 @@ def target_relationship(adapter: Any, parent: Any, target: Any) -> None:
         ):
             lid = WW.gf(prov, "name") or pid
             d = {"reason": "decision_provider_not_targetable", "provider_id": pid}
-            _req(False, _E["ds"].format(lid=lid), d=d)
+            _req(False, _E["ds"].format(lid=lid), True, d=d)
+        if (ov := target.get("overridden_model_name")) is not None:
+            raw_models = WW.gf(prov, "models")
+            exposed = (
+                {WW.gf(m, "name") for m in raw_models if m is not None}
+                if isinstance(raw_models, (list, tuple))
+                else set()
+            )
+            if ov not in exposed:
+                d = {
+                    "reason": "provider_model_not_exposed",
+                    "provider_id": pid,
+                    "overridden_model_name": ov,
+                }
+                _vr(False, "p_mod", True, d=d)
 
 
 def _rtgt(adp, tid):
