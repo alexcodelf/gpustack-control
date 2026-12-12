@@ -94,6 +94,19 @@ def _head_dict(v: Any) -> D | None:
     return v[0] if isinstance(v, list) and v and isinstance(v[0], dict) else None
 
 
+_MAX_SAFE_TOKENS = 10**15
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _strict_json_loads(raw: str | bytes) -> Any:
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    return json.loads(raw.removeprefix("\ufeff"), parse_constant=_reject_json_constant)
+
+
 def _is_usage_scalar(v: Any) -> B:
     return v is None or type(v) is int or (type(v) is float and math.isfinite(v))
 
@@ -225,7 +238,12 @@ def parse_response(
             response, status=st, allow_reasoning_only=allow_reasoning_only
         )
     try:
-        p = response.json()
+        raw_text = getattr(response, "text", None)
+        p = (
+            _strict_json_loads(raw_text)
+            if isinstance(raw_text, str)
+            else response.json()
+        )
     except Exception as exc:
         m = "Inference response was not valid JSON"
         raise _perr(m, st, "invalid_json") from exc
@@ -243,6 +261,11 @@ def parse_response(
             ch.get("finish_reason"),
             _sanitize_usage(p.get("usage")),
         )
+        if ct is not None and not isinstance(ct, str):
+            m = "Inference response did not contain completed text output"
+            raise _perr(
+                m, st, "invalid_text_type", finish_reason=fin, content_present=False
+            )
         rfs = ("reasoning", "reasoning_content")
         rsn_ok = any(isinstance(msg.get(f), str) and bool(msg[f].strip()) for f in rfs)
         bad_ct = _bad_str(ct)
@@ -296,13 +319,13 @@ def parse_response(
 def completion_tokens(usage: Any) -> int | None:
     """Return non-negative completion_tokens from a usage mapping, or None."""
     v = usage.get("completion_tokens") if isinstance(usage, dict) else None
-    return v if type(v) is int and v >= 0 else None
+    return v if type(v) is int and 0 <= v <= _MAX_SAFE_TOKENS else None
 
 
 def prompt_tokens(usage: Any) -> int | None:
     """Return non-negative prompt_tokens from a usage mapping, or None."""
     v = usage.get("prompt_tokens") if isinstance(usage, dict) else None
-    return v if type(v) is int and v >= 0 else None
+    return v if type(v) is int and 0 <= v <= _MAX_SAFE_TOKENS else None
 
 
 def response_validation_details(details: D) -> D:
@@ -342,31 +365,50 @@ class StreamResponseParser:
         if self.total_bytes > self.max_bytes:
             raise self._cap("response_bytes")
         self.pending.extend(chunk)
+        if not getattr(self, "_bom_checked", False):
+            if len(self.pending) < 3 and b"\xef\xbb\xbf".startswith(self.pending):
+                return
+            self._bom_checked = True
+            if self.pending.startswith(b"\xef\xbb\xbf"):
+                del self.pending[:3]
         while not self.done:
-            end = self.pending.find(b"\n")
-            if (len(self.pending) if end < 0 else end) > self.max_line_bytes:
-                raise self._cap("sse_line_bytes")
-            if end < 0:
+            ni, ri = self.pending.find(b"\n"), self.pending.find(b"\r")
+            if ni < 0 and ri < 0:
+                if len(self.pending) > self.max_line_bytes:
+                    raise self._cap("sse_line_bytes")
                 break
-            raw = bytes(self.pending[:end]).rstrip(b"\r")
-            del self.pending[: end + 1]
+            if ri >= 0 and (ni < 0 or ri < ni):
+                if ri > self.max_line_bytes:
+                    raise self._cap("sse_line_bytes")
+                if ri == len(self.pending) - 1:
+                    break
+                raw = bytes(self.pending[:ri])
+                step = 2 if self.pending[ri + 1 : ri + 2] == b"\n" else 1
+                del self.pending[: ri + step]
+            else:
+                if ni > self.max_line_bytes:
+                    raise self._cap("sse_line_bytes")
+                raw = bytes(self.pending[:ni])
+                del self.pending[: ni + 1]
             self._line(raw)
 
-    def _line(self, raw):
-        if not (raw := raw.removeprefix(b"\xef\xbb\xbf")).startswith(b"data:"):
-            return
-        if (text := raw[5:].strip()) == b"[DONE]":
-            self.done = True
-            return
-        try:
-            payload = json.loads(text)
-        except (ValueError, UnicodeError, RecursionError):
-            m = "Inference stream contained invalid JSON"
-            raise _perr(m, self.status, "invalid_json") from None
+    def _process_payload(self, payload: Any) -> None:
         if not isinstance(payload, dict) or payload.get("error") is not None:
             m = "Inference stream contained an invalid or error event"
-            raise _api(m, validation_reason="invalid_stream_event")
-        ch = _head_dict(payload.get("choices")) or {}
+            raise _perr(m, self.status, "invalid_stream_event")
+        choices = payload.get("choices")
+        if isinstance(choices, list) and (
+            len(choices) > 1
+            or any(
+                isinstance(c, dict)
+                and c.get("index") is not None
+                and (type(c.get("index")) is not int or c.get("index") != 0)
+                for c in choices
+            )
+        ):
+            m = "Inference stream contained multiple or non-zero choice indices"
+            raise _perr(m, self.status, "invalid_stream_event")
+        ch = _head_dict(choices) or {}
         dl = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
         ct, rfs = dl.get("content"), ("reasoning", "reasoning_content")
         rsn = any(isinstance(dl.get(f), str) and bool(dl[f].strip()) for f in rfs)
@@ -392,10 +434,98 @@ class StreamResponseParser:
         if (u := payload.get("usage")) is not None:
             self.usage = _sanitize_usage(u)
 
+    def _dispatch_data_buf(self) -> None:
+        buf = getattr(self, "_data_buf", None)
+        if not buf:
+            return
+        joined = b"\n".join(buf)
+        buf.clear()
+        ev_type = getattr(self, "_event_type", None)
+        self._event_type = None
+        if ev_type == "error":
+            m = "Inference stream contained an error event"
+            raise _perr(m, self.status, "invalid_stream_event")
+        if joined.strip() == b"[DONE]":
+            self.done = True
+            return
+        try:
+            payload = _strict_json_loads(joined)
+        except (ValueError, UnicodeError, RecursionError):
+            m = "Inference stream contained invalid JSON"
+            raise _perr(m, self.status, "invalid_json") from None
+        self._process_payload(payload)
+
+    def _line(self, raw):
+        if raw == b"":
+            self._dispatch_data_buf()
+            self._event_type = None
+            return
+        if raw.startswith(b":"):
+            return
+        if raw.startswith(b"event:"):
+            self._event_type = raw[6:].strip().decode("utf-8", errors="replace")
+            if self._event_type == "error":
+                m = "Inference stream contained an error event"
+                raise _perr(m, self.status, "invalid_stream_event")
+            return
+        if not raw.startswith(b"data:"):
+            return
+        part = raw[5:]
+        if part.startswith(b" "):
+            part = part[1:]
+        if getattr(self, "_event_type", None) == "error":
+            m = "Inference stream contained an error event"
+            raise _perr(m, self.status, "invalid_stream_event")
+        buf = getattr(self, "_data_buf", None)
+        if buf is None:
+            buf = self._data_buf = []
+        if not buf:
+            if part == b"":
+                buf.append(part)
+                return
+            if part.strip() == b"[DONE]":
+                self.done = True
+                return
+            try:
+                payload = _strict_json_loads(part)
+            except json.JSONDecodeError as exc:
+                dec = part.decode("utf-8", errors="replace")
+                if part.lstrip().startswith(b"{") and (
+                    exc.pos >= len(dec) or "Unterminated" in str(exc)
+                ):
+                    buf.append(part)
+                    return
+                m = "Inference stream contained invalid JSON"
+                raise _perr(m, self.status, "invalid_json") from None
+            except (ValueError, UnicodeError, RecursionError):
+                m = "Inference stream contained invalid JSON"
+                raise _perr(m, self.status, "invalid_json") from None
+            self._process_payload(payload)
+            return
+        buf.append(part)
+
     def finish(self) -> D:
-        if self.pending and not self.done:
-            self._line(bytes(self.pending).rstrip(b"\r"))
-            self.pending.clear()
+        if not self.done:
+            if not getattr(self, "_bom_checked", False) and self.pending:
+                self._bom_checked = True
+                if self.pending.startswith(b"\xef\xbb\xbf"):
+                    del self.pending[:3]
+            if self.pending.endswith(b"\r"):
+                raw = bytes(self.pending[:-1])
+                self.pending.clear()
+                self._line(raw)
+            if self.pending and not self.done:
+                self.pending.clear()
+                m = "Inference stream ended before line termination"
+                raise _perr(
+                    m,
+                    self.status,
+                    "incomplete_stream",
+                    finish_reason=self.finish_reason,
+                    content_present=bool(self.content_parts),
+                )
+            if getattr(self, "_data_buf", None) and not self.done:
+                self._dispatch_data_buf()
         ct, rsn = "".join(self.content_parts), None
         if not ct.strip() or not self.finish_reason:
             rsn = _text_reason(ct, self.finish_reason)

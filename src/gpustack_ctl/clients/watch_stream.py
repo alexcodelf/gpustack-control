@@ -73,7 +73,16 @@ def _emit(d, cfg: tuple, st: list) -> bool:
         return False
     rows = [("event", d, d.get("id"), None)]
     if "type" in d and "data" in d:
-        rt = d["type"].strip().lower() if isinstance(d["type"], str) else d["type"]
+        raw_t = d["type"]
+        if isinstance(raw_t, str):
+            rt: object = raw_t.strip().lower()
+        elif type(raw_t) is int:
+            rt = raw_t
+        else:
+            evs.emit(
+                "warning", {"code": "watch_invalid_event", "message": "Bad event."}
+            )
+            return False
         if (kind := rt if rt in _KS else _ALIASES.get(rt, "unknown")) == "heartbeat":
             return False
         rows = [(kind, d["data"], d.get("id"), d.get("changed_fields"))]
@@ -118,7 +127,12 @@ def _stream(resp, dl: float, cfg: tuple, st: list, ml: int, ms: int, cmap: dict)
         if len(raw) > ml:
             _err(path, "watch_line_too_large", max_line_bytes=ml, line_bytes=len(raw))
         s = raw.rstrip(b"\r").decode("utf-8", errors="replace").strip()
-        if not s or (is_sse and s.startswith((":", "event:", "id:", "retry:"))):
+        if not s:
+            if is_sse and jb:
+                jb.clear()
+                return _emit(None, cfg, st)
+            return False
+        if is_sse and s.startswith((":", "event:", "id:", "retry:")):
             return False
         if is_sse and s.startswith("data:"):
             s = s[5 + s.startswith("data: ") :]

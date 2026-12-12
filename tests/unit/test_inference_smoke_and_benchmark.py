@@ -1672,10 +1672,12 @@ def test_stream_empty_deltas_and_clock_regression(
         ie.StreamResponseParser(status=200).feed(nested_list)
     assert exc.value.details["validation_reason"] == "invalid_json"
     with pytest.raises(_A) as exc_bad:
-        ie.StreamResponseParser(status=200).feed(b"data: {\n")
+        ie.StreamResponseParser(status=200).feed(b"data: {\n\n")
     assert exc_bad.value.details["validation_reason"] == "invalid_json"
     monkeypatch.setattr(
-        ie.json, "loads", lambda _s: (_ for _ in ()).throw(RecursionError("deep"))
+        ie.json,
+        "loads",
+        lambda _s, **_kw: (_ for _ in ()).throw(RecursionError("deep")),
     )
     with pytest.raises(_A) as exc_rec:
         ie.StreamResponseParser(status=200).feed(b"data: {}\n")
@@ -2730,3 +2732,102 @@ def test_r2_trial_evidence_and_execution_complete_guards(tmp_path: Path) -> None
     rep_del_rt_after = json.loads(json.dumps(rep))
     del rep_del_rt_after["trials"][1]["runtime_after"]
     assert bm._execution_complete(rep_del_rt_after, is_trials=True) is False
+
+
+def test_strict_json_constants_safe_token_bounds_and_sse_framing() -> None:
+    from unittest.mock import patch
+
+    s, key = _svc(), "mock-inference-value"
+    ep = ("POST", "/v1/chat/completions")
+
+    # 1. NaN JSON response rejected by smoke
+    s.status_overrides[ep] = httpx.Response(
+        200,
+        content=(
+            b'{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":NaN}}'
+        ),
+        headers={"content-type": "application/json"},
+    )
+    rc_nan, _, _, p_nan = _f.invoke_cli(
+        ["models", "smoke", "demo", "--api-key-stdin", "--output", "json"],
+        service=s,
+        stdin_text=key + "\n",
+    )
+    assert rc_nan == 4 and p_nan["errors"][0]["code"] == "inference_smoke_failed"
+
+    # 2. Non-string content rejected even when allow_reasoning_only=True
+    for bad_ct in (7, ["bad"]):
+        s.status_overrides[ep] = httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"reasoning": "think", "content": bad_ct},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {"completion_tokens": 2},
+            },
+        )
+        rc_b, _, _, p_b = _f.invoke_cli(
+            ["models", "smoke", "demo", "--api-key-stdin", "--output", "json"],
+            service=s,
+            stdin_text="inf\n",
+        )
+        assert rc_b == 4 and p_b["errors"][0]["code"] == "inference_smoke_failed"
+
+    # 3. Huge completion_tokens (10**400) bounded safely in token accessors while custom scalar usage survives
+    sanitized = ie._sanitize_usage({"completion_tokens": 10**400, "cached_tokens": 8})
+    assert sanitized == {"completion_tokens": 10**400, "cached_tokens": 8}
+    assert ie.completion_tokens({"completion_tokens": 10**400}) is None
+    assert ie.prompt_tokens({"prompt_tokens": 10**400}) is None
+
+    s2 = _svc()
+    ev = {
+        "choices": [{"delta": {"content": "OK"}, "finish_reason": "stop"}],
+        "usage": {"completion_tokens": 10**400, "cached_tokens": 8},
+    }
+    s2.status_overrides[ep] = httpx.Response(
+        200, text="data: " + json.dumps(ev) + "\n\ndata: [DONE]\n\n"
+    )
+    with patch.dict("os.environ", {"GPUSTACK_INFERENCE_API_KEY": "inf"}):
+        rc2, _, _, p2 = _f.invoke_cli(
+            ["models", "benchmark", "demo", "-f", "-", "--output", "json"],
+            service=s2,
+            stdin_text="hello\n",
+        )
+        assert rc2 == 0 and p2["data"]["counts"]["sent"] == 1
+
+    # 4. SSE CR, multi-line data:, split UTF-8 BOM, premature EOF, event: error, and choice index > 0
+    body = json.dumps(
+        {"choices": [{"delta": {"content": "好"}, "finish_reason": "stop"}]},
+        ensure_ascii=False,
+    ).encode()
+    for wire in (
+        b"\xef\xbb\xbfdata:" + body + b"\r\rdata: [DONE]\r\r",
+        b"data: {\ndata:" + body[1:] + b"\n\ndata: [DONE]\n\n",
+    ):
+        p = ie.StreamResponseParser(status=200)
+        for ch_b in wire:
+            p.feed(bytes([ch_b]))
+        assert p.finish()["content"] == "好"
+    p_eof = ie.StreamResponseParser(status=200)
+    p_eof.feed(b"data:" + body)
+    assert _fail(_A, p_eof.finish).details["validation_reason"] == "incomplete_stream"
+    p_err = ie.StreamResponseParser(status=200)
+    assert (
+        _fail(_A, p_err.feed, b'event: error\ndata: {"message":"fail"}\n\n').details[
+            "validation_reason"
+        ]
+        == "invalid_stream_event"
+    )
+    p_idx = ie.StreamResponseParser(status=200)
+    assert (
+        _fail(
+            _A,
+            p_idx.feed,
+            b'data: {"choices":[{"index":1,"delta":{"content":"x"}}]}\n\n',
+        ).details["validation_reason"]
+        == "invalid_stream_event"
+    )

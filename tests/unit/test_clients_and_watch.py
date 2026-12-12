@@ -507,3 +507,30 @@ def test_slow_aclose_delete_timeout_and_watch_read_timeout() -> None:
             scrub_item=lambda x: x,
         )
     assert w_exc.value.code == "remote_unavailable"
+
+
+def test_watch_sse_recovers_after_corrupt_frame_and_handles_bad_types() -> None:
+    import json
+
+    s = FakeGPUStackService()
+    for bad, exp_events in (
+        ('{"type":', 1),
+        (json.dumps({"type": [], "data": {}}), 1),
+        (json.dumps({"type": True, "data": {}}), 1),
+    ):
+        body = (
+            f"data: {bad}\n\n"
+            f"data: {json.dumps({'type': 'updated', 'data': {'id': 10}})}\n\n"
+        )
+        s.status_overrides[("GET", "/v2/models")] = httpx.Response(
+            200, text=body, headers={"Content-Type": "text/event-stream"}
+        )
+        res = watch_stream.watch_collection(
+            s.client,
+            "models",
+            resource_name="models",
+            scrub_item=dict,
+            events=EventStream(StringIO(), jsonl=True),
+        )
+        assert res["event_count"] == exp_events
+        assert res["reason"] == "stream_ended"
