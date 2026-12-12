@@ -109,3 +109,8 @@ def test_parse_structured_bytes_and_file_or_stdin(tmp_path: Path) -> None:
         structured_input.load_structured_file_or_stdin("-", allow_stdin=False)
     with pytest.raises(errors.ValidationError):
         structured_input.load_structured_file_or_stdin(str(tmp_path / "missing.yaml"))
+
+
+def test_yaml_flow_mapping_preserves_embedded_hash() -> None:
+    parsed = structured_input.parse_yaml_text("env: {APP_LABEL: build#17} # trailing\n")
+    assert parsed == {"env": {"APP_LABEL": "build#17"}}

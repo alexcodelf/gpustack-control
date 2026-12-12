@@ -386,8 +386,9 @@ def _emit_err(err: CLIError, **opt: Any) -> int:
 
 def _tty_err(lines: tuple[str, ...], rc: Any) -> int:
     tt = _imp("output.terminal").terminal_text
+    scrub = _imp("core.redaction").scrub_public_text
     for ln in lines:
-        print(tt(ln), file=sys.stderr)
+        print(tt(scrub(ln)), file=sys.stderr)
     return int(rc)
 
 

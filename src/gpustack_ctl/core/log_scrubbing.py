@@ -92,14 +92,59 @@ def log_fragments(response) -> Iterator[str]:
         yield pending
 
 
+_REDACT_SUFFIXES = ("[REDACTED]", "[REDACTED_CREDENTIAL]", "[REDACTED_URL]")
+_SECRET_TAIL_DELIMS = frozenset(" \t\r\n\"',;)]}")
+
+
+def _consume_secret_tail(
+    text: str, *, quote: str | None = None
+) -> tuple[str, bool, str | None]:
+    if quote is not None:
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if ch == "\\" and i + 1 < len(text):
+                i += 2
+                continue
+            if ch in ("\n", "\r"):
+                return text[i:], False, None
+            if ch == quote:
+                return text[i + 1 :], False, None
+            i += 1
+        return "", True, quote
+    for idx, ch in enumerate(text):
+        if ch in _SECRET_TAIL_DELIMS:
+            return text[idx:], False, None
+    return "", True, None
+
+
+def _unclosed_quote(text: str) -> str | None:
+    in_q: str | None = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch in ('"', "'") and (i == 0 or text[i - 1] != "\\"):
+            in_q = None if in_q == ch else (ch if in_q is None else in_q)
+        i += 1
+    return in_q
+
+
 def scrub_log_fragments(
     fragments: Iterable[str], *, scrub_line: Callable[[str], str] = scrub_log_text
 ) -> Iterator[str]:
     """Scrub streamed log fragments while holding a bounded overlap tail across partial lines."""
     pending = ""
+    drop_tail = False
+    drop_quote: str | None = None
     for fragment in fragments:
         if not fragment:
             continue
+        if drop_tail:
+            fragment, drop_tail, drop_quote = _consume_secret_tail(
+                fragment, quote=drop_quote
+            )
+            if not fragment:
+                continue
         pending += fragment
         if "\n" in pending or "\r" in pending:
             lines = pending.splitlines(keepends=True)
@@ -108,8 +153,29 @@ def scrub_log_fragments(
                 yield scrub_line("".join(lines))
         while len(pending) >= _LOG_FRAGMENT_CAP:
             cut = _safe_split_point(pending, _LOG_FRAGMENT_CAP - _OVERLAP_HOLD)
-            yield scrub_line(pending[:cut])
+            chunk = pending[:cut]
+            scrubbed = scrub_line(chunk)
+            open_q = (
+                _unclosed_quote(chunk) if chunk and not chunk[-1].isspace() else None
+            )
+            if open_q is not None and scrubbed == chunk:
+                closed_scrub = scrub_line(chunk + open_q)
+                if closed_scrub != chunk + open_q:
+                    yield closed_scrub
+                    pending = pending[cut:]
+                    pending, drop_tail, drop_quote = _consume_secret_tail(
+                        pending, quote=open_q
+                    )
+                    continue
+            yield scrubbed
             pending = pending[cut:]
+            if (
+                chunk
+                and not chunk[-1].isspace()
+                and scrubbed != chunk
+                and scrubbed.rstrip("\"'").endswith(_REDACT_SUFFIXES)
+            ):
+                pending, drop_tail, drop_quote = _consume_secret_tail(pending)
         if len(pending) > _OVERLAP_HOLD:
             cut = _safe_split_point(pending, len(pending) - 256)
             if 0 < cut < len(pending) and pending[cut - 1].isspace():

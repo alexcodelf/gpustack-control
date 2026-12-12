@@ -80,8 +80,10 @@ def print_json(payload: dict, *, stream=None, compact=False) -> None:
     s = sys.stdout if stream is None else stream
     c = compact or R._COMPACT_JSON.get()
     kw = {"separators": (",", ":")} if c else {"indent": 2}
-    json.dump(payload, s, ensure_ascii=True, sort_keys=True, **kw)
-    s.write("\n")
+    rendered = json.dumps(
+        payload, ensure_ascii=True, sort_keys=True, allow_nan=False, **kw
+    )
+    s.write(rendered + "\n")
 
 
 def _cmd_sig(cmd) -> tuple[str, ...] | None:
@@ -136,8 +138,10 @@ def print_pretty(payload: dict, *, stream=None) -> None:
     if cmd == "deploy evaluate":
         P.print_pretty_evaluation(payload, stream=s)
         return _print_fu(payload, s, _inline_sigs(cmd, payload))
-    raw, bm = payload.get("data", {}), cmd == "models benchmark"
-    tr = raw.get("result_version") in {"trials-v1", "trials-v2"}
+    raw_v, bm = payload.get("data"), cmd == "models benchmark"
+    raw = raw_v if isinstance(raw_v, dict) else {}
+    rv = raw.get("result_version")
+    tr = isinstance(rv, str) and rv in {"trials-v1", "trials-v2"}
     if tr or (bm and (isinstance(raw.get("trials"), list) or "trial_success" in raw)):
         P.print_pretty_trials(payload, stream=s)
         return _print_fu(payload, s)
@@ -407,10 +411,13 @@ class EventStream:
         p = r if isinstance(r := redact_error_payload(raw), dict) else raw
         self.emit("error", p)
         if not self.jsonl and isinstance(det := p.get("details"), dict):
-            for c in (x for x in det.get("instances", []) if isinstance(x, dict)):
+            raw_i = det.get("instances")
+            insts = raw_i if isinstance(raw_i, list) else []
+            for c in (x for x in insts if isinstance(x, dict)):
                 st = terminal_text(str(c.get("state") or "unknown"))
                 s.write(f"Instance {c.get('id')}: {st}; select with --instance-id\n")
-            cmds = det.get("suggested_commands", [])
+            raw_c = det.get("suggested_commands")
+            cmds = raw_c if isinstance(raw_c, list) else []
             s.writelines(f"Next: {terminal_text(str(x))}\n" for x in cmds)
         r_end = (
             det.get("reason")

@@ -407,7 +407,7 @@ _DT = rf"(?:{_QV}|[^\s\"'\\),;\]}}]+)"
 _A0 = r"^\s*(?:-\s+)?(?:export\s+)?[\"']?([A-Za-z0-9_.-]+)[\"']?\s*(?:=|:(?=\s|$))\s*(.+?)\s*$"
 _A1 = r"(\\?\x22|\\?')([A-Za-z_][A-Za-z0-9_.-]*)\1(\s*:\s*)\1([^\x22'\\]*(?:\\.[^\x22'\\]*)*)\1"
 _A2 = rf"(^|[\s=,(;\[\"'{{:/])([A-Za-z_][A-Za-z0-9_.-]*)([ \t]*=[ \t]*)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
-_A2C = rf"(^|[\s=,(;\[\"'{{])([A-Za-z_][A-Za-z0-9_.-]*)(:[ \t]+)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
+_A2C = rf"(^|[\s=,(;\[\"'{{])([A-Za-z_][A-Za-z0-9_.-]*)(:[ \t]*)({_QV}|(?:{_RED}|[^\s\"'\\)\]}}`,;])+)"
 _A4 = (
     rf"\b(?:proxy-)?authorization\s*[:=]\s*"
     rf"(?:Digest\s+(?!{_RED}(?:[\s\"',;)\]}}]|$))(?:{_DP}|{_DT})(?:\s*,\s*(?:{_DP}|{_DT}))*"
@@ -472,6 +472,67 @@ def is_sensitive_field(key: str) -> bool:
     return "token" in ps and (bool(ps & _TM) or not (ps & _STQ))
 
 
+_JWT_VAL_RE = _C(r"^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+$")
+_AWS_KEY_ID_RE = _C(r"^(?:AKIA|ASIA)[A-Z0-9]{16}$")
+_MODEL_SLUG_VAL_RE = _C(r"^[a-z0-9]+(?:-[a-z0-9]+){2,}$")
+_REAL_SK_PFX = ("sk-live-", "sk-test-", "sk-proj-", "sk-ant-", "sk-svcacct-")
+_DELIM_SECRET_PFX = (
+    "sk-",
+    "rk-",
+    "hf_",
+    "ghp-",
+    "ghp_",
+    "gho-",
+    "gho_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "gsk-",
+)
+_INLINE_SECRET_TOK_RE = _C(
+    r"(?<![A-Za-z0-9_./:-])(?:"
+    r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}"
+    r"|(?i:"
+    + "|".join(re.escape(p) for p in sorted(_DELIM_SECRET_PFX, key=len, reverse=True))
+    + r")[^\s\"'\\,;)(\[\]{}/:]+"
+    r")"
+)
+
+
+def is_secret_token_value(value: Any, *, allow_model_slug: bool = True) -> bool:
+    """Return True when a string value matches a known secret token format."""
+    if not isinstance(value, str):
+        return False
+    s = value.strip().strip("\"'")
+    if not s or any(ch.isspace() for ch in s):
+        return False
+    if _JWT_VAL_RE.fullmatch(s):
+        return True
+    low = s.lower()
+    if len(low) < 12 or "/" in low or ":" in low:
+        return False
+    if low.startswith(("akia", "asia")):
+        return bool(_AWS_KEY_ID_RE.fullmatch(s))
+    if not low.startswith(_DELIM_SECRET_PFX):
+        return False
+    if low.startswith("hf_") and "_" in low[3:]:
+        return False
+    return not (
+        allow_model_slug
+        and _MODEL_SLUG_VAL_RE.fullmatch(s)
+        and not low.startswith(_REAL_SK_PFX)
+    )
+
+
+def _sub_inline_secret_tokens(text: str) -> str:
+    return _INLINE_SECRET_TOK_RE.sub(
+        lambda m: "[REDACTED]" if is_secret_token_value(m[0]) else m[0],
+        text,
+    )
+
+
 def is_sensitive_label_key(key: str) -> bool:
     """Return True when a label or diff key is sensitive."""
     parts = [p for p in key.split("/") if p] if "/" in key else ()
@@ -502,10 +563,18 @@ def _scan_rhs(rhs, fn=is_sensitive_field, urls=False, red=False, _d=0):
         sq, si = _unquote(seg) if has_c else ("", seg)
         skv = KV_ASSIGNMENT_RE.match(si)
         sf = _FKV.match(si) if red and not skv and si.startswith("-") else None
-        if (skv and fn(skv[1])) or (sf and fn(sf[1].lstrip("-")) and sf[2] not in _RM):
+        if (skv and (fn(skv[1]) or is_secret_token_value(_unquote(skv[2])[1]))) or (
+            sf
+            and (fn(sf[1].lstrip("-")) or is_secret_token_value(_unquote(sf[2])[1]))
+            and sf[2] not in _RM
+        ):
             seg, chg = f"{sq}{(skv or sf)[1]}=[REDACTED]{sq}", True
+        elif is_secret_token_value(si):
+            seg, chg = f"{sq}[REDACTED]{sq}", True
         elif not red and (
-            _has_inline_auth(si, strict=True) or (urls and has_credential_url(si))
+            _has_inline_auth(si, strict=True)
+            or (urls and has_credential_url(si))
+            or any(fn(mc[2]) for mc in _LCV.finditer(si))
         ):
             return rhs, True
         elif has_c and sq and "," in si and _d < 4:
@@ -752,6 +821,8 @@ def _obj_secrets(val: Any, carrier: bool = False, lit: bool = False) -> bool:
         return hit or any(_obj_secrets(x, carrier) for x in val)
     if not isinstance(val, str):
         return False
+    if is_secret_token_value(val):
+        return True
     if has_credential_url(val, include_query=False):
         return True
     if (
@@ -833,7 +904,7 @@ def _rn(val: Any, drop: Any, ao: bool = False, pr: frozenset[str] = frozenset())
     if isinstance(val, list):
         return [_rn(x, drop, ao, pr) for x in val]
     if not isinstance(val, dict):
-        return val
+        return "[REDACTED]" if not ao and is_secret_token_value(val) else val
     out: dict[str, Any] = {}
     for k, v in val.items():
         fn = str(k).replace("-", "_")
@@ -1000,6 +1071,7 @@ def scrub_log_text(
             else:
                 cpos = mc.end(3) - 1
         s = "".join((*cout, s[clast:])) if clast else s
+        s = _sub_inline_secret_tokens(s)
         lines.append(s + ln[len(body) :])
     return "".join(lines)
 

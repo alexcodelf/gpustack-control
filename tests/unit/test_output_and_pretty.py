@@ -1000,3 +1000,52 @@ def test_projection_preserves_benign_urls_and_user_kv_run_command() -> None:
     assert p_rev["projected_configuration_hash"] == ci.configuration_digest(p_cfg)
     assert ci._rev_error(p_rev) is None
     assert ci.compare_configuration_revisions(rev, p_rev)["status"] == "matched"
+
+
+def test_envelope_nan_null_guards_and_pretty_trials_metric_separation() -> None:
+    from unittest.mock import patch
+
+    from gpustack_ctl.core.errors import ValidationError
+    from gpustack_ctl.output.envelope import EventStream, print_json, print_pretty
+
+    with pytest.raises(ValueError):
+        print_json({"ok": True, "val": float("nan")}, stream=StringIO())
+
+    for bad_data in (None, {"result_version": []}):
+        buf = StringIO()
+        print_pretty(
+            {"ok": False, "errors": [{"message": "bad report"}], "data": bad_data},
+            stream=buf,
+        )
+        assert "bad report" in buf.getvalue()
+
+    err_out = StringIO()
+    with patch("sys.stderr", err_out):
+        EventStream(err_out, jsonl=False).error(
+            ValidationError(
+                "bad", details={"instances": None, "suggested_commands": None}
+            )
+        )
+    assert "[error] bad" in err_out.getvalue()
+
+    r1 = {
+        "overall_output_tokens_per_second": 10.0,
+        "request_output_tokens_per_second": {"p50": 100.0},
+    }
+    r2 = {
+        "overall_output_tokens_per_second": None,
+        "request_output_tokens_per_second": {"p50": 500.0},
+    }
+    out = StringIO()
+    pretty.print_pretty_trials(
+        {
+            "data": {
+                "trials": [
+                    {"benchmark": {"metrics": r1}},
+                    {"benchmark": {"metrics": r2}},
+                ]
+            }
+        },
+        stream=out,
+    )
+    assert "- mean_output_tokens_per_second: 10.00 tokens/second" in out.getvalue()

@@ -808,3 +808,81 @@ def test_bare_auth_prose_precision_and_url_auth_edge_cases() -> None:
         redaction.scrub_log_text("Basic: [REDACTED_CREDENTIAL]")
         == "Basic: [REDACTED_CREDENTIAL]"
     )
+
+
+def test_split_stream_scrubbing_token_values_tight_colon_and_model_slugs() -> None:
+    from types import SimpleNamespace
+
+    from tests.unit.fakes import FakeGPUStackService, invoke_cli
+
+    # 1. Cross-64KiB hard split never leaks trailing secret bytes (bare and quoted)
+    long_line = "Authorization: Bearer " + "x" * 66000 + "DEMO_ONLY\n"
+    resp = SimpleNamespace(
+        iter_text=lambda: iter([long_line[:65536], long_line[65536:]])
+    )
+    streamed = "".join(
+        log_scrubbing.scrub_log_fragments(log_scrubbing.log_fragments(resp))
+    )
+    assert "DEMO_ONLY" not in streamed
+    assert streamed.endswith("\n")
+
+    quoted_line = 'api_key="' + "x" * 66000 + 'DEMO_ONLY" trailing=ok\n'
+    resp_q = SimpleNamespace(
+        iter_text=lambda: iter([quoted_line[:65536], quoted_line[65536:]])
+    )
+    streamed_q = "".join(
+        log_scrubbing.scrub_log_fragments(log_scrubbing.log_fragments(resp_q))
+    )
+    assert "DEMO_ONLY" not in streamed_q
+    assert "trailing=ok" in streamed_q
+
+    # 2. Token-prefix value redaction under non-sensitive keys (models status & confirm)
+    secret = "hf_" + "demo0123456789"
+    s = FakeGPUStackService()
+    s.models[10].update(local_path="/models/demo", env={"APP_CONFIG": secret})
+    rc_st, raw_st, _, _ = invoke_cli(["models", "status", "--id", "10"], service=s)
+    assert rc_st == 0 and secret not in raw_st
+    rc_cf, raw_cf, _, _ = invoke_cli(
+        [
+            "models",
+            "update",
+            "--id",
+            "10",
+            "--set-env",
+            f"APP_CONFIG={secret}",
+            "--no-input",
+        ]
+    )
+    assert rc_cf == 6 and secret not in raw_cf
+
+    # 3. Tight-colon HTTP auth header scrubbed in log text and error/pretty output
+    assert "DEMO_ONLY" not in redaction.scrub_log_text(
+        "curl -H X-API-Key:DEMO_ONLY https://example.invalid"
+    )
+    rc_p, out_p, err_p, _ = invoke_cli(
+        [
+            "--output",
+            "pretty",
+            "capabilities",
+            "--local",
+            "https://u:DEMO_ONLY@example.invalid/v2",
+        ]
+    )
+    assert rc_p == 2 and "DEMO_ONLY" not in (out_p + err_p)
+
+    # 4. Fine-grained format guard preserves benign model/cluster identifiers
+    for benign in (
+        "hf_internal_testing_model",
+        "sk-model-v2-large",
+        "asiapacific-cluster-01",
+    ):
+        assert redaction.is_secret_token_value(benign) is False, benign
+        assert redaction.scrub_log_text(f"model={benign}") == f"model={benign}"
+        assert redaction.redact_sensitive_fields({"name": benign}) == {"name": benign}
+    for tok in (
+        "AK" + "IAIOSFODNN7EXAMPLE",
+        "AS" + "IAIOSFODNN7EXAMPLE",
+        "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0.sigPart999",
+    ):
+        assert redaction.is_secret_token_value(tok) is True
+        assert tok not in redaction.scrub_log_text(f"leak {tok} end")

@@ -726,7 +726,10 @@ def print_pretty_trials(payload: dict, *, stream) -> None:
                 _D(met.get("request_output_tokens_per_second")).get("p50"),
             )
             c3 = rfb.get("p50") if isinstance(rfb, dict) else rfb
-            tps = next((v for v in (c1, c2, c3) if _n(v)), None)
+            tps = c1 if _n(c1) else None
+            row_tps = (
+                tps if tps is not None else next((v for v in (c2, c3) if _n(v)), None)
+            )
             for val, dst in (
                 (ttft.get("p50"), ttfts),
                 (lat.get("p50"), lats),
@@ -752,7 +755,7 @@ def print_pretty_trials(payload: dict, *, stream) -> None:
                 else:
                     durs.append("-")
             sr_s = f"{sr_v:.1%}" if _n(sr_v := met.get("success_rate")) else "-"
-            row = [lbl, sc, *durs, f"{tps:.2f}" if _n(tps) else "-", sr_s]
+            row = [lbl, sc, *durs, f"{row_tps:.2f}" if _n(row_tps) else "-", sr_s]
             if sh_st:
                 row.insert(1, str(t.get("status") or b.get("run_status") or "-"))
             m_rows.append(row)
