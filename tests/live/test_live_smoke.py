@@ -302,8 +302,12 @@ class LiveCLISmokeTests(unittest.TestCase):
         cls.public_base = _vu.derive_public_server_base(cls.gpustack_url)
         cls.organization_id = _eg("GPUSTACK_ORGANIZATION_ID")
         cfg, b = _eg("GPUSTACK_LIVE_CLI_BIN"), shutil.which("gpustackctl")
-        mod = _eg("GPUSTACK_LIVE_RUN_DEPLOY_APPLY") == "1" or not b
-        mod |= bool(_eg("GPUSTACK_ACCEPTANCE_BUILD"))
+        acc_build = bool(_eg("GPUSTACK_ACCEPTANCE_BUILD"))
+        if acc_build and cfg:
+            raise RuntimeError(
+                "GPUSTACK_LIVE_CLI_BIN cannot be combined with GPUSTACK_ACCEPTANCE_BUILD."
+            )
+        mod = _eg("GPUSTACK_LIVE_RUN_DEPLOY_APPLY") == "1" or not b or acc_build
         if cfg:
             cls.cli_command = [str(Path(shutil.which(cfg) or _sk("No CLI.")).resolve())]
         else:

@@ -143,6 +143,7 @@ jobs:
           "$venv/bin/gpustackctl" capabilities --local --schema --no-input --output json --compact >/dev/null
           mkdir -p "$evidence/skills"
           cp -R skills/gpustack-model-ops "$evidence/skills/"
+          "$venv/bin/python" "$evidence/skills/gpustack-model-ops/scripts/probe_agent_route.py" --self-test > "$evidence/probe-self-test.json"
           echo "GPUSTACK_TEST_CLI_BIN=$venv/bin/gpustackctl" >> "$GITHUB_ENV"
       - name: Exercise eval harness self-test without upstream dependencies
         env:

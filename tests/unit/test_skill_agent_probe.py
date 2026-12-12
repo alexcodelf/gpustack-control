@@ -811,3 +811,105 @@ def test_probe_scrubs_remaining_secret_echoes() -> None:
         assert rc_u == 2
         assert payload_u["ok"] is False
         assert leaked_substr not in raw_u
+
+
+def test_probe_position_alignment_union_kl_needle_escaping_and_vision_schema(
+    tmp_path: Path,
+) -> None:
+    # 1. Position-indexed alignment reports unaligned positions instead of shifting indices
+    r1 = {
+        "choices": [
+            {
+                "logprobs": {
+                    "tokens": ["a", "b", "c"],
+                    "token_logprobs": [-1.0, -2.0, -3.0],
+                    "top_logprobs": [{"a": -1.0}, None, {"c": -3.0}],
+                }
+            }
+        ]
+    }
+    r2 = {
+        "choices": [
+            {
+                "logprobs": {
+                    "tokens": ["a", "b", "c"],
+                    "token_logprobs": [-1.0, -2.0, -3.0],
+                    "top_logprobs": [{"a": -1.0}, {"b": -2.0}, None],
+                }
+            }
+        ]
+    }
+    res_mis = probe.compare_logprob_records(r1, r2)
+    assert res_mis["aligned_tokens"] == 1
+    assert res_mis["unaligned_positions"] == 2
+
+    # 2. Disjoint Top-1 distributions produce positive union-support KL (> 1.0)
+    dis_a = {
+        "choices": [
+            {
+                "logprobs": {
+                    "tokens": ["a"],
+                    "token_logprobs": [0.0],
+                    "top_logprobs": [{"a": 0.0}],
+                }
+            }
+        ]
+    }
+    dis_b = {
+        "choices": [
+            {
+                "logprobs": {
+                    "tokens": ["x"],
+                    "token_logprobs": [0.0],
+                    "top_logprobs": [{"x": 0.0}],
+                }
+            }
+        ]
+    }
+    res_dis = probe.compare_logprob_records(dis_a, dis_b)
+    assert res_dis["kl_mean"] > 1.0
+    assert res_dis["token_mismatch_positions"] == 1
+    assert res_dis["delta_nll"] is None
+
+    # 3. Single-choice prompt mismatch and positive logprobs rejected
+    with pytest.raises(probe.ProbeError) as exc_pos:
+        probe.compare_logprob_records(
+            {**dis_a, "prompt": "one"}, {**dis_a, "prompt": "two"}
+        )
+    assert exc_pos.value.reason == "prompts_ref_mismatch"
+
+    with pytest.raises(probe.ProbeError) as exc_gt0:
+        probe.compare_logprob_records(
+            {
+                "choices": [
+                    {
+                        "logprobs": {
+                            "tokens": ["a"],
+                            "token_logprobs": [1.0],
+                            "top_logprobs": [{"a": 1.0}],
+                        }
+                    }
+                ]
+            },
+            dis_a,
+        )
+    assert exc_gt0.value.reason == "invalid_logprobs_value"
+
+    # 4. generate-needle escapes quotes in seed token into valid JSON
+    rc_n, p_n, _ = _run_cli(["generate-needle", "--seed-token", 'A"B'])
+    assert rc_n == 0
+    embedded = (
+        p_n["prompt"].split("[CONFIG_RECORD service_override] ", 1)[1].splitlines()[0]
+    )
+    assert json.loads(embedded) == p_n["expected"]
+
+    # 5. evaluate-vision word-boundary <think>, invalid color, and bad response schema
+    assert probe.evaluate_vision_answer("re<think>guess</think>d")["passed"] is False
+    rc_c, p_c, _ = _run_cli(
+        ["evaluate-vision", "--expected-color", "123", "--text", "123"]
+    )
+    assert rc_c == 2 and p_c["reason"] == "invalid_color"
+    bad_resp = tmp_path / "bad-vision.json"
+    bad_resp.write_text(json.dumps({"choices": []}), encoding="utf-8")
+    rc_v, p_v, _ = _run_cli(["evaluate-vision", "--response-file", str(bad_resp)])
+    assert rc_v == 2 and p_v["reason"] == "invalid_vision_response"

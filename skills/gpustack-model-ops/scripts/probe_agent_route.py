@@ -373,7 +373,7 @@ def _strip_clean_inline_think(text: str) -> tuple[str, bool, bool]:
         inner = match.group(0)[len("<think>") : -len("</think>")]
         if _has_think_markup(inner):
             return text.strip(), True, True
-    stripped = _THINK_BLOCK_RE.sub("", text).strip()
+    stripped = _THINK_BLOCK_RE.sub(" ", text).strip()
     leaked = _has_think_markup(stripped)
     return stripped, True, leaked
 
@@ -383,10 +383,11 @@ def _build_needle_prompt(
 ) -> tuple[str, float, int]:
     """Generate realistic cluster telemetry filler with a JSON needle at ~55% depth."""
     target_chars = max(1024, target_tokens * 4)
-    needle_line = (
-        f"[CONFIG_RECORD service_override] "
-        f'{{"service": "{service}", "port": {port}, "checksum": "{checksum}"}}'
+    needle_json = json.dumps(
+        {"service": service, "port": port, "checksum": checksum},
+        ensure_ascii=False,
     )
+    needle_line = f"[CONFIG_RECORD service_override] {needle_json}"
     components = (
         "scheduler",
         "router",
@@ -663,6 +664,7 @@ def _extract_prompt_logprob_positions(
             if top_map:
                 positions.append(
                     {
+                        "position": idx,
                         "token": actual_tok,
                         "token_logprob": actual_lp,
                         "top_logprobs": top_map,
@@ -701,6 +703,7 @@ def _extract_prompt_logprob_positions(
             top_map = _truncate_top_logprobs(top_map, validated_k)
         positions.append(
             {
+                "position": idx,
                 "token": tok_s,
                 "token_logprob": tok_lp,
                 "top_logprobs": top_map,
@@ -715,14 +718,20 @@ def _clean_top_logprobs(raw: Any) -> dict[str, float]:
     out: dict[str, float] = {}
     for tk, val in raw.items():
         if (fv := _finite_float(val)) is not None:
+            if fv > 1e-6:
+                raise ProbeError(
+                    "Logprob values must be non-positive (<= 0).",
+                    reason="invalid_logprobs_value",
+                    details={"token": str(tk)},
+                )
             out[str(tk)] = fv
     return out
 
 
 def _compute_position_kl_and_metrics(
     ref_pos: dict[str, Any], cand_pos: dict[str, Any]
-) -> tuple[float, bool, float | None] | None:
-    """Compute renormalized Top-K KL(p_ref || q_cand), top1 agreement, and delta_nll."""
+) -> tuple[float, bool, float | None, bool] | None:
+    """Compute union-support Top-K KL(p_ref || q_cand), top1 agreement, delta_nll, and token_mismatch."""
     ref_lp = _clean_top_logprobs(ref_pos.get("top_logprobs"))
     cand_lp = _clean_top_logprobs(cand_pos.get("top_logprobs"))
     if not ref_lp or not cand_lp:
@@ -737,29 +746,30 @@ def _compute_position_kl_and_metrics(
     p_ref = {t: w / z_ref for t, w in w_ref.items()}
     log_p_ref = {t: (lp - m_ref - log_z_ref) for t, lp in ref_lp.items()}
 
+    union_tokens = set(ref_lp) | set(cand_lp)
     missing = [t for t in ref_lp if t not in cand_lp]
-    cand_vals_for_ref: dict[str, float] = {}
+    cand_vals: dict[str, float] = {}
     if missing:
         min_obs_lp = min(cand_lp.values())
         cand_mass = sum(math.exp(min(lp, 0.0)) for lp in cand_lp.values())
-        tail_mass = max(1e-9, 1.0 - cand_mass)
-        floor_lp = max(
-            -20.0,
-            min(min_obs_lp - 1e-6, math.log(max(tail_mass / len(missing), 1e-9))),
+        tail_mass = max(1e-12, 1.0 - cand_mass)
+        floor_lp = min(
+            min_obs_lp - 1e-6,
+            math.log(max(tail_mass / len(missing), 1e-12)),
         )
-        for t in ref_lp:
-            cand_vals_for_ref[t] = cand_lp.get(t, floor_lp)
+        for t in union_tokens:
+            cand_vals[t] = cand_lp.get(t, floor_lp)
     else:
-        for t in ref_lp:
-            cand_vals_for_ref[t] = cand_lp[t]
+        for t in union_tokens:
+            cand_vals[t] = cand_lp[t]
 
-    m_cand = max(cand_vals_for_ref.values())
-    w_cand = {t: math.exp(lp - m_cand) for t, lp in cand_vals_for_ref.items()}
+    m_cand = max(cand_vals.values())
+    w_cand = {t: math.exp(lp - m_cand) for t, lp in cand_vals.items()}
     z_cand = sum(w_cand.values())
     if z_cand <= 0.0 or not math.isfinite(z_cand):
         return None
     log_z_cand = math.log(z_cand)
-    log_q_cand = {t: (lp - m_cand - log_z_cand) for t, lp in cand_vals_for_ref.items()}
+    log_q_cand = {t: (lp - m_cand - log_z_cand) for t, lp in cand_vals.items()}
 
     kl = sum(p_ref[t] * (log_p_ref[t] - log_q_cand[t]) for t in ref_lp)
     if not math.isfinite(kl):
@@ -774,21 +784,38 @@ def _compute_position_kl_and_metrics(
     delta_nll: float | None = None
     ref_tok = ref_pos.get("token") if isinstance(ref_pos.get("token"), str) else None
     cand_tok = cand_pos.get("token") if isinstance(cand_pos.get("token"), str) else None
-    if not (ref_tok is not None and cand_tok is not None and ref_tok != cand_tok):
-        ref_tok_lp = _finite_float(ref_pos.get("token_logprob"))
-        cand_tok_lp = _finite_float(cand_pos.get("token_logprob"))
+    tok_mismatch = bool(
+        ref_tok is not None and cand_tok is not None and ref_tok != cand_tok
+    )
+    ref_tok_lp = _finite_float(ref_pos.get("token_logprob"))
+    cand_tok_lp = _finite_float(cand_pos.get("token_logprob"))
+    if (ref_tok_lp is not None and ref_tok_lp > 1e-6) or (
+        cand_tok_lp is not None and cand_tok_lp > 1e-6
+    ):
+        raise ProbeError(
+            "token_logprob values must be non-positive (<= 0).",
+            reason="invalid_logprobs_value",
+        )
+    if not tok_mismatch:
         actual_tok = ref_tok if ref_tok is not None else cand_tok
         if actual_tok is not None:
             if ref_tok_lp is None:
                 ref_tok_lp = ref_lp.get(actual_tok)
             if cand_tok_lp is None:
                 cand_tok_lp = cand_lp.get(actual_tok)
+        if (ref_tok_lp is not None and ref_tok_lp > 1e-6) or (
+            cand_tok_lp is not None and cand_tok_lp > 1e-6
+        ):
+            raise ProbeError(
+                "token_logprob values must be non-positive (<= 0).",
+                reason="invalid_logprobs_value",
+            )
         if ref_tok_lp is not None and cand_tok_lp is not None:
             dnll = (-cand_tok_lp) - (-ref_tok_lp)
             if math.isfinite(dnll):
                 delta_nll = dnll
 
-    return kl, top1_ok, delta_nll
+    return kl, top1_ok, delta_nll, tok_mismatch
 
 
 def _normalize_logprobs_record(
@@ -822,10 +849,16 @@ def _normalize_logprobs_record(
                 reason="invalid_logprobs_ref",
                 details=det,
             )
+        raw_prompt = parsed.get("prompt")
+        prompt_str = (
+            raw_prompt
+            if isinstance(raw_prompt, str) and raw_prompt
+            else "<completion_0>"
+        )
         return {
             "version": 1,
             "mode": mode,
-            "prompts": [{"prompt": "<completion_0>", "positions": positions}],
+            "prompts": [{"prompt": prompt_str, "positions": positions}],
         }
     prompts = parsed.get("prompts")
     if not isinstance(prompts, list) or not prompts:
@@ -942,25 +975,78 @@ def compare_logprob_records(
     all_top1: list[int] = []
     all_dnll: list[float] = []
     all_unidentified = 0
+    total_unaligned = 0
+    total_tok_mismatch = 0
     per_prompt: list[dict[str, Any]] = []
+
+    def _safe_mean(vals: list[float]) -> float:
+        try:
+            res = statistics.fmean(vals)
+        except OverflowError as exc:
+            raise ProbeError(
+                "Logprobs metric aggregation overflowed.",
+                reason="logprobs_numeric_overflow",
+            ) from exc
+        if not math.isfinite(res):
+            raise ProbeError(
+                "Logprobs metric aggregation produced a non-finite value.",
+                reason="logprobs_numeric_overflow",
+            )
+        return res
+
+    def _safe_se(vals: list[float]) -> float:
+        if len(vals) < 2:
+            return 0.0
+        try:
+            res = statistics.stdev(vals) / math.sqrt(len(vals))
+        except OverflowError as exc:
+            raise ProbeError(
+                "Logprobs standard error overflowed.",
+                reason="logprobs_numeric_overflow",
+            ) from exc
+        return res if math.isfinite(res) else 0.0
 
     for idx, (ref_item, cand_item) in enumerate(
         zip(ref_norm["prompts"], cand_norm["prompts"], strict=True)
     ):
         ref_pos_list = ref_item["positions"]
         cand_pos_list = cand_item["positions"]
-        aligned = min(len(ref_pos_list), len(cand_pos_list))
+        ref_by_pos: dict[int, dict[str, Any]] = {}
+        for i, p in enumerate(ref_pos_list):
+            pk = p["position"] if type(p.get("position")) is int else i
+            if pk in ref_by_pos:
+                raise ProbeError(
+                    f"Duplicate token position {pk} in --ref prompt {idx}.",
+                    reason="invalid_logprobs_ref",
+                )
+            ref_by_pos[pk] = p
+        cand_by_pos: dict[int, dict[str, Any]] = {}
+        for i, p in enumerate(cand_pos_list):
+            pk = p["position"] if type(p.get("position")) is int else i
+            if pk in cand_by_pos:
+                raise ProbeError(
+                    f"Duplicate token position {pk} in --candidate prompt {idx}.",
+                    reason="invalid_logprobs_ref",
+                )
+            cand_by_pos[pk] = p
+        common_positions = sorted(ref_by_pos.keys() & cand_by_pos.keys())
+        unaligned = len(ref_by_pos.keys() ^ cand_by_pos.keys())
+        total_unaligned += unaligned
         p_kls: list[float] = []
         p_top1: list[int] = []
         p_dnll: list[float] = []
         p_unidentified = 0
-        for pos_idx in range(aligned):
+        p_tok_mismatch = 0
+        for pos_key in common_positions:
             metrics = _compute_position_kl_and_metrics(
-                ref_pos_list[pos_idx], cand_pos_list[pos_idx]
+                ref_by_pos[pos_key], cand_by_pos[pos_key]
             )
             if metrics is None:
                 continue
-            kl_v, top1_v, dnll_v = metrics
+            kl_v, top1_v, dnll_v, tok_mm = metrics
+            if tok_mm:
+                p_tok_mismatch += 1
+                total_tok_mismatch += 1
             p_kls.append(kl_v)
             p_top1.append(1 if top1_v else 0)
             all_kls.append(kl_v)
@@ -971,21 +1057,21 @@ def compare_logprob_records(
             else:
                 p_unidentified += 1
                 all_unidentified += 1
-        p_mean = statistics.fmean(p_kls) if p_kls else 0.0
-        p_se = (
-            statistics.stdev(p_kls) / math.sqrt(len(p_kls)) if len(p_kls) >= 2 else 0.0
-        )
+        p_mean = _safe_mean(p_kls) if p_kls else 0.0
+        p_se = _safe_se(p_kls)
         per_prompt.append(
             {
                 "prompt_index": idx,
                 "aligned_tokens": len(p_kls),
+                "unaligned_positions": unaligned,
+                "token_mismatch_positions": p_tok_mismatch,
                 "ref_tokens": len(ref_pos_list),
                 "cand_tokens": len(cand_pos_list),
                 "unidentified_prompt_positions": p_unidentified,
                 "kl_mean": round(p_mean, 9),
                 "kl_se": round(p_se, 9),
-                "top1_agreement": round(statistics.fmean(p_top1), 6) if p_top1 else 0.0,
-                "delta_nll": round(statistics.fmean(p_dnll), 6) if p_dnll else None,
+                "top1_agreement": round(_safe_mean(p_top1), 6) if p_top1 else 0.0,
+                "delta_nll": round(_safe_mean(p_dnll), 6) if p_dnll else None,
             }
         )
 
@@ -999,18 +1085,16 @@ def compare_logprob_records(
             "reason": "zero_aligned_tokens",
             "prompt_count": len(per_prompt),
             "aligned_tokens": 0,
+            "unaligned_positions": total_unaligned,
+            "token_mismatch_positions": total_tok_mismatch,
             "unidentified_prompt_positions": 0,
             "kl_se_note": "token_level_iid_unadjusted",
         }
 
-    g_mean = statistics.fmean(all_kls)
-    g_se = (
-        statistics.stdev(all_kls) / math.sqrt(len(all_kls))
-        if len(all_kls) >= 2
-        else 0.0
-    )
-    g_top1 = statistics.fmean(all_top1)
-    g_dnll = statistics.fmean(all_dnll) if all_dnll else None
+    g_mean = _safe_mean(all_kls)
+    g_se = _safe_se(all_kls)
+    g_top1 = _safe_mean(all_top1)
+    g_dnll = _safe_mean(all_dnll) if all_dnll else None
 
     return {
         "mode": "offline_logprob_compare",
@@ -1020,6 +1104,8 @@ def compare_logprob_records(
         "evaluation_status": "inconclusive",
         "prompt_count": len(per_prompt),
         "aligned_tokens": len(all_kls),
+        "unaligned_positions": total_unaligned,
+        "token_mismatch_positions": total_tok_mismatch,
         "unidentified_prompt_positions": all_unidentified,
         "kl_mean": round(g_mean, 9),
         "kl_se": round(g_se, 9),
@@ -1103,7 +1189,7 @@ def evaluate_vision_answer(
 ) -> dict[str, Any]:
     """Strictly verify a single-word color response after stripping clean <think> blocks."""
     exp = str(expected_color).strip().lower()
-    if not exp or any(ch.isspace() for ch in exp):
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", exp):
         raise ProbeError(
             "--expected-color must be a single non-empty English color word.",
             reason="invalid_color",
@@ -1507,16 +1593,34 @@ def _load_vision_response_file(path_str: str) -> tuple[str, str | None]:
             details={"path": path_str},
         )
     choices = parsed.get("choices")
-    ch = (
-        choices[0]
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict)
-        else {}
-    )
-    msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
-    raw_content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProbeError(
+            "--response-file must contain a non-empty 'choices' list.",
+            reason="invalid_vision_response",
+            details={"path": path_str},
+        )
+    ch = choices[0]
+    msg = ch.get("message")
+    if not isinstance(msg, dict):
+        raise ProbeError(
+            "--response-file choice must contain a 'message' object.",
+            reason="invalid_vision_response",
+            details={"path": path_str},
+        )
     finish_reason = (
         ch.get("finish_reason") if isinstance(ch.get("finish_reason"), str) else None
     )
+    content = msg.get("content")
+    if content is None and finish_reason == "length":
+        raw_content = ""
+    elif isinstance(content, str):
+        raw_content = content
+    else:
+        raise ProbeError(
+            "--response-file choice message.content must be a string.",
+            reason="invalid_vision_response",
+            details={"path": path_str},
+        )
     return raw_content, finish_reason
 
 
