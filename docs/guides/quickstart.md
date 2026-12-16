@@ -13,7 +13,13 @@ npx skills add alexcodelf/gpustack-control
 npx skills add alexcodelf/gpustack-control --skill gpustack-model-ops --agent claude-code codex cursor pi -g --copy -y
 ```
 
-In Claude Code without Node.js, run `/plugin marketplace add alexcodelf/gpustack-control` then `/plugin install gpustack-model-ops@gpustack-control`, or copy `skills/gpustack-model-ops` into your agent directory:
+From a local repository checkout (after cloning in Step 2) without Node.js, verify and install the Skill directly with Python 3.11+ (defaults to `~/.agents/skills/gpustack-model-ops`, or pass `--agent`):
+
+```bash
+python3 scripts/install_skill.py --agent claude-code cursor codex antigravity
+```
+
+In Claude Code without Node.js, you can also run `/plugin marketplace add alexcodelf/gpustack-control` then `/plugin install gpustack-model-ops@gpustack-control`, or copy `skills/gpustack-model-ops` into your agent directory:
 
 | Agent | Project directory | User directory | Invocation |
 | --- | --- | --- | --- |
@@ -24,7 +30,7 @@ In Claude Code without Node.js, run `/plugin marketplace add alexcodelf/gpustack
 
 Replace the entire directory on upgrade and store private task records outside it. See [execution.md](../../skills/gpustack-model-ops/references/execution.md) for host checks.
 
-For online model-card and `config.json` inspection during tuning, users can optionally enable the official Hugging Face MCP server (`https://huggingface.co/mcp`) / `huggingface/skills` (`hf-cli`), or ModelScope MCP (`modelscope-mcp-server`) / `modelscope/modelscope-skills` (`ms-hub`) on China networks. When no external MCP is configured, built-in `gpustackctl models inspect --include-source-response` and offline GPUStack Server catalog clues still work out of the box (see [tuning-clues.md](../../skills/gpustack-model-ops/references/tuning-clues.md)).
+For online model-card and `config.json` inspection during tuning, users can optionally enable the official Hugging Face MCP server (`https://huggingface.co/mcp`) / `huggingface/skills` (`hf-cli`), or `modelscope/modelscope-skills` (`ms-hub`) / local `modelscope-mcp-server` on China or international networks (set `MODELSCOPE_ENDPOINT=https://www.modelscope.ai` for international ModelScope endpoints). Without any external MCP, built-in `gpustackctl models inspect --include-source-response` hydrates `config.json` on both Hugging Face and ModelScope alongside offline GPUStack Server catalog clues (see [tuning-clues.md](../../skills/gpustack-model-ops/references/tuning-clues.md)).
 
 ## 2. Install `gpustackctl`
 
