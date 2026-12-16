@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,15 +16,23 @@ import httpx
 
 from ...clients.gpustack_client import tls_context, use_proxy_env_for_url
 from ...core import value_utils as _vu
-from ...core.errors import APIError
-from ...core.redaction import redact_sensitive_fields, redact_url_credentials
+from ...core.errors import APIError, ValidationError
+from ...core.redaction import (
+    redact_sensitive_fields,
+    redact_url_credentials,
+    scrub_inline_secrets,
+)
 from ..configuration_identity import _errs, _t
 
 _sl, _sn, _in = _vu.string_list_or_empty, _vu.string_or_none, _vu.int_or_none
 DEFAULT_TIMEOUT, MAX_SOURCE_RESPONSE_BYTES, MAX_SOURCE_REDIRECTS = 10.0, 8_000_000, 5
 _TO, _REDIR = DEFAULT_TIMEOUT, frozenset({301, 302, 303, 307, 308})
 _SH = frozenset({"authorization", "proxy-authorization", "cookie"})
-_HFU, _SPU = "huggingface_config_unavailable", "local_path_metadata_sparse"
+_HFU, _MSU, _SPU = (
+    "huggingface_config_unavailable",
+    "modelscope_config_unavailable",
+    "local_path_metadata_sparse",
+)
 KNOWN_BACKEND_SIGNALS = _t("vllm sglang lmdeploy ollama tgi text-generation-inference")
 KNOWN_QUANTIZATION_SIGNALS = _t("awq gptq gguf bnb-4bit 4bit 8bit int4 int8 fp8")
 _BS, _QS = KNOWN_BACKEND_SIGNALS, KNOWN_QUANTIZATION_SIGNALS
@@ -33,7 +42,7 @@ WEIGHT_FILE_EXTENSIONS = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
 _HF_API = "https://huggingface.co/api/models"
 _MS_API = "https://www.modelscope.cn/api/v1/models"
 _DTYPES = {"bfloat16": "BF16", "float16": "FP16", "float32": "FP32"}
-_MSGS_S = "incomplete=The model source did not provide all normalized profile evidence.;;hf_cfg=Hugging Face config.json could not be hydrated; available model-info evidence was preserved.;;ms_rev=ModelScope did not confirm the requested revision; the reported revision is preserved.;;lp_read=config.json exists for the local_path but could not be read from the control machine.;;lp_json=config.json exists for the local_path but is not valid JSON.;;lp_obj=config.json exists for the local_path but does not decode to a JSON object.;;lp_unseen=The local_path is not visible on the control machine; GPUStack may still resolve it from the server or workers.;;lp_trunc=Local model directory inspection was truncated to keep planning bounded; metadata may be partial.;;lp_nocfg=The local model directory did not expose a readable config.json; planner confidence is reduced.;;sp_unobserved=Only sparse metadata could be inferred from the local_path string; review backend and cluster selection before apply.;;sp_file=Observed a GGUF file locally, but companion metadata was limited; review the generated plan before apply.;;sp_directory=Only partial metadata could be inferred from the local model directory; review the generated plan before apply.;;lp_gguf=local_path file inputs must point to a .gguf file. Use the containing model directory for non-GGUF local models.;;lp_type=local_path must resolve to a regular file or directory when it is visible locally.;;too_large=Model source response exceeds the inspection size limit.;;bad_scheme=Remote source URL must use the http or https scheme.;;bad_url=Remote source URL must be a valid http or https URL.;;redir=Remote source exceeded the redirect limit.;;reach=Failed to reach remote model source.;;bad_json=Remote source returned invalid or ambiguous JSON.;;non_obj=Remote source returned a non-object JSON payload.;;ms_code=ModelScope returned a non-success response.;;ms_data=ModelScope response did not include a Data object.;;empty_id=Model identifier cannot be empty.;;lp_rev=local_path source does not support revision selection.;;lp_abs=local_path model identifier must be an absolute path.;;bad_src=Unsupported model source.;;miss_pt=Hugging Face payload did not include pipeline_tag."
+_MSGS_S = "incomplete=The model source did not provide all normalized profile evidence.;;hf_cfg=Hugging Face config.json could not be hydrated; available model-info evidence was preserved.;;ms_cfg=ModelScope config.json could not be hydrated; available model-info evidence was preserved.;;ms_ep=MODELSCOPE_ENDPOINT must be a valid http or https base URL without credentials, query, or fragment.;;ms_rev=ModelScope did not confirm the requested revision; the reported revision is preserved.;;lp_read=config.json exists for the local_path but could not be read from the control machine.;;lp_json=config.json exists for the local_path but is not valid JSON.;;lp_obj=config.json exists for the local_path but does not decode to a JSON object.;;lp_unseen=The local_path is not visible on the control machine; GPUStack may still resolve it from the server or workers.;;lp_trunc=Local model directory inspection was truncated to keep planning bounded; metadata may be partial.;;lp_nocfg=The local model directory did not expose a readable config.json; planner confidence is reduced.;;sp_unobserved=Only sparse metadata could be inferred from the local_path string; review backend and cluster selection before apply.;;sp_file=Observed a GGUF file locally, but companion metadata was limited; review the generated plan before apply.;;sp_directory=Only partial metadata could be inferred from the local model directory; review the generated plan before apply.;;lp_gguf=local_path file inputs must point to a .gguf file. Use the containing model directory for non-GGUF local models.;;lp_type=local_path must resolve to a regular file or directory when it is visible locally.;;too_large=Model source response exceeds the inspection size limit.;;bad_scheme=Remote source URL must use the http or https scheme.;;bad_url=Remote source URL must be a valid http or https URL.;;redir=Remote source exceeded the redirect limit.;;reach=Failed to reach remote model source.;;bad_json=Remote source returned invalid or ambiguous JSON.;;non_obj=Remote source returned a non-object JSON payload.;;ms_code=ModelScope returned a non-success response.;;ms_data=ModelScope response did not include a Data object.;;empty_id=Model identifier cannot be empty.;;empty_rev=Model revision cannot be empty.;;lp_rev=local_path source does not support revision selection.;;lp_abs=local_path model identifier must be an absolute path.;;bad_src=Unsupported model source.;;miss_pt=Hugging Face payload did not include pipeline_tag."
 _MSGS = dict(p.split("=", 1) for p in _MSGS_S.split(";;"))
 _val, _vr = _errs(_MSGS)
 _api, _ar = _errs(_MSGS, dflt=APIError)
@@ -89,6 +98,8 @@ class ModelMetadata:
     def to_source_response_dict(self):
         """Return the redacted upstream response for source inspection."""
         p = redact_sensitive_fields(self.raw, drop_fields={"env"})
+        p = redact_url_credentials(p, preserve_locations=True)
+        p = scrub_inline_secrets(p, preserve_url_locations=True)
         return p if isinstance(p, dict) else {}
 
 
@@ -129,11 +140,17 @@ def fetch_json_payload(
     if body is not None and not any(k.lower() == "content-type" for k in hdrs):
         hdrs["Content-Type"] = "application/json"
     mx, tl = MAX_SOURCE_RESPONSE_BYTES, "source_response_too_large"
+    deadline = None if timeout is None else monotonic() + float(timeout)
     while True:
         ru = redact_url_credentials(cur)
+        hop_to = timeout
+        if deadline is not None:
+            hop_to = deadline - monotonic()
+            if hop_to <= 0:
+                raise _api("reach", url=ru, reason="Request timed out.")
         try:
             ver, te = tls_context(), use_proxy_env_for_url(cur)
-            kw = {"timeout": timeout, "follow_redirects": False, "verify": ver}
+            kw = {"timeout": hop_to, "follow_redirects": False, "verify": ver}
             c = httpx.Client(**kw, trust_env=te)
             with c, c.stream(m, cur, content=body, headers=hdrs) as r:
                 st = r.status_code
@@ -157,6 +174,8 @@ def fetch_json_payload(
                 _ar(over, "too_large", url=ru, reason=tl)
                 chunks = bytearray()
                 for chunk in r.iter_bytes():
+                    if deadline is not None and monotonic() > deadline:
+                        raise _api("reach", url=ru, reason="Request timed out.")
                     _ar(len(chunks) + len(chunk) > mx, "too_large", url=ru, reason=tl)
                     chunks.extend(chunk)
                 raw_body = bytes(chunks)
@@ -218,7 +237,11 @@ def _cw(payload):
             if (v := sc.get(k)) is None:
                 continue
             i = _in(v)
-            n = int(v) if i is None and isinstance(v, str) and v.isdecimal() else i
+            n = (
+                int(v)
+                if i is None and isinstance(v, str) and len(v) <= 20 and v.isdecimal()
+                else i
+            )
             if n is None or n <= 0:
                 return None
             limits.add(n)
@@ -329,29 +352,114 @@ def search_huggingface_models(*, query, limit=5, timeout=5.0):
     return out
 
 
-def _ms_meta(item, mid, canon, raw, w, *, full):
+def _ms_endpoints():
+    raw_env = os.environ.get("MODELSCOPE_ENDPOINT", "")
+    if not raw_env.strip():
+        return _MS_API, "https://modelscope.cn"
+    raw = raw_env.strip()
+    ru = redact_url_credentials(raw)
+
+    def _bad_ep():
+        raise _val("ms_ep", url=ru, reason="invalid_modelscope_endpoint")
+
+    if (
+        any(ch.isspace() or ord(ch) < 32 for ch in raw)
+        or "\\" in raw
+        or any(d in raw for d in ("?", "#", "@"))
+    ):
+        _bad_ep()
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        _bad_ep()
+    sc = parts.scheme.lower()
+    host = parts.hostname
+    if (
+        sc not in {"http", "https"}
+        or not parts.netloc
+        or not host
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+        or (port is not None and not (1 <= port <= 65535))
+        or ".." in parts.path.split("/")
+    ):
+        _bad_ep()
+    path = re.sub(r"/+", "/", parts.path).rstrip("/")
+    for sfx in ("/api/v1/models", "/api/v1"):
+        if path.lower().endswith(sfx):
+            path = path[: -len(sfx)].rstrip("/")
+            break
+    host_fmt = f"[{host}]" if ":" in host else host.lower()
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    base = f"{sc}://{netloc}{path}"
+    return f"{base}/api/v1/models", base
+
+
+def _cfg_quant_signals(cfg_d):
+    tokens: list[str] = []
+
+    def _walk(node: Any, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(node, str):
+            tokens.append(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if v is True and isinstance(k, str):
+                    tokens.append(k)
+                elif (
+                    isinstance(k, str)
+                    and k.lower() in {"bits", "w_bit", "weight_bits"}
+                    and type(v) is int
+                    and v in (4, 8)
+                ):
+                    tokens.append(f"{v}bit")
+                else:
+                    _walk(v, depth + 1)
+        elif isinstance(node, list):
+            for it in node:
+                _walk(it, depth + 1)
+
+    _walk(cfg_d)
+    return _sig(_QS, *tokens)
+
+
+def _ms_meta(
+    item, mid, canon, raw, w, *, full, cfg=None, web_base="https://modelscope.cn"
+):
     bi = _d(_d(item.get("BackendSupport")).get("backend_info"))
     sf = _d(_d(item.get("ModelInfos")).get("safetensor"))
+    cfg_d = _d(cfg)
     rt = item.get("Tasks") if isinstance(item.get("Tasks"), list) else ()
     tn = [n for x in rt if isinstance(x, dict) if (n := _sn(x.get("Name")))]
     tasks = dedupe(tn) or _sl(bi.get("deploy_task"))
     bcs = dedupe([k for k, v in bi.items() if k != "deploy_task" and v])
     files = sf.get("files", [])
     fnames = [f.get("name", "") for f in files if isinstance(f, dict)]
-    ttypes = _sl(sf.get("tensor_type"))
-    arch, mtypes = _sl(item.get("Architectures")), _sl(item.get("ModelType"))
+    cfg_tt, cfg_qs = [], []
+    if full and cfg_d:
+        for k in ("torch_dtype", "dtype"):
+            if isinstance(v := _fnk(cfg_d, k), str) and v.strip():
+                cfg_tt.append(_DTYPES.get(v.strip().lower(), v.strip().upper()))
+        cfg_qs = _cfg_quant_signals(cfg_d)
+    ttypes = dedupe(_sl(sf.get("tensor_type")) + cfg_tt)
+    arch = dedupe(_sl(item.get("Architectures")) + _sl(cfg_d.get("architectures")))
+    mtypes = dedupe(_sl(item.get("ModelType")) + _sl(cfg_d.get("model_type")))
     pks = ("parameter_count", "total_parameters", "model_size")
     pc_v = next((v for k in pks if (v := _in(sf.get(k))) is not None and v >= 0), None)
     pc = pc_v if full else None
     wb = _cwb(files, name_field="name") if full else None
-    qs = _sig(_QS, " ".join([*mtypes, *fnames, *ttypes]))
+    qs = dedupe(_sig(_QS, " ".join([*mtypes, *fnames, *ttypes])) + cfg_qs)
     libs = dedupe(_sl(item.get("Libraries")) + _sl(item.get("Frameworks")))
     rev, lic = _sn(item.get("Revision")), _sn(item.get("License"))
     pt = tasks[0] if tasks else None
     dt, tags = ttypes if full else [], [] if full else _sl(item.get("Tags"))
     dl, lk = _in(item.get("Downloads")), _in(item.get("Stars"))
-    cw, fc = _cw(item), len(files) or None
-    a = (rev, None, None, lic, pt, f"https://modelscope.cn/models/{canon}", pc, wb, dt)
+    cw, fc = _cw(cfg_d) or _cw(item), len(files) or None
+    a = (rev, None, None, lic, pt, f"{web_base}/models/{canon}", pc, wb, dt)
     b = (tasks, arch, mtypes, libs, bcs, ttypes, qs, cw, fc, dl, lk, tags, w, raw)
     return ModelMetadata("modelscope", mid, canon, *a, *b), bcs
 
@@ -364,21 +472,60 @@ def _ms_check(pl, **det):
 
 def fetch_modelscope_metadata(*, model, revision=None, timeout=_TO):
     """Fetch and normalize model metadata from ModelScope."""
-    mid = _rmid("modelscope", model)
-    q = f"?{urlencode({'Revision': revision})}" if revision else ""
-    payload = fetch_json(f"{_MS_API}/{_ep(mid)}{q}", timeout=timeout)
+    mid, start = _rmid("modelscope", model), monotonic()
+    req_rev = _sn(revision)
+    _vr(revision is not None and req_rev is None, "empty_rev", source="modelscope")
+    ms_api, web_base = _ms_endpoints()
+    q = f"?{urlencode({'Revision': req_rev})}" if req_rev is not None else ""
+    payload = fetch_json(f"{ms_api}/{_ep(mid)}{q}", timeout=timeout)
     data = _ms_check(payload, model=mid)
     canon = _sn(_d(data.get("BackendSupport")).get("model_id")) or mid
-    w = []
-    md, bcs = _ms_meta(data, mid, canon, payload, w, full=True)
+    w, cfg = [], _d(data.get("config"))
+    rep_rev = _sn(data.get("Revision"))
+    rev_q = rep_rev or req_rev or "master"
+    rem = max(0.0, timeout - (monotonic() - start))
+    if not cfg:
+        det_b = {"model": canon, "revision": rev_q}
+        if rem <= 0:
+            _wi(w, _MSU, "ms_cfg", det_b | {"reason": "timeout_budget_exhausted"})
+        else:
+            try:
+                rq = urlencode({"Revision": rev_q, "FilePath": "config.json"})
+                cu = f"{ms_api}/{_ep(canon)}/repo?{rq}"
+                fetched = fetch_json(cu, timeout=rem)
+                mc = fetched.get("Code")
+                is_err_env = (
+                    "architectures" not in fetched
+                    and "model_type" not in fetched
+                    and (
+                        fetched.get("Success") is False
+                        or (type(mc) is int and mc != 200)
+                    )
+                )
+                if is_err_env:
+                    det = det_b | {"reason": "remote_error_envelope"}
+                    if type(mc) is int:
+                        det["payload_code"] = mc
+                    _wi(w, _MSU, "ms_cfg", det)
+                else:
+                    cfg = fetched
+            except (APIError, ValidationError) as exc:
+                det = det_b | {"error_code": exc.code}
+                if (sc := exc.details.get("status_code")) is not None:
+                    det["status_code"] = sc
+                _wi(w, _MSU, "ms_cfg", det, reason="remote_request_failed")
+    raw_out = {**payload, "config": cfg} if cfg else payload
+    md, bcs = _ms_meta(
+        data, mid, canon, raw_out, w, full=True, cfg=cfg, web_base=web_base
+    )
     ms_c1 = (md.architectures, "missing_architectures", "Architectures")
     ms_c2 = (md.model_types, "missing_model_type", "ModelType")
     ms_c3 = (bcs, "missing_backend_candidates", "backend recommendations")
     for val, code, f in (ms_c1, ms_c2, ms_c3):
         if not val:
             _wi(w, code, msg=f"ModelScope payload did not include {f}.")
-    if revision is not None and revision != md.revision:
-        d = {"requested_revision": revision, "reported_revision": md.revision}
+    if req_rev is not None and req_rev != md.revision:
+        d = {"requested_revision": req_rev, "reported_revision": md.revision}
         _wi(w, "source_revision_unverified", "ms_rev", d)
     return md
 
@@ -389,9 +536,10 @@ def search_modelscope_models(*, query, limit=5, timeout=5.0):
     owner, _, m_q = nq.partition("/")
     if "/" not in nq or not owner.strip() or not m_q.strip():
         return []
+    ms_api, web_base = _ms_endpoints()
     body = {"Path": owner.strip(), "Search": m_q.strip(), "PageNumber": 1}
     body["PageSize"] = max(1, min(limit * 4, 20))
-    data = _ms_check(put_json(_MS_API, payload=body, timeout=timeout), query=nq)
+    data = _ms_check(put_json(ms_api, payload=body, timeout=timeout), query=nq)
     if not isinstance(models := data.get("Models"), list):
         return []
     out = []
@@ -399,7 +547,7 @@ def search_modelscope_models(*, query, limit=5, timeout=5.0):
         own, nm = _sn(it.get("Path")), _sn(it.get("Name"))
         fb = f"{own}/{nm}" if own and nm else None
         if mid := _sn(_d(it.get("BackendSupport")).get("model_id")) or fb:
-            out.append(_ms_meta(it, mid, mid, it, [], full=False)[0])
+            out.append(_ms_meta(it, mid, mid, it, [], full=False, web_base=web_base)[0])
             if len(out) >= limit:
                 break
     return out

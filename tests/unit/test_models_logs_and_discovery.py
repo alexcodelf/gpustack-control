@@ -296,10 +296,108 @@ def test_sources_hf_ms_local_path_and_evaluation(tmp_path: Path) -> None:
     )
     mi_d["ModelInfos"] = {"safetensor": {"files": ms_f, "parameter_count": 500}}
     fj_t = "gpustack_ctl.models.sources.base.fetch_json"
-    with patch(fj_t, side_effect=[hi, hc, {"Code": 200, "Data": mi_d}]):
+    with patch(fj_t, side_effect=[hi, hc, {"Code": 200, "Data": mi_d}, hc]):
         hfm = msb.fetch_model_metadata(source="huggingface", model="org/M1")
         msm = msb.fetch_model_metadata(source="modelscope", model="org/M1")
     assert hfm.context_window == 32768 and "vLLM" in msm.backend_candidates
+    assert msm.context_window == 32768
+    assert msm.raw["config"]["max_position_embeddings"] == 32768
+
+    ms_urls: list[str] = []
+
+    def _ms_cfg_404(url: str, **_kw: object) -> dict[str, Any]:
+        ms_urls.append(url)
+        if "/repo?" in url:
+            raise _A("not found", details={"status_code": 404})
+        return {"Code": 200, "Data": mi_d}
+
+    with (
+        patch.dict("os.environ", {"MODELSCOPE_ENDPOINT": "https://www.modelscope.ai/"}),
+        patch(fj_t, side_effect=_ms_cfg_404),
+    ):
+        msm_ai = msb.fetch_model_metadata(source="modelscope", model="org/M1")
+    assert ms_urls[0].startswith("https://www.modelscope.ai/api/v1/models/org/M1")
+    assert "/repo?Revision=v1&FilePath=config.json" in ms_urls[1]
+    assert msm_ai.source_url == "https://www.modelscope.ai/models/org/M1"
+    assert "vLLM" in msm_ai.backend_candidates
+    assert any(w["code"] == "modelscope_config_unavailable" for w in msm_ai.warnings)
+
+    for bad_ep in (
+        "ftp://bad.example",
+        "https://user:pass@www.modelscope.ai",
+        "https://www.modelscope.ai?token=secret",
+        "https://www.modelscope.ai?",
+        "https://www.modelscope.ai#",
+        "https://@www.modelscope.ai",
+        "https://www.modelscope.ai:0",
+        "https://www.modelscope.ai/a\nb",
+        "https://www.modelscope.ai\\bad",
+    ):
+        with patch.dict("os.environ", {"MODELSCOPE_ENDPOINT": bad_ep}):
+            err = _fail(
+                _V, msb.fetch_model_metadata, source="modelscope", model="org/M1"
+            )
+            assert err.details["reason"] == "invalid_modelscope_endpoint"
+
+    # Strip /api/v1 suffix, redact URL/inline secrets in source_response, ignore false quant flags,
+    # pin /repo to Data.Revision, and degrade on HTTP-200 error envelopes & huge digits.
+    ms_cfg_sec = {
+        "architectures": ["Qwen2ForCausalLM"],
+        "max_position_embeddings": "9" * 5000,
+        "quantization_config": {"load_in_4bit": False, "quant_method": "awq"},
+        "notes_url": "https://cdn.example/f?token=supersecret123",
+        "comment": "Authorization: Bearer mysecret123456",
+    }
+    ms_seen: list[str] = []
+
+    def _ms_sec_fetch(url: str, **_kw: object) -> dict[str, Any]:
+        ms_seen.append(url)
+        if "/repo?" in url:
+            return ms_cfg_sec
+        return {"Code": 200, "Data": {**mi_d, "max_position_embeddings": 16384}}
+
+    with (
+        patch.dict(
+            "os.environ", {"MODELSCOPE_ENDPOINT": "https://www.modelscope.ai/api/v1/"}
+        ),
+        patch(fj_t, side_effect=_ms_sec_fetch),
+    ):
+        msm_sec = msb.fetch_model_metadata(
+            source="modelscope", model="org/M1", revision="master"
+        )
+    assert (
+        ms_seen[0] == "https://www.modelscope.ai/api/v1/models/org/M1?Revision=master"
+    )
+    assert "/repo?Revision=v1&FilePath=config.json" in ms_seen[1]
+    assert msm_sec.source_url == "https://www.modelscope.ai/models/org/M1"
+    assert "awq" in msm_sec.quantizations and "4bit" not in msm_sec.quantizations
+    sr_txt = json.dumps(msm_sec.to_source_response_dict())
+    assert "supersecret123" not in sr_txt and "mysecret123456" not in sr_txt
+
+    with patch(
+        fj_t,
+        side_effect=[
+            {"Code": 200, "Data": mi_d},
+            {"Code": 10010, "Success": False, "Message": "missing"},
+        ],
+    ):
+        msm_env = msb.fetch_model_metadata(source="modelscope", model="org/M1")
+    assert any(
+        w["code"] == "modelscope_config_unavailable"
+        and w["details"]["reason"] == "remote_error_envelope"
+        for w in msm_env.warnings
+    )
+    assert "config" not in msm_env.raw
+
+    with patch(
+        fj_t,
+        side_effect=[
+            {"Code": 200, "Data": mi_d},
+            _V("bad redirect", details={"reason": "unsupported_url_scheme"}),
+        ],
+    ):
+        msm_redir = msb.fetch_model_metadata(source="modelscope", model="org/M1")
+    assert any(w["code"] == "modelscope_config_unavailable" for w in msm_redir.warnings)
     with patch(
         "gpustack_ctl.models.sources.base.fetch_json_payload", return_value=[hi]
     ):
